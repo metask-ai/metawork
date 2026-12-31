@@ -1,14 +1,13 @@
 import {
   Activity,
-  BookOpen,
-  Image,
-  Video,
+  AudioLines,
   Archive,
   ArchiveRestore,
   ArrowLeft,
   ArrowRight,
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Box,
   CalendarDays,
   Check,
@@ -19,6 +18,9 @@ import {
   ClipboardList,
   Copy,
   Folder,
+  Globe,
+  Image,
+  Video,
   FolderOpen,
   FolderMinus,
   FolderUp,
@@ -28,6 +30,7 @@ import {
   Pin,
   PinOff,
   FileDiff,
+  FoldVertical,
   Layers3,
   LayoutGrid,
   History,
@@ -41,8 +44,10 @@ import {
   PanelRight,
   Plus,
   Puzzle,
+  Quote,
   Package,
   Paperclip,
+  Pause,
   Play,
   Plug,
   Radar,
@@ -51,13 +56,17 @@ import {
   Download,
   ExternalLink,
   Ellipsis,
+  Eye,
+  EyeOff,
   Settings,
   ShieldAlert,
   ShieldCheck,
   Info,
   Square,
+  SquareArrowUp,
   SquarePen,
   Sunrise,
+  Target,
   Terminal,
   TriangleAlert,
   Trash2,
@@ -77,9 +86,6 @@ type IconName =
   | "restore"
   | "activity"
   | "archive"
-  | "book"
-  | "image"
-  | "video"
   | "archive-restore"
   | "sidebar-right"
   | "file-tree"
@@ -89,6 +95,7 @@ type IconName =
   | "chevron-right"
   | "stop"
   | "send"
+  | "stop-and-send"
   | "workspace"
   | "folder-minus"
   | "folder-open"
@@ -112,6 +119,7 @@ type IconName =
   | "refresh"
   | "check"
   | "copy"
+  | "quote"
   | "clock"
   | "new-task"
   | "task-list"
@@ -120,22 +128,32 @@ type IconName =
   | "skill-file"
   | "instructions"
   | "file-diff"
+  | "compact"
   | "upload"
   | "folder-up"
   | "package"
   | "paperclip"
   | "download"
   | "external-link"
+  | "globe"
+  | "book"
+  | "image"
+  | "video"
+  | "audio"
   | "trash"
   | "test"
   | "edit"
+  | "eye"
+  | "eye-off"
   | "pin"
   | "pin-off"
   | "scheduled-tasks"
   | "mcp"
   | "calendar-days"
   | "play"
+  | "pause"
   | "radar"
+  | "goal"
   | "sunrise"
   | "report";
 
@@ -152,9 +170,6 @@ const icons: Record<IconName, LucideIcon> = {
   restore: Copy,
   activity: Activity,
   archive: Archive,
-  book: BookOpen,
-  image: Image,
-  video: Video,
   "archive-restore": ArchiveRestore,
   "sidebar-right": PanelRight,
   "file-tree": ListTree,
@@ -164,6 +179,7 @@ const icons: Record<IconName, LucideIcon> = {
   "chevron-right": ChevronRight,
   stop: Square,
   send: ArrowUp,
+  "stop-and-send": SquareArrowUp,
   workspace: Folder,
   "folder-minus": FolderMinus,
   search: Search,
@@ -185,6 +201,7 @@ const icons: Record<IconName, LucideIcon> = {
   refresh: RefreshCw,
   check: Check,
   copy: Copy,
+  quote: Quote,
   clock: Clock3,
   "new-task": SquarePen,
   "task-list": ClipboardList,
@@ -193,22 +210,32 @@ const icons: Record<IconName, LucideIcon> = {
   "skill-file": FileText,
   instructions: FileText,
   "file-diff": FileDiff,
+  compact: FoldVertical,
   upload: FolderUp,
   "folder-up": FolderUp,
   package: Package,
   paperclip: Paperclip,
   download: Download,
   "external-link": ExternalLink,
+  globe: Globe,
+  book: BookOpen,
+  image: Image,
+  video: Video,
+  audio: AudioLines,
   trash: Trash2,
   test: Plug,
   edit: Pencil,
+  eye: Eye,
+  "eye-off": EyeOff,
   pin: Pin,
   "pin-off": PinOff,
   "scheduled-tasks": Clock3,
   mcp: Plug,
   "calendar-days": CalendarDays,
   play: Play,
+  pause: Pause,
   radar: Radar,
+  goal: Target,
   sunrise: Sunrise,
   report: MessageSquareWarning,
 };

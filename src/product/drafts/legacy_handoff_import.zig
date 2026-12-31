@@ -2,9 +2,11 @@
 //! docs/transition-compatibility.md: the Host half of handing the inbox
 //! handoff drafts that releases 0.3.0 up to the one before Host drafts kept
 //! in the WebView's localStorage to the drafts store once.
-//! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
-//! the release that switches to the release identity.
-//! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+//! Remove when: 90 days have passed since <V>, the release that switches
+//! to the release identity, and at least two public releases have shipped
+//! after it.
+//! Upgrading from 0.3.x after removal: install the last release before the
+//! removal and open it once first.
 //! Remove together: this file, `legacy_handoff_import` in
 //! src/product/drafts.zig, `importLegacy` in src/app/drafts_coordinator.zig,
 //! the `metawork.drafts.importLegacy` command (src/bridge/commands.zig,

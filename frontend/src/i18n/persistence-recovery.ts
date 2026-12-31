@@ -11,6 +11,8 @@ export function persistenceRecoveryErrorMessageId(
       return "persistence.recovery.outcome_unknown";
     case "shutting_down":
       return "persistence.recovery.shutting_down";
+    case "readable":
+      return "persistence.recovery.readable";
     case "not_required":
     case "unavailable":
     case "failed":

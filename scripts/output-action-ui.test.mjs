@@ -27,6 +27,14 @@ Object.defineProperty(globalThis, "navigator", {
   configurable: true,
   value: dom.window.navigator,
 });
+// jsdom has no frames: a video has one as it loads.
+Object.assign(dom.window.HTMLVideoElement.prototype, {
+  requestVideoFrameCallback(read) {
+    this.addEventListener("loadeddata", read, { once: true });
+    return 1;
+  },
+  cancelVideoFrameCallback() {},
+});
 
 const { act, cleanup, fireEvent, render, screen, waitFor } =
   await import("./renderer-testing-library.mjs");
@@ -51,7 +59,10 @@ const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const output = {
   id: "03".repeat(16),
   displayPath: "results/年度报告.docx",
+  kind: "file",
+  anchor: null,
   sizeBytes: "42",
+  contentVersion: "0000000000000001",
   redacted: false,
 };
 const target = { kind: "output", taskId: "3", runId: "7", outputId: output.id };
@@ -84,10 +95,30 @@ const view = (props = {}) =>
       createElement(RunOutputs, {
         taskId: "3",
         ...props,
+        // An image row shows the Host's reduced image; answered here with the
+        // image a preview of the same file gives.
+        loadThumbnail: props.loadPreview && thumbnailFrom(props.loadPreview),
         outputs: (props.outputs ?? [output]).map((o) => ({ ...o, runId: "7" })),
       }),
     ),
   );
+function reducedFrom(preview) {
+  if (preview.state === "ready" && preview.image)
+    return {
+      state: "ready",
+      image: preview.image,
+      source: null,
+      release: preview.release ?? (() => {}),
+    };
+  if (preview.state === "ready") return { state: "unsupported" };
+  return preview.reason
+    ? { state: preview.state, reason: preview.reason }
+    : { state: preview.state };
+}
+const thumbnailFrom =
+  (load) =>
+  async (...request) =>
+    reducedFrom(await load(...request));
 test.afterEach(() => cleanup());
 test.after(async () => {
   await vite.close();
@@ -113,7 +144,7 @@ async function chooseFileAction(name) {
   await openActions();
   fireEvent.click(screen.getByRole("menuitem", { name }));
 }
-test("a one-line row the preview cannot show ignores a click and opens its scoped menu by pointer or keyboard", async () => {
+test("an available binary file opens its panel on click and keeps its delivery menu separate", async () => {
   const previews = [],
     requests = [];
   described.asked = [];
@@ -128,12 +159,17 @@ test("a one-line row the preview cannot show ignores a click and opens its scope
       },
     }),
   );
-  assert.equal(trigger().textContent, "年度报告.docx");
+  assert.equal(trigger().getAttribute("aria-label"), "年度报告.docx");
+  assert.equal(
+    trigger().querySelector(".run-output-name").textContent,
+    "年度报告.docx",
+  );
+  assert.equal(row().querySelector(".run-output-meta").textContent, "42 B");
   assert.match(trigger().title, /results\/年度报告.docx.*42 bytes/);
-  await waitFor(() => assert.deepEqual(described.asked, [target]));
+  await waitFor(() => assert.equal(trigger().tagName, "BUTTON"));
+  assert.deepEqual(described.asked, [target]);
   fireEvent.click(trigger());
-  assert.equal(trigger().tagName, "SPAN");
-  assert.deepEqual(previews, []);
+  assert.deepEqual(previews, [["3", output.displayPath, trigger()]]);
   await openActions(true);
   assert.equal(
     screen
@@ -146,8 +182,81 @@ test("a one-line row the preview cannot show ignores a click and opens its scope
   await screen.findByText("Matched delivered content when checked");
   assert.deepEqual(requests[0].slice(0, 2), [target, "check"]);
   await openActions();
-  assert.equal(previews.length, 0);
+  assert.equal(previews.length, 1);
   assert.ok(screen.getByRole("menuitem", { name: "Copy path" }));
+});
+test("an updated file keeps its extension and a compact status alongside its name", () => {
+  const name = "年度财务分析与部门预算执行情况汇总报告.2026.final.MD";
+  const displayPath = `results/${name}`;
+  render(view({ outputs: [{ ...output, displayPath, updated: true }] }));
+  const label = trigger().querySelector(".run-output-name");
+  assert.equal(label.textContent, name);
+  assert.equal(label.lastElementChild.textContent, ".MD");
+  const status = "File changed during this turn";
+  assert.equal(row().querySelector(".run-output-meta").textContent, "Updated");
+  const description = `${displayPath} · ${status}`;
+  assert.equal(trigger().title, description);
+  assert.ok(screen.getByRole("group", { name, description }));
+});
+// A video generated before every output was read: no bytes to check.
+const unreadClip = {
+  ...output,
+  id: "04".repeat(16),
+  displayPath: "generated-videos/clip.mp4",
+  kind: "video",
+  sizeBytes: null,
+  open: "default_app",
+};
+test("an output with no recorded bytes shows no size and offers no check", async () => {
+  const requests = [];
+  render(
+    view({
+      outputs: [unreadClip],
+      loadPreview: () => new Promise(() => {}),
+      onAction: async (...args) => {
+        requests.push(args);
+        return "revealed";
+      },
+    }),
+  );
+  assert.equal(
+    trigger().querySelector(".run-output-name").textContent,
+    "clip.mp4",
+  );
+  assert.ok(!row().querySelector(".run-output-meta"));
+  assert.equal(trigger().title, "generated-videos/clip.mp4");
+  await openActions();
+  assert.ok(screen.getByRole("menuitem", { name: "Open in default app" }));
+  assert.equal(screen.queryByRole("menuitem", { name: "Check file" }), null);
+  await chooseFileAction("Open folder");
+  await waitFor(() => assert.equal(requests.length, 1));
+  // Addressed as an output like every other.
+  assert.deepEqual(requests[0].slice(0, 2), [
+    { kind: "output", taskId: "3", runId: "7", outputId: unreadClip.id },
+    "reveal",
+  ]);
+});
+test("a hidden or unreachable output offers nothing to open or act on", async () => {
+  const props = { outputs: [unreadClip] };
+  const mounted = render(view(props));
+  for (const change of [
+    { disabled: true },
+    {
+      outputs: [
+        { ...unreadClip, displayPath: "", redacted: true, open: undefined },
+      ],
+    },
+  ]) {
+    await act(async () => mounted.rerender(view({ ...props, ...change })));
+    assert.equal(trigger().tagName, "SPAN");
+    fireEvent.click(trigger());
+  }
+  assert.equal(
+    trigger().querySelector(".run-output-name").textContent,
+    "File path hidden",
+  );
+  fireEvent.contextMenu(trigger());
+  assert.equal(screen.queryByRole("menu"), null);
 });
 test("a row the preview can show previews the file on click once the Host says so", async () => {
   const previews = [];
@@ -164,6 +273,26 @@ test("a row the preview can show previews the file on click once the Host says s
   await waitFor(() => assert.equal(trigger().tagName, "BUTTON"));
   fireEvent.click(trigger());
   assert.deepEqual(previews, [["3", notes.displayPath, trigger()]]);
+});
+test("a delivery cannot open without a connection, workspace access, a visible path and a ready description", async () => {
+  const previews = [];
+  const props = {
+    onPreview: (...args) => previews.push(args),
+    describe: described(false),
+  };
+  const mounted = render(view(props));
+  await waitFor(() => assert.equal(trigger().tagName, "BUTTON"));
+  for (const change of [
+    { disabled: true },
+    { onPreview: undefined },
+    { outputs: [{ ...output, redacted: true }] },
+    { describe: async () => ({ state: "restricted", file: null }) },
+  ]) {
+    await act(async () => mounted.rerender(view({ ...props, ...change })));
+    assert.equal(trigger().tagName, "SPAN");
+    fireEvent.click(trigger());
+    assert.deepEqual(previews, []);
+  }
 });
 test("delivery checks distinguish changed content and expose a truthful result", async () => {
   let resolve;
@@ -272,15 +401,20 @@ test("switching task, redaction and disconnection discard stale file references"
     await waitFor(() => assert.equal(screen.queryByRole("status"), null));
     assert.deepEqual(references, []);
   }
-  assert.equal(trigger().textContent, "File path hidden");
-  assert.doesNotMatch(row().outerHTML, /年度报告|results\//);
+  assert.equal(
+    trigger().querySelector(".run-output-name").textContent,
+    "File path hidden",
+  );
+  assert.ok(!row().querySelector(".run-output-meta"));
+  assert.doesNotMatch(row().outerHTML, /年度报告|results\/|docx/i);
   fireEvent.contextMenu(trigger());
   assert.equal(screen.queryByRole("menu"), null);
 });
 test("references use the current-file check first; the menu respects composition and Host open capabilities", async () => {
   const checks = [],
     references = [],
-    previews = [];
+    previews = [],
+    sources = [];
   let finish;
   const props = {
     onAction: (...args) => {
@@ -290,6 +424,7 @@ test("references use the current-file check first; the menu respects composition
       });
     },
     onPreview: (...args) => previews.push(args),
+    onViewSource: (...args) => sources.push(args),
     describe: described(true),
   };
   const mounted = render(view(props));
@@ -317,8 +452,16 @@ test("references use the current-file check first; the menu respects composition
   await waitFor(() => assert.equal(trigger().tagName, "BUTTON"));
   fireEvent.click(screen.getByRole("button", { name: "More file actions" }));
   assert.ok(await screen.findByRole("menuitem", { name: "Open in browser" }));
+  // Its source is another request than the file itself, and asks for no page.
   fireEvent.click(screen.getByRole("menuitem", { name: "View source" }));
-  assert.deepEqual(previews, [["3", "results/index.html", trigger()]]);
+  assert.equal(sources.length, 1);
+  assert.deepEqual(sources[0].slice(0, 2), ["3", "results/index.html"]);
+  assert.ok(sources[0][2] === trigger());
+  assert.equal(previews.length, 0);
+  fireEvent.click(trigger());
+  assert.equal(previews.length, 1);
+  assert.deepEqual(previews[0].slice(0, 2), ["3", "results/index.html"]);
+  assert.equal(sources.length, 1);
   await chooseFileAction("Reference in conversation");
   assert.equal(checks[0][1], "check_current");
   assert.deepEqual(references, []);
@@ -327,12 +470,290 @@ test("references use the current-file check first; the menu respects composition
   assert.deepEqual(references[0], [target, "results/index.html", checks[0][2]]);
 });
 
-test("the output list keeps documents, images and videos in delivery order and releases media on disconnect", async (ctx) => {
-  const outputs = [
-    { ...output, id: "11".repeat(16), displayPath: "results/report.mp4" },
-    { ...output, id: "22".repeat(16), displayPath: "results/visual.dat" },
-    { ...output, id: "33".repeat(16), displayPath: "results/clip.bin" },
+function deliveries(...paths) {
+  return paths.map((displayPath, index) => ({
+    ...output,
+    id: String(index + 1).padStart(32, "0"),
+    displayPath,
+  }));
+}
+const outputNames = () =>
+  screen
+    .queryAllByRole("listitem")
+    .map((item) => item.querySelector(".run-output-name").textContent);
+const searchFiles = () =>
+  screen.getByRole("searchbox", { name: "Search files" });
+
+test("file search matches names, paths and extensions without exposing a redacted delivery", () => {
+  const mounted = render(view({ outputs: [] }));
+  assert.equal(screen.queryByRole("searchbox"), null);
+  const outputs = deliveries(
+    "Review/Notes.MD",
+    "Final/Report.docx",
+    "Private/Budget.zip",
+  );
+  outputs[2].redacted = true;
+  mounted.rerender(view({ outputs }));
+  const search = searchFiles();
+  const names = ["Notes.MD", "Report.docx", "File path hidden"];
+  assert.deepEqual(outputNames(), names);
+  assert.equal(screen.queryByRole("button", { pressed: false }), null);
+  for (const [value, expected] of [
+    ["nOteS", ["Notes.MD"]],
+    ["FINAL/", ["Report.docx"]],
+    [".md", ["Notes.MD"]],
+    ["private", []],
+    ["Budget", []],
+    [".zip", []],
+  ]) {
+    fireEvent.change(search, { target: { value } });
+    assert.deepEqual(outputNames(), expected);
+  }
+  assert.ok(screen.getByText("No matching files"));
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  assert.equal(search.value, "");
+  assert.deepEqual(outputNames(), names);
+});
+
+test("file categories expand to show only available types and toggle back to delivery order", () => {
+  const categories = [
+    ["Documents", ["Brief.pdf", "Notes.MD", "Report.docx"]],
+    ["Spreadsheets", ["Data.csv", "Sales.XLSX"]],
+    ["Slides", ["Deck.pptx"]],
+    ["Code", ["script.ts"]],
+    ["Images", ["Photo.png"]],
+    ["Videos", ["Clip.mp4"]],
+    ["Archives", ["Files.zip"]],
+    ["Other", ["README"]],
   ];
+  const names = categories.flatMap(([, files]) => files);
+  render(view({ outputs: deliveries(...names) }));
+  const visibleCategories = () =>
+    screen
+      .getAllByRole("button", { pressed: false })
+      .map((button) => button.textContent);
+  assert.deepEqual(
+    visibleCategories(),
+    categories.slice(0, 4).map(([name]) => name),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Show more categories" }));
+  for (const [name, files] of categories) {
+    fireEvent.click(screen.getByRole("button", { name, pressed: false }));
+    assert.deepEqual(outputNames(), files);
+    fireEvent.click(screen.getByRole("button", { name, pressed: true }));
+    assert.deepEqual(outputNames(), names);
+  }
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show fewer categories" }),
+  );
+  assert.equal(visibleCategories().length, 4);
+});
+
+test("every output is in the one list in Host order, an image or a video under the kind the Host gave", () => {
+  const [report, photo] = deliveries("Report.docx", "photo.png");
+  const generated = (kind, displayPath) => ({
+    ...output,
+    id: (kind === "image" ? "0a" : "0b").repeat(16),
+    kind,
+    displayPath,
+  });
+  render(
+    view({
+      outputs: [
+        report,
+        generated("image", "generated-images/sky.webp"),
+        photo,
+        generated("video", "generated-videos/clip.bin"),
+      ],
+    }),
+  );
+  const all = ["Report.docx", "sky.webp", "photo.png", "clip.bin"];
+  assert.deepEqual(outputNames(), all);
+  assert.match(
+    screen.getByRole("heading", { level: 3, name: /All files/ }).textContent,
+    /4$/,
+  );
+  assert.equal(screen.queryByRole("heading", { name: /Generated/ }), null);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Images", pressed: false }),
+  );
+  assert.deepEqual(outputNames(), ["sky.webp", "photo.png"]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Images", pressed: true }),
+  );
+  // The Host said video, whatever the name says.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Videos", pressed: false }),
+  );
+  assert.deepEqual(outputNames(), ["clip.bin"]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Videos", pressed: true }),
+  );
+  fireEvent.change(searchFiles(), { target: { value: "SKY" } });
+  assert.deepEqual(outputNames(), ["sky.webp"]);
+});
+
+test("a row is the kind its record says, and only a file or older history asks the Host", async () => {
+  const asked = [];
+  const make = (id, kind, displayPath) => ({
+    ...output,
+    id: id.repeat(16),
+    kind,
+    displayPath,
+  });
+  render(
+    view({
+      outputs: [
+        make("0a", "image", "pictures/sky.png"),
+        make("0b", "video", "clips/wave.mp4"),
+        // What it holds now is a picture; it was shown as a file.
+        make("0c", "file", "notes/plan.txt"),
+        // Older history has no kind: the Host says what it holds.
+        make("0d", null, "pictures/old.png"),
+      ],
+      describe: async (target) => {
+        asked.push(target.outputId);
+        return {
+          state: "ready",
+          file: { kind: "image", sizeBytes: "42", width: 4, height: 3 },
+        };
+      },
+      loadPreview: async () => ({
+        state: "missing",
+        content: "",
+        truncated: false,
+        redacted: false,
+      }),
+      onPreview: () => {},
+    }),
+  );
+  await waitFor(() => assert.equal(asked.length, 2));
+  assert.deepEqual(asked, ["0c".repeat(16), "0d".repeat(16)]);
+  const rows = () => [...document.querySelectorAll(".run-output")];
+  await waitFor(() =>
+    assert.deepEqual(
+      rows().map((item) => item.dataset.kind),
+      ["image", "video", "file", "image"],
+    ),
+  );
+  // One kind of row: a picture or a cover beside an image or a video only.
+  assert.deepEqual(
+    rows().map((item) => item.querySelector(".run-output-media") !== null),
+    [true, true, false, true],
+  );
+});
+
+test("search and category filters combine without repeating Host descriptions or changing file actions", async () => {
+  const outputs = deliveries("Report.csv", "Notes.md", "Report.pdf");
+  const previews = [],
+    actions = [];
+  described.asked = [];
+  render(
+    view({
+      outputs,
+      describe: described(true),
+      onPreview: (...args) => previews.push(args),
+      onAction: async (...args) => {
+        actions.push(args);
+        return "ready";
+      },
+    }),
+  );
+  await screen.findByRole("button", { name: "Report.pdf" });
+  assert.equal(screen.getAllByRole("button", { pressed: false }).length, 2);
+  assert.equal(
+    screen.queryByRole("button", { name: "Show more categories" }),
+    null,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Documents" }));
+  const search = searchFiles();
+  fireEvent.change(search, { target: { value: "csv" } });
+  assert.ok(screen.getByText("No matching files"));
+  fireEvent.keyDown(search, { key: "Escape" });
+  assert.equal(search.value, "");
+  assert.deepEqual(outputNames(), ["Notes.md", "Report.pdf"]);
+  fireEvent.change(search, { target: { value: "report" } });
+  assert.deepEqual(outputNames(), ["Report.pdf"]);
+  fireEvent.click(screen.getByRole("button", { name: "Report.pdf" }));
+  assert.deepEqual(previews, [["3", "Report.pdf", trigger()]]);
+  await chooseFileAction("Check file");
+  await screen.findByText("Matched delivered content when checked");
+  const targets = outputs.map(({ id }) => ({ ...target, outputId: id }));
+  assert.deepEqual(actions[0].slice(0, 2), [targets[2], "check"]);
+  fireEvent.change(search, { target: { value: "missing" } });
+  fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+  assert.equal(search.value, "");
+  assert.deepEqual(outputNames(), ["Report.csv", "Notes.md", "Report.pdf"]);
+  assert.deepEqual(described.asked, targets);
+});
+
+test("the output list asks again about the files whose content changed, and about no other", async () => {
+  // A file, and one from older history whose kind only the Host knows.
+  const outputs = ["report.docx", "notes.md", "old.csv"].map(
+    (displayPath, index) => ({
+      ...output,
+      id: String(11 * (index + 1)).repeat(16),
+      displayPath,
+      kind: index === 2 ? null : "file",
+    }),
+  );
+  const asked = [];
+  const props = {
+    onPreview() {},
+    describe: async ({ outputId }) => {
+      asked.push(outputs.find((item) => item.id === outputId).displayPath);
+      return {
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      };
+    },
+  };
+  const names = () =>
+    Array.from(document.querySelectorAll("button.run-output-file"), (button) =>
+      button.getAttribute("aria-label"),
+    );
+  const all = outputs.map(({ displayPath }) => displayPath);
+  const mounted = render(view({ ...props, outputs }));
+  await waitFor(() => assert.deepEqual(names(), all));
+  assert.deepEqual(asked.splice(0), all);
+
+  // Shown again as they were.
+  mounted.rerender(
+    view({ ...props, outputs: outputs.map((item) => ({ ...item })) }),
+  );
+  await act(async () => {});
+  assert.deepEqual(asked, []);
+
+  // Other bytes, as many as before. The other rows stay as they are.
+  for (const index of [1, 2]) {
+    outputs[index] = { ...outputs[index], contentVersion: "0000000000000002" };
+    mounted.rerender(view({ ...props, outputs }));
+    assert.deepEqual(
+      names(),
+      all.filter((name) => name !== all[index]),
+    );
+    await waitFor(() => assert.deepEqual(names(), all));
+    assert.deepEqual(asked.splice(0), [all[index]]);
+  }
+
+  // After a disconnect every file may have changed.
+  mounted.rerender(view({ ...props, outputs, disabled: true }));
+  mounted.rerender(view({ ...props, outputs }));
+  await waitFor(() => assert.deepEqual(asked, all));
+});
+
+test("the output list keeps documents, images and videos in delivery order and releases media on disconnect", async (ctx) => {
+  // Older history has no kinds: the Host says what each file holds.
+  const outputs = [
+    "results/report.mp4",
+    "results/visual.dat",
+    "results/clip.bin",
+  ].map((displayPath, index) => ({
+    ...output,
+    id: String(11 * (index + 1)).repeat(16),
+    displayPath,
+    kind: null,
+  }));
   const loads = [],
     released = [],
     previews = [];

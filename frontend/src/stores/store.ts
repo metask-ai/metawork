@@ -42,19 +42,20 @@ export const initialAppState: AppState = {
   snapshotReceivedAt: null,
   snapshot: {
     revision: "0",
+    execution: { availability: "available", restartAvailable: false },
+    mcpConnectors: [],
     mcpInstallation: { operations: [], notice: null },
-    updates: {
-      checkState: "unavailable",
-      checkError: "none",
-      checkDiagnostic: null,
-      latestVersion: null,
-      updateAvailable: false,
-      downloadAvailable: false,
-      downloadState: "idle",
-      downloadError: "none",
-      installAvailable: false,
-      installState: "idle",
-      installError: "none",
+    officeComponent: {
+      phase: "verifying",
+      reason: null,
+      revision: 0,
+      version: "",
+      python: "",
+      bytes: "0",
+      installedBytes: "0",
+      received: "0",
+      cancelledStage: null,
+      actions: [],
     },
     inbox: {
       accountScope: null,
@@ -162,7 +163,9 @@ export const initialAppState: AppState = {
           errorCode: "none",
           safeDiagnostic: "",
         },
+        vipLevel: null,
       },
+      avatarRevision: null,
     },
     models: {
       availability: "needs_authentication",
@@ -288,12 +291,29 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     while (first > 0 && runs.has(page.runManifest[first - 1]!.id)) first--;
     snapshot = {
       ...snapshot,
-      // The context block is decoded again even when its installation cards
-      // haven't changed. Keep their render callback stable on Run-only updates.
+      // The context block is decoded again even when its connector names and
+      // installation cards haven't changed. Keep what history renders from
+      // them stable on Run-only updates.
+      mcpConnectors: reuseSnapshotValue(
+        previous && state.snapshot.mcpConnectors,
+        snapshot.mcpConnectors,
+      ),
       mcpInstallation: reuseSnapshotValue(
         previous && state.snapshot.mcpInstallation,
         snapshot.mcpInstallation,
       ),
+      officeComponent: reuseSnapshotValue(
+        previous && state.snapshot.officeComponent,
+        snapshot.officeComponent,
+      ),
+      // So is the Task's Office card: the slot keeps its callback.
+      taskPage: {
+        ...page,
+        officeRequest: reuseSnapshotValue(
+          previous && state.snapshot.taskPage?.officeRequest,
+          page.officeRequest,
+        ),
+      },
       tasks: [
         {
           ...page.task,

@@ -10,7 +10,12 @@ import {
 } from "react";
 import { initialViewScope, type ViewScope } from "../../contracts/contracts.ts";
 import { BridgeClient } from "../client.ts";
-import { AppConnection, type AppConnectionCallbacks } from "../connection.ts";
+import { reportRendererError } from "../renderer-errors.ts";
+import {
+  AppConnection,
+  type AppConnectionCallbacks,
+  type TaskFailure,
+} from "../connection.ts";
 import type { HostFeedbackPort } from "./host-command.ts";
 import {
   beginPending,
@@ -48,6 +53,10 @@ export type HostSession = {
   ready: boolean;
   /** View synchronization failed and waits for a retry. */
   viewSyncFailed: boolean;
+  /** Selected Task content is unavailable, independently of global readiness. */
+  taskFailure: TaskFailure | null;
+  /** Read at the point of use, including inside in-flight reconciliation. */
+  isTaskIsolated(taskId: string): boolean;
   /** No Host command may start: `viewSyncFailed || !ready`. */
   unavailable: boolean;
   /** A retry of view synchronization, or a recovery, is running. */
@@ -69,7 +78,7 @@ export type HostSession = {
 /**
  * The connection events the app layer's snapshot acceptance hub handles, in
  * the order AppConnection raises them. The hub runs them before rendering:
- * its steps depend on that order (plan §7).
+ * its steps depend on that order.
  */
 export type HostConnectionEvents = Required<
   Pick<
@@ -84,10 +93,11 @@ export type HostConnection = {
   listen(events: HostConnectionEvents): () => void;
   /** The view scope the connection reads; kept for a later connection. */
   setScope(scope: ViewScope): Promise<void>;
+  retryTask(taskId: string): void;
   /**
    * The generation now, for the App's continuations that compare it after
-   * an await until their features move to useHostCommand (plan §5.1,
-   * kind 2). Read only.
+   * an await until their features move to useHostCommand.
+   * Read only.
    */
   generation: { readonly current: string };
 };
@@ -109,7 +119,7 @@ function useHostContext() {
 /**
  * Holds the BridgeClient and the lifetime of its AppConnection, and provides
  * the session they report, and the shared pending registry. `client` is for
- * tests; the Renderer makes its own. `feedback` is the command bar the app
+ * tests; the Renderer makes its own. `feedback` is the feedback port the app
  * layer wires in for useHostCommand; without it, no feedback is shown.
  */
 export function HostProvider(props: {
@@ -125,6 +135,7 @@ export function HostProvider(props: {
   const [securityEpoch, setSecurityEpoch] = useState("0");
   const [ready, setReady] = useState(false);
   const [viewSyncFailed, setViewSyncFailed] = useState(false);
+  const [taskFailure, setTaskFailure] = useState<TaskFailure | null>(null);
   const [retrying, setRetrying] = useState(false);
   const connectionRef = useRef<AppConnection | null>(null);
   const generationRef = useRef("0");
@@ -172,6 +183,12 @@ export function HostProvider(props: {
       onViewSyncFailed: (failed) => {
         if (!cancelled) setViewSyncFailed(failed);
       },
+      onTaskFailure: (failure) => {
+        if (!cancelled) setTaskFailure(failure);
+      },
+      onFault: (fault) => {
+        if (!cancelled) reportRendererError("error", fault);
+      },
     });
     connectionRef.current = current;
     void current.setScope(scopeRef.current).catch(() => undefined);
@@ -179,12 +196,21 @@ export function HostProvider(props: {
     const onPageHide = () => {
       void current.stop();
     };
+    // Back at the window: a lost sync tries again now.
+    const onReturn = () => {
+      if (document.visibilityState !== "hidden") current.resume();
+    };
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
     return () => {
       cancelled = true;
       if (connectionRef.current === current) connectionRef.current = null;
       setReady(false);
+      setTaskFailure(null);
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
       void current.stop();
     };
   }, [client]);
@@ -247,6 +273,9 @@ export function HostProvider(props: {
         scopeRef.current = scope;
         return connectionRef.current?.setScope(scope) ?? Promise.resolve();
       },
+      retryTask(taskId) {
+        connectionRef.current?.retryTask(taskId);
+      },
       generation: {
         get current() {
           return generationRef.current;
@@ -276,12 +305,18 @@ export function HostProvider(props: {
     };
   }, []);
 
+  const isTaskIsolated = useCallback(
+    (taskId: string) => connectionRef.current?.isTaskIsolated(taskId) ?? false,
+    [],
+  );
   const session = useMemo<HostSession>(
     () => ({
       generation,
       securityEpoch,
       ready,
       viewSyncFailed,
+      taskFailure,
+      isTaskIsolated,
       unavailable: viewSyncFailed || !ready,
       retrying,
       refresh,
@@ -292,6 +327,8 @@ export function HostProvider(props: {
       securityEpoch,
       ready,
       viewSyncFailed,
+      taskFailure,
+      isTaskIsolated,
       retrying,
       refresh,
       retry,

@@ -43,6 +43,25 @@ $tempPrefix = '.identity-retire-'
 $imageFolders = @('app.next', 'app.prev', 'app')
 $transientFiles = @('.native-switch', '.native-update-result', '.native-update-feed.json',
     '.native-update.zip', '.native-setup.zip', '.native-write-probe')
+# What Chromium, and so WebView2, keeps in its user data folder (EBWebView)
+# and in each profile folder there only to save work, and rebuilds when it is
+# missing: the HTTP cache, compiled scripts, GPU shaders and pipelines, the
+# component updater's downloads and crash reports. None holds what a page
+# stored or the user set, and together they are nearly all of a used profile
+# (701 of 726 MB and 11,444 of 11,717 files in one 0.3.x profile), so the
+# profile copy leaves them out. A folder not known to be such a cache is
+# copied: Service Worker, whose CacheStorage is what pages kept with the Cache
+# API; blob_storage; the data components install (Subresource Filter and the
+# like); and anything Chromium adds later.
+$webViewCaches = @(
+    'Cache',                                                # HTTP cache
+    'Code Cache',                                           # V8's compiled scripts
+    'GPUCache',                                             # compiled GPU programs, per profile
+    'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache',    # Dawn pipelines, per profile
+    'GrShaderCache', 'ShaderCache', 'GraphiteDawnCache', 'GPUPersistentCache', # shaders, browser-wide
+    'component_crx_cache', 'extensions_crx_cache',          # the component updater's downloads
+    'Crashpad'                                              # crash reports
+)
 
 function Test-Identity([string]$Value) {
     return $Value -match '^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$' -and $Value -notmatch '\.\.'
@@ -162,7 +181,7 @@ function Test-RunningUnder($Root) {
     $prefix = $Root + '\'
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
     foreach ($process in Get-ProcessList) {
-        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, 'OrdinalIgnoreCase')) { return $true }
+        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
         # Another user's processes are not readable, and cannot run from this user's folder.
         if ($process.Name -eq 'metawork.exe' -and -not $process.ExecutablePath -and $process.SessionId -eq $session) {
             throw 'Cannot inspect a running MetaWork process'
@@ -188,7 +207,7 @@ function Test-ProfileInUse($Profile) {
 # Whether a registered open command still starts something in <Root>; the
 # Native SDK writes it as "<launcher>" "%1".
 function Test-CommandUnderRoot($Command, $Root) {
-    return $Command -is [string] -and $Command.StartsWith('"' + $Root + '\', 'OrdinalIgnoreCase')
+    return $Command -is [string] -and $Command.StartsWith('"' + $Root + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
 # Whether the shortcut at $Link starts something in <Root>: $true, $false, or
@@ -196,7 +215,7 @@ function Test-CommandUnderRoot($Command, $Root) {
 # removed, never followed, and a desktop that OneDrive keeps marks its files
 # as reparse points.
 function Test-OwnedShortcut($Link, $Root) {
-    if ($Link -isnot [string] -or $Link -notmatch '^[A-Za-z]:\\' -or -not $Link.EndsWith('.lnk', 'OrdinalIgnoreCase') -or
+    if ($Link -isnot [string] -or $Link -notmatch '^[A-Za-z]:\\' -or -not $Link.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -or
         -not (Test-Path -LiteralPath $Link -PathType Leaf)) {
         return $false
     }
@@ -205,7 +224,7 @@ function Test-OwnedShortcut($Link, $Root) {
     } catch {
         return $null
     }
-    return [bool]($target -and $target.StartsWith($Root + '\', 'OrdinalIgnoreCase'))
+    return [bool]($target -and $target.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase))
 }
 
 function Remove-OwnedShortcut($Link, $Root) {
@@ -219,13 +238,27 @@ function Remove-OwnedShortcut($Link, $Root) {
     }
 }
 
-function Copy-PlainTree($Source, $Destination) {
+# Whether a folder, by its path below the WebView2 folder, is one of
+# $webViewCaches: in the user data folder, or in a profile folder there. A
+# deeper folder of the same name is part of what Chromium stores and copied.
+function Test-WebViewCache([string]$Relative) {
+    return $Relative -match '^EBWebView\\(?:[^\\]+\\)?([^\\]+)$' -and $webViewCaches -contains $Matches[1]
+}
+
+# $Skip, when given, is asked about each folder by its path below the folder
+# first copied; a folder it names is left out, and its path returned.
+function Copy-PlainTree($Source, $Destination, [scriptblock]$Skip, [string]$Relative) {
     New-Item -ItemType Directory -Path $Destination | Out-Null
     foreach ($item in Get-ChildItem -LiteralPath $Source -Force) {
         if ($item.Attributes -band $reparsePoint) { throw "Refusing redirected path: $($item.FullName)" }
+        $path = if ($Relative) { "$Relative\$($item.Name)" } else { $item.Name }
         $copy = Join-Path $Destination $item.Name
         if ($item.PSIsContainer) {
-            Copy-PlainTree $item.FullName $copy
+            if ($Skip -and (& $Skip $path)) {
+                $path
+                continue
+            }
+            Copy-PlainTree $item.FullName $copy $Skip $path
         } else {
             Copy-PlainFile $item.FullName $copy
         }
@@ -264,9 +297,11 @@ function Remove-RegistryTree($Path) {
 }
 
 # Copies $Source to $Destination only when the destination does not exist:
-# into a temporary sibling, verified, then renamed. Best effort: the old copy
-# stays where it is, and a copy that cannot be made is logged and skipped.
-function Publish-Copy($Source, $Destination) {
+# into a temporary sibling, verified, then renamed. A folder is copied
+# without the folders $Skip names (see Copy-PlainTree). Best effort: the old
+# copy stays where it is, and a copy that cannot be made is logged and
+# skipped.
+function Publish-Copy($Source, $Destination, [scriptblock]$Skip) {
     if ((Test-Path -LiteralPath $Destination) -or -not (Test-Path -LiteralPath $Source)) { return }
     $parent = Split-Path -Parent $Destination
     $temp = Join-Path $parent ($tempPrefix + [guid]::NewGuid())
@@ -274,13 +309,15 @@ function Publish-Copy($Source, $Destination) {
         Assert-PlainPath $Source
         Assert-PlainPath $parent
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        $skipped = @()
         if (Test-Path -LiteralPath $Source -PathType Container) {
-            Copy-PlainTree $Source $temp
+            $skipped = @(Copy-PlainTree $Source $temp $Skip)
         } else {
             Copy-PlainFile $Source $temp
         }
         Rename-Item -LiteralPath $temp -NewName (Split-Path -Leaf $Destination)
         Write-RetireLog "Copied $Source to $Destination."
+        if ($skipped.Count) { Write-RetireLog "Left out of the copy: $($skipped -join ', ')." }
     } catch {
         Write-RetireLog "Not copied ${Source}: $($_.Exception.Message)"
     } finally {
@@ -304,10 +341,11 @@ function Clear-RetireLeftovers {
     }
 }
 
-# The WebView2 profile and window state the Native SDK keeps by bundle id.
-# The app under the new id would otherwise start without them. Run once the
-# old installation is gone: the old uninstaller never touches this folder,
-# and a run that fails leaves no copy that a later one would keep as is.
+# The WebView2 profile, without its caches, and window state the Native SDK
+# keeps by bundle id. The app under the new id would otherwise start without
+# them. Run once the old installation is gone: the old uninstaller never
+# touches this folder, and a run that fails leaves no copy that a later one
+# would keep as is.
 function Protect-UserInterfaceState {
     $legacyData = Join-Path $env:LOCALAPPDATA $LegacyId
     $profile = Join-Path $legacyData 'WebView2'
@@ -319,7 +357,7 @@ function Protect-UserInterfaceState {
         if (Test-ProfileInUse $profile) {
             Write-RetireLog 'The old WebView2 profile is still in use; it is not copied.'
         } else {
-            Publish-Copy $profile (Join-Path $application 'WebView2')
+            Publish-Copy $profile (Join-Path $application 'WebView2') { param($Path) Test-WebViewCache $Path }
         }
     }
     Publish-Copy (Join-Path $legacyData 'State\windows.zon') (Join-Path $application 'State\windows.zon')
@@ -343,7 +381,7 @@ function Get-ShortcutSnapshot($Root, $Entry, [switch]$WithPins) {
             $prefix = $Root + '\'
             $pins = @(Get-ChildItem -LiteralPath $taskbar -Filter '*.lnk' -File | Where-Object {
                 $target = $shell.CreateShortcut($_.FullName).TargetPath
-                $target -and $target.StartsWith($prefix, 'OrdinalIgnoreCase')
+                $target -and $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
             } | Select-Object -ExpandProperty Name)
         } catch {
             Write-RetireLog "Shell COM unavailable; taskbar pins are not carried over: $($_.Exception.Message)"

@@ -7,12 +7,12 @@ import { noPending, type PendingEntries } from "./pending-registry.ts";
  * What useHostCommand and useHostRead take from HostProvider beyond the
  * session. R7: internal to services/react; nothing outside it imports this
  * module, so the synchronous fence and the registry are reached only
- * through the shared hooks, which pair them correctly (plan §5.2).
+ * through the shared hooks, which pair them correctly.
  */
 export type HostRuntime = {
   /** The generation and security epoch now, for code after an await. */
   fence(): HostFence;
-  /** The command bar port the app layer wired in, if any. */
+  /** The feedback port the app layer wired in, if any. */
   feedback(): HostFeedbackPort | null;
   /** Whether `key` is in flight at `at` (pending-registry.ts). */
   isPending(at: HostFence, key: string): boolean;

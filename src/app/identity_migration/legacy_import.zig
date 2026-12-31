@@ -19,12 +19,15 @@
 //! Every launch also settles the list without reading anything: an old
 //! entry whose value the new service already holds, or that its owner no
 //! longer refers to, is retired and leaves the list; one that is gone just
-//! leaves it. An owner is done once nothing of it waits.
+//! leaves it. Where a damaged file of the owner was set aside, not referring
+//! to an entry says nothing. An owner is done once nothing of it waits.
 //!
-//! Only the switched release build on macOS can have anything waiting.
-//! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
-//! the release that switches to the release identity.
-//! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+//! Only the release build on macOS can have anything waiting.
+//! Remove when: 90 days have passed since <V>, the release that switches
+//! to the release identity, and at least two public releases have shipped
+//! after it.
+//! Upgrading from 0.3.x after removal: install the last release before the
+//! removal and open it once first.
 //! Remove together: this file and credentials_macos.zig; their calls in
 //! root.zig and the Bridge host in src/app.zig; the record's `waiting` and
 //! import fields; the command `metawork.identity.legacyCredentials`
@@ -142,8 +145,9 @@ pub fn settle(context: startup.BeforeCredentials, services: root.Services, store
                     const old: credentials.Key = .{ .service = owner_services.old, .account = account };
                     if (!try presence.present_fn(presence.context, old)) continue;
                     const replaced = if (owner == .account) signed_in else try holds(store, owner_services.new, account);
-                    // An owner without its file keeps the old entries: a file
-                    // set aside is recovery evidence, and so are they.
+                    // An owner whose list is missing or incomplete keeps the
+                    // old entries: a file set aside is recovery evidence, and
+                    // so are they.
                     const dropped = if (current) |referred_now| !contains(referred_now, account) else false;
                     if (replaced or dropped) {
                         if (try retire(owner_services, store, presence, account)) continue;
@@ -195,6 +199,8 @@ pub fn importAtLaunch(
             const step: log.IdentityMigrationStep = owner;
             if (importable(a, context, owner, waiting.*)) |accounts| {
                 var moved: usize = 0;
+                // Why the store refused the first entry it refused.
+                var store_failure: ?credentials.StoreError = null;
                 var kept: std.ArrayList([]const u8) = .empty;
                 for (waiting.*) |account| {
                     const finished = if (!contains(accounts, account)) false else finished: {
@@ -206,13 +212,14 @@ pub fn importAtLaunch(
                             break :finished try retire(owner_services, store, presence, account);
                         const report = try credentials.move(&.{.{ .move = account }}, owner_services, store, reader, .delete_or_overwrite, presence, null);
                         moved += report.moved;
+                        if (store_failure == null) store_failure = report.store_failure;
                         break :finished report.result == .done;
                     };
                     if (!finished) try kept.append(a, account);
                 }
                 waiting.* = kept.items;
                 if (kept.items.len == 0) state.* = .done;
-                log.identityMigration(context.sink, step, if (kept.items.len == 0) .done else .user_action, moved, 0, null);
+                log.identityMigration(context.sink, step, if (kept.items.len == 0) .done else .user_action, moved, 0, store_failure);
             } else |err| log.identityMigration(context.sink, step, .user_action, 0, 0, err);
         }
     }
@@ -242,9 +249,7 @@ fn importable(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime
     switch (owner) {
         .models => return waiting,
         .mcp => {
-            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return &.{};
-            defer dir.close(context.io);
-            const entered = (try mcp_configuration.readEnteredSecretLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse return &.{};
+            const entered = (try mcp_configuration.readEnteredSecretLocators(a, try context.configs.file(.connectors), mcp_startup.configuration_limits)) orelse return &.{};
             var accounts: std.ArrayList([]const u8) = .empty;
             for (waiting) |account| if (contains(entered, account)) try accounts.append(a, account);
             return accounts.items;
@@ -254,7 +259,8 @@ fn importable(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime
 }
 
 /// What an owner refers to now, read-only through its own code; null when
-/// it has no file to refer from.
+/// that cannot be all: it has no file, or an earlier one was set aside and
+/// what only that one referred to was never removed by the user.
 fn referred(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal)) !?[]const []const u8 {
     switch (owner) {
         .account => {
@@ -264,23 +270,14 @@ fn referred(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime o
             return accounts;
         },
         .models => {
-            var dir = (try openOptional(context.io, context.models_dir)) orelse return null;
-            defer dir.close(context.io);
-            const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return null;
+            if (try context.configs.hasCopy(.custom_models)) return null;
+            const accounts = (try models_providers.readCredentialAccounts(a, try context.configs.file(.custom_models))) orelse return null;
             return accounts.live;
         },
         .mcp => {
-            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return null;
-            defer dir.close(context.io);
-            return try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits);
+            if (try context.configs.hasCopy(.connectors) or try context.configs.hasCopy(.connector_change)) return null;
+            return try mcp_configuration.readCredentialLocators(a, try context.configs.file(.connectors), try context.configs.file(.connector_change), mcp_startup.configuration_limits);
         },
         else => @compileError("not a credential owner"),
     }
-}
-
-fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
-    return std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => err,
-    };
 }

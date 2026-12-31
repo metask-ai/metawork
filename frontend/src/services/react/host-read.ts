@@ -47,7 +47,7 @@ type Result<T> = {
 };
 
 /**
- * An on-demand Host read for a UI (plan §5.4): TanStack's `useQuery` in its
+ * An on-demand Host read for a UI: TanStack's `useQuery` in its
  * semantics and names, without a cache. A result belongs to its audience,
  * `(key, generation, securityEpoch)`: only the current audience's result is
  * returned, so after a generation or security epoch change an older one is

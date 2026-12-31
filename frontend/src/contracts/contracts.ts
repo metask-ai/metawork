@@ -1,7 +1,12 @@
+import type {
+  ScheduledTasksPermissionPresentation,
+  ScheduledTasksToolPresentation,
+} from "./scheduled-tasks-tool.ts";
+import type { MemoryToolPresentation, RunMemory } from "./memory-tool.ts";
+import type { MessageQuote } from "./message-quotes.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
-  type UpdateViewWire,
   type InboxViewWire,
   type InboxConversationPageWire,
   type InboxTaskDetailWire,
@@ -9,7 +14,6 @@ import {
   type InboxSendResultWire,
   type InboxPeopleWire,
 } from "./generated-wire.ts";
-export type UpdateView = UpdateViewWire;
 /** The MetaTeam inbox: connection state, unread facts and conversations. */
 export type InboxView = InboxViewWire;
 export type InboxConversation = InboxView["conversations"][number];
@@ -75,6 +79,12 @@ export type AccountErrorCode =
   | "credential_store_read_failed"
   | "credential_store_write_failed"
   | "credential_store_delete_failed"
+  | "credential_store_read_locked"
+  | "credential_store_write_locked"
+  | "credential_store_delete_locked"
+  | "credential_store_read_denied"
+  | "credential_store_write_denied"
+  | "credential_store_delete_denied"
   | "generation_mismatch"
   | "recovery_state_invalid"
   | "refresh_schedule_failed"
@@ -253,7 +263,15 @@ export type AccountView = {
       errorCode: AccountErrorCode;
       safeDiagnostic: string;
     };
+    /** The account's VIP level; null while the Host does not know it. */
+    vipLevel: number | null;
   };
+  /**
+   * Names the picture the Host holds for the signed-in account, asked of the
+   * thumbnail tier as an `accountAvatar` target; null shows the neutral one.
+   * A new picture, or another account's, is a new value.
+   */
+  avatarRevision: string | null;
 };
 export type ModelsErrorCode =
   | "none"
@@ -265,8 +283,7 @@ export type ModelsErrorCode =
   | "catalog_too_large"
   | "no_models"
   | "operation_in_progress"
-  | "local_resource_exhausted"
-  | "credentials_retained";
+  | "local_resource_exhausted";
 export const reasoningEfforts = [
   "minimal",
   "low",
@@ -276,25 +293,34 @@ export const reasoningEfforts = [
   "max",
 ] as const;
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
-/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+/** The efforts a Metask model offers, in catalog order, and the one its next Run uses. */
 export type ReasoningEffortChoice = {
   efforts: ReasoningEffort[];
-  selected: ReasoningEffort | null;
+  selected: ReasoningEffort;
 };
 export type ReasoningEffortResult = {
   accepted: boolean;
-  errorCode: "none" | "unavailable" | "persistence_failed";
+  errorCode: "none" | "unavailable" | "read_failed" | "persistence_failed";
 };
+/**
+ * Why the account may not use a Metask model yet: its VIP level is too low.
+ * `minLevel` is the level that opens it, null when Metask names none.
+ */
+export type VipLock = { minLevel: number | null };
 export type CatalogModelView = {
   id: string;
   displayName: string;
   metadata: ModelMetadata;
   metadataProvenance: ModelMetadataProvenance;
   reasoningEffort: ReasoningEffortChoice | null;
+  /** Null when the account may use the model. */
+  vipLock: VipLock | null;
 };
 export type ModelsView = {
   availability: ModelsCatalogState;
-  persistenceHealth: "ready" | "recovery_required" | "unavailable";
+  /** `read_failed`: not read at start, and left as it was. */
+  persistenceHealth:
+    "ready" | "read_failed" | "outcome_unknown" | "unavailable";
   providers: {
     id: string;
     displayName: string;
@@ -330,17 +356,32 @@ export type ExecutionCommandResult = {
   errorCode: ExecutionCommandErrorCode;
   attemptId: null;
 };
+/** The source an accepted provider create committed, as `customProviders[]` publishes it. */
+export type CreatedProvider = Pick<
+  CustomProviderView,
+  "id" | "providerRevision" | "sourceGeneration" | "catalogGeneration"
+>;
+/**
+ * A provider create's receipt: the source an accepted create committed (null
+ * when refused), and the security epoch the Host answered in.
+ */
+export type ProviderCreateResult = ExecutionCommandResult & {
+  provider: CreatedProvider | null;
+  securityEpoch: string;
+};
 export type PresentationAnchor = {
   afterOutputCount: number;
   presentationOrder: string;
 };
 export type FileReferenceView = {
-  presentationAnchor?: PresentationAnchor | null;
-  generatedImage?: true;
-  generatedVideo?: true;
   id: string;
   title: string;
   displayPath: string;
+};
+/** A file the text of a reply may name by its display path. */
+export type RunFileLink = FileReferenceView & {
+  /** Where it is in the Workspace; empty when it cannot be opened by name. */
+  path: string;
 };
 export type PreviewMediaType = "image/png" | "image/jpeg" | "image/webp";
 export type WorkspaceDirectory = {
@@ -350,12 +391,21 @@ export type WorkspaceDirectory = {
   redacted: boolean;
 };
 
+/// An original's size as it is shown, upright.
+export type PreviewSourceSize = { width: number; height: number };
 export type FilePreviewImage = {
   readonly id: string;
   readonly mediaType: PreviewMediaType;
   readonly width: number;
   readonly height: number;
+  /// Set when this is the Host's fit of an original past the WebView limits:
+  /// the original's own size. Null when it is the original.
+  readonly original: PreviewSourceSize | null;
   readonly src: string;
+  /** What `src` is of, where that is a blob URL its release revokes. */
+  readonly bytes?: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version?: string;
   readonly securityEpoch: string;
   valid: () => boolean;
   /** Whether what it was checked under still holds, released or not. */
@@ -363,52 +413,98 @@ export type FilePreviewImage = {
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
-export type FilePreviewVideo = {
+/// A video or an audio file to be played from this window, at the address the
+/// Host serves it from until its release.
+export type FilePreviewPlayback = {
   readonly src: string;
+  /** Of the content: the same content has the same one. */
+  readonly version: string;
   valid: () => boolean;
   subscribe: (changed: () => void) => () => void;
 };
-export const maxPreviewVideoBytes = 64 * 1024 * 1024;
-// Host ceilings for the two media tiers. The viewer tier refuses an original
-// above its own limit, so a chip whose original is larger offers no viewer
-// entry at all instead of an entry that is certain to fail.
+/// The largest video or audio file the Host hands over.
+export const maxPreviewPlaybackBytes = 64 * 1024 * 1024;
+export const audioMediaTypes = [
+  "audio/mpeg",
+  "audio/wav",
+  "audio/mp4",
+  "audio/flac",
+] as const;
+/// The largest Office document the Host hands over.
+export const maxPreviewDocumentBytes = 64 * 1024 * 1024;
+export const documentFormats = {
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    "docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+    "pptx",
+} as const;
+export type DocumentMediaType = keyof typeof documentFormats;
+export type DocumentFormat = (typeof documentFormats)[DocumentMediaType];
+/// An Office document held whole in this window until its release.
+export type FilePreviewDocument = {
+  readonly format: DocumentFormat;
+  /** Null once released. */
+  readonly bytes: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version: string;
+  valid: () => boolean;
+  subscribe: (changed: () => void) => () => void;
+};
+/// Why a file of a kind that could be shown is not.
+export type FilePreviewReason =
+  "capacity" | "image_limit" | "animated_image" | "document_limit";
+// Host ceilings for the two media tiers. The viewer tier delivers an original
+// within the WebView limits as it is, and a fit of one past them; past the
+// derivation limits nothing is derived, so a chip whose original is larger
+// offers no viewer entry at all instead of an entry that is certain to fail.
 export const maxPreviewImageBytes = 10 * 1024 * 1024;
-export const maxAttachmentThumbnailBytes = 160 * 1024;
-export const maxAttachmentThumbnailSide = 256;
+export const maxDerivedSourceBytes = 64 * 1024 * 1024;
+export const maxDerivedSourceSide = 16384;
+export const maxFittedImageSide = 4096;
+export const maxFittedImagePixels = 8294400;
+// The reduced tier: a Workspace image's thumbnail, and an attachment chip's
+// smaller one, both whole in one answer.
+export const maxReducedImageBytes = 384 * 1024;
+export const maxReducedImageSide = 1024;
 export type FilePreview = {
   image?: FilePreviewImage;
-  video?: FilePreviewVideo;
+  video?: FilePreviewPlayback;
+  audio?: FilePreviewPlayback;
+  document?: FilePreviewDocument;
   state:
     "ready" | "missing" | "restricted" | "unsupported" | "changing" | "error";
   content: string;
   truncated: boolean;
   redacted: boolean;
-  reason?: "capacity" | "image_limit" | "animated_image";
+  reason?: FilePreviewReason;
   release?: () => void;
 };
 export type FilePreviewResponse = Omit<
   FilePreview,
-  "image" | "video" | "state" | "reason" | "release"
+  "image" | "video" | "audio" | "document" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
-  reason?: "image_limit" | "animated_image";
-  image?: {
-    token: string;
+  reason?: FilePreviewReason;
+  image?: HandedOver & {
     mediaType: PreviewMediaType;
     sizeBytes: number;
     width: number;
     height: number;
-    chunkBytes: number;
+    original: PreviewSourceSize | null;
     securityEpoch: string;
   };
-  video?: {
-    token: string;
-    mediaType: "video/mp4";
-    sizeBytes: number;
-    chunkBytes: number;
-    securityEpoch: string;
-  };
+  video?: WholeDescriptor<"video/mp4">;
+  audio?: WholeDescriptor<(typeof audioMediaTypes)[number]>;
+  document?: WholeDescriptor<DocumentMediaType>;
 };
+type WholeDescriptor<MediaType extends string> = HandedOver & {
+  mediaType: MediaType;
+  sizeBytes: number;
+  securityEpoch: string;
+};
+/// Where the content is loaded from. The same content has the same version.
+type HandedOver = { address: string; version: string };
 /// One Workspace file, in the shape its kind declares: a file a Run already
 /// refers to, a delivered output, or a path in the Task's Workspace. The Host
 /// alone decides which file that is; no kind carries an absolute path.
@@ -428,11 +524,11 @@ export type FileTarget =
       path: string;
     };
 /// What one file is right now, by its content. `previewable` is whether the
-/// Workspace preview of it shows anything; an image always does, and a video is
-/// played where it is.
+/// Workspace preview of it shows anything; an image and audio always do, and a
+/// video is played where it is.
 export type FileDescription =
   | { kind: "image"; sizeBytes: string; width: number; height: number }
-  | { kind: "video"; sizeBytes: string }
+  | { kind: "video" | "audio"; sizeBytes: string }
   | { kind: "file"; sizeBytes: string; previewable: boolean };
 export type FileDescriptionResult =
   | { state: "ready"; file: FileDescription }
@@ -456,31 +552,42 @@ export type MediaTarget =
       message: MessageIdentity;
       index: number;
     };
-/// One synchronous answer per chip: the derived PNG arrives inline, so this
-/// tier has no grant, no chunk reader and nothing held between calls.
-export type AttachmentThumbnailResponse =
+/// The signed-in account's picture, by the revision the Account view named.
+/// It has a thumbnail and no viewer.
+export type AccountAvatarTarget = { kind: "accountAvatar"; revision: string };
+/// What a thumbnail may be asked of: a Workspace file by any of its
+/// identities, a registered attachment, or the account's picture.
+export type ThumbnailTarget = FileTarget | MediaTarget | AccountAvatarTarget;
+/// One answer per thumbnail: the derived image arrives whole, so this tier has
+/// no grant, no chunk reader and nothing held between calls. A Workspace
+/// image's is derived from its current content; an attachment chip's was
+/// derived when it was staged and does not record the original's size.
+export type MediaThumbnailResponse =
   | {
       state: "ready";
       thumbnail: {
-        mediaType: PreviewMediaType;
+        mediaType: "image/png" | "image/jpeg" | "image/webp";
         sizeBytes: number;
         width: number;
         height: number;
+        source: PreviewSourceSize | null;
         securityEpoch: string;
         dataBase64: string;
       };
     }
-  | {
-      state: "missing" | "restricted" | "unsupported" | "error";
-    };
-export type AttachmentThumbnailResult =
+  | { state: "unsupported"; reason?: "image_limit" | "animated_image" }
+  | { state: "busy" | "missing" | "restricted" | "changing" | "error" };
+export type MediaThumbnailResult =
   | {
       state: "ready";
       image: FilePreviewImage;
+      /// The original's size, upright, when the Host knows it.
+      source: PreviewSourceSize | null;
       release: () => void;
     }
+  | { state: "unsupported"; reason?: "image_limit" | "animated_image" }
   | {
-      state: "missing" | "restricted" | "unsupported" | "error" | "capacity";
+      state: "missing" | "restricted" | "changing" | "error" | "capacity";
     };
 export type FilePreviewLoadOptions = {
   signal?: AbortSignal;
@@ -504,6 +611,14 @@ export type RunFileChanges = {
   observation: "collecting" | "complete" | "incomplete";
   changes: FileChangeView[];
 };
+/** What one Run changed, in a Task's list of them. Never empty. */
+export type ListedFileChanges = { runId: string; changes: FileChangeView[] };
+export type FileChangeCursor = { runId: string; order: string };
+/** A page of a Task's file changes; `next` is where the next one goes on. */
+export type FileChangesPage = {
+  runs: ListedFileChanges[];
+  next: FileChangeCursor | null;
+};
 export type FileChangeDiffResult =
   | {
       status: "ready";
@@ -525,6 +640,10 @@ export type ToolPresentation =
     }
   | {
       kind: "write";
+      target: string;
+    }
+  | {
+      kind: "skill";
       target: string;
     }
   | {
@@ -571,7 +690,9 @@ export type ToolPresentation =
         bytes: string | null;
         content: string;
       } | null;
-    };
+    }
+  | ScheduledTasksToolPresentation
+  | MemoryToolPresentation;
 export type ToolView = {
   afterOutputCount: number | null;
   bash: {
@@ -589,7 +710,14 @@ export type ToolView = {
   errorDetail: string | null;
   id: string;
   order: string;
+  /** The name the model calls the tool by; an alias for a connector's. */
   name: string;
+  /** A connector's own name for its tool; null when it was not recorded. */
+  mcpToolName: string | null;
+  /** The MCP namespace of the connector the call went to. */
+  connectorNamespace: string | null;
+  /** The answered request that let this call run, as `uiHistory` keeps it. */
+  approvalRequestId: string | null;
   input: string;
   progress: string;
   content: string;
@@ -623,12 +751,24 @@ export const processToolKinds = [
   "view_image",
   "generate_image",
   "generate_video",
+  "generate_audio",
   "deliver_file",
   "skill",
+  "manage_mcp",
+  "scheduled_tasks",
+  "memory",
   "mcp",
   "other",
 ] as const;
 export type ProcessToolKind = (typeof processToolKinds)[number];
+/** A step as a process line names it. For `mcp` the target is the
+ * connector's own name for the tool. */
+export type ProcessStep = {
+  order: string;
+  kind: ProcessToolKind;
+  target: string | null;
+  connectorNamespace: string | null;
+};
 export type RunProcess = {
   revision: string;
   segments: {
@@ -636,18 +776,20 @@ export type RunProcess = {
     firstOrder: string;
     lastOrder: string;
     tools: Partial<Record<ProcessToolKind, number>>;
+    /** What succeeded: files for `read`, `write` and `edit`, each counted
+     * once, and calls for every other kind. */
+    completed: Partial<Record<ProcessToolKind, number>>;
+    /** The files the group changed, by the paths `fileChanges` shows; empty
+     * when they are too many or cannot all be named. */
+    changedFiles: { kind: "write" | "edit"; path: string }[];
+    /** Its last call and how that ended; null when the group only thought. */
+    lastTool: (ProcessStep & { state: ToolView["state"] }) | null;
     failed: number;
     unfinished: number;
     thinking: number;
-    firstTool: { kind: ProcessToolKind; target: string | null } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
-    running: {
-      order: string;
-      kind: ProcessToolKind;
-      target: string | null;
-      startedAtMs: string | null;
-    } | null;
+    running: (ProcessStep & { startedAtMs: string | null }) | null;
   }[];
   thinkingLive?: {
     order: string;
@@ -671,8 +813,7 @@ export type ThinkingView = {
  * `linksComplete` is false when some paths were left out.
  */
 export type RunFileReferences = {
-  media: FileReferenceView[];
-  links: FileReferenceView[];
+  links: RunFileLink[];
   linksComplete: boolean;
 };
 export type RunProcessPage = {
@@ -703,6 +844,8 @@ export type TaskRunInput =
   | {
       kind: "text";
       text: string;
+      /** What the message quotes; absent when it quotes nothing. */
+      quotes?: MessageQuote[];
     }
   | {
       kind: "skill";
@@ -710,6 +853,7 @@ export type TaskRunInput =
       catalogRevision: string;
       selectionRevision: string;
       argumentValues: string[];
+      quotes?: MessageQuote[];
     }
   | {
       kind: "multimodal";
@@ -717,6 +861,7 @@ export type TaskRunInput =
       attachmentTokens: string[];
       /** The Skill the user selected for this message (#201). */
       skill: TaskRunSkillSelection | null;
+      quotes?: MessageQuote[];
     };
 /** An exact Skill selection without arguments; the message text is the user's. */
 export type TaskRunSkillSelection = {
@@ -827,6 +972,8 @@ export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
   protocol: Protocol;
+  /** The effort the plan's next run uses; null when the model offers none. */
+  reasoningEffort: ReasoningEffort | null;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
@@ -896,19 +1043,18 @@ export type ScheduledTaskView = {
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
+  /** The effort picked in the form; null when none was. */
+  reasoningEffort: ReasoningEffort | null;
   approvalMode: ApprovalMode;
-  input: Extract<
-    TaskRunInput,
-    {
-      kind: "text";
-    }
-  >;
+  input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
 };
 export type RunInputView =
   | {
       kind: "text";
       text: string;
+      /** What the message quotes; absent when it quotes nothing. */
+      quotes?: readonly MessageQuote[];
       redacted: boolean;
     }
   | {
@@ -918,6 +1064,7 @@ export type RunInputView =
       invocationName: string;
       displayName: string;
       argumentValues: string[];
+      quotes?: readonly MessageQuote[];
       redacted: boolean;
     }
   | {
@@ -948,8 +1095,19 @@ export type RunInputView =
       >;
       /** The Skill selected for this message, as it executed. */
       skill: RunInputSkillView | null;
+      quotes?: readonly MessageQuote[];
       redacted: boolean;
+    }
+  | {
+      /** The Run sent a failed turn's request again: it holds no message. */
+      kind: "retry";
+    }
+  | {
+      /** The Run went on toward the Task's goal by itself: nor does this. */
+      kind: "goal";
     };
+/** An input the user sent. */
+export type SentInputView = Exclude<RunInputView, { kind: "goal" }>;
 export type RunInputSkillView = {
   skillId: string;
   catalogRevision: string;
@@ -1014,27 +1172,68 @@ export const runGuidances = [
   "account_settings",
   "model_settings",
   "recharge",
+  "membership",
   "review_context",
   "revise_instruction",
   "wait",
-  "prepare_retry",
   "review_changes",
   "review_permissions",
   "review_image_input",
   "compact_conversation",
   "review_connector",
   "review_workspace",
+  "check_network",
+  "check_network_and_endpoint",
   "none",
 ] as const;
 export const runProviderReasons = [
   "metask_insufficient_balance",
   "metask_account_suspended",
+  "metask_vip_level_required",
+  "metask_concurrency_limited",
 ] as const;
+/** Why a Run ended and the one place that can fix it, if any. */
 export type RunFeedback = {
   guidance: (typeof runGuidances)[number];
   reason: (typeof runProviderReasons)[number] | null;
-  offerInputPreparation: boolean;
   retryUnsent?: true;
+  collapseDetails?: true;
+};
+/** Why the execution process that took a Run's turn went (#701). */
+export const executionLosses = ["resource_exhaustion", "unexpected"] as const;
+export type ExecutionLoss = (typeof executionLosses)[number];
+/** Why a turn the Conversation lost cannot be continued (#701). */
+export const recoveryBlockers = [
+  "insertion_unknown",
+  "request_unavailable",
+  "record_unavailable",
+] as const;
+export type RecoveryBlocker = (typeof recoveryBlockers)[number];
+/**
+ * What may be done about a Run's ended turn now, decided by the Host on the
+ * whole Task: send its failed request again, continue it with a message, or
+ * the reason a lost turn cannot be continued.
+ */
+export type RunRecovery =
+  | { action: "retry" | "continue"; blocker: null }
+  | { action: null; blocker: RecoveryBlocker };
+/** What starting the execution process meets now (#701). */
+export const executionAvailabilities = [
+  "available",
+  "held",
+  "deferred",
+  "paused",
+] as const;
+export const executionRefusals = [
+  "shared_folder_moved",
+  "shared_folder_unusable",
+] as const;
+export type ExecutionStatus = {
+  availability: (typeof executionAvailabilities)[number];
+  restartAvailable: boolean;
+  /** Only while starts are paused because the process will not run as this
+   * window starts it. */
+  refusal?: (typeof executionRefusals)[number];
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1074,6 +1273,8 @@ export type RunTerminal = {
   modelError: RunModelError | null;
   environmentFault: RunEnvironmentFault | null;
   feedback: RunFeedback;
+  /** Recorded for this Run when its execution process was lost. */
+  executionLoss: ExecutionLoss | null;
 };
 export type RunOutput = {
   commentary: string[];
@@ -1127,6 +1328,7 @@ export const fileActionStates = [
   "revealed",
   "saved",
   "registered",
+  "outputs_full",
   "opened",
   "open_unsupported",
   "open_failed",
@@ -1156,15 +1358,30 @@ export type FileActionHandler = (
 ) => Promise<FileActionState>;
 export const fileOpenKinds = ["browser", "default_app"] as const;
 export type FileOpenKind = (typeof fileOpenKinds)[number];
-export type DeliveredOutputView = {
+export const outputKinds = ["image", "video", "audio", "file"] as const;
+export type OutputKind = (typeof outputKinds)[number];
+/// One output of a Run, whatever made it: what it is and where it shows in
+/// the reply decide how it is shown. `kind`, `anchor` and `sizeBytes` are null
+/// only for records from older history: a delivery with no kind or place, or
+/// generated media with no bytes to check against. `contentVersion` is opaque:
+/// a new one means the output holds other content than before, so what was
+/// read of it is read again. It is null when there is no size, or the path is
+/// hidden.
+export type OutputView = {
   updated?: true;
   // Where the Host opens this file; absent when it does not.
   open?: FileOpenKind;
   id: string;
   displayPath: string;
-  sizeBytes: string;
+  // What the reply calls the file, where a later turn renamed it.
+  replyPath?: string;
+  kind: OutputKind | null;
+  anchor: PresentationAnchor | null;
+  sizeBytes: string | null;
+  contentVersion: string | null;
   redacted: boolean;
 };
+export type ConversationOutputView = OutputView & { runId: string };
 export type InstructionUseState =
   | "applied"
   | "absent"
@@ -1204,10 +1421,38 @@ export type RunView = {
   submittedAtUnixMs: string | null;
   finishedAtUnixMs: string | null;
   instructions: RunInstructions | null;
+  /** What memory the Run carried; null for history from before this Host. */
+  memory: RunMemory | null;
   id: string;
   conversationCoverage: ConversationCoverage;
   /** Whether this run's own message can still be edited and rerun from. */
   editAdmitted: boolean;
+  /** What may be done about this Run's ended turn now; null for nothing. */
+  recovery: RunRecovery | null;
+  /**
+   * The model has lost this turn for good: the Conversation left it out, no
+   * later turn took it up, and none can from the latest one.
+   */
+  forgotten: boolean;
+  /**
+   * Why the shared conversation does not have this turn, so that the model
+   * does not remember it. Absent for every other turn.
+   */
+  leftConversation?: "rewound" | "not_saved";
+  /** Only of a message AgentCore did not take in, because it or one before it
+   * is over the model's context window by itself. */
+  refusedInput?: {
+    kind: "message_too_long" | "earlier_message_too_long";
+    /** Its text is still to go back into the input. */
+    returned: boolean;
+    /** It was an edit in a shared conversation, which has lost the turn it was
+     * to replace. */
+    replacedTurnGone: boolean;
+    /** The Run whose message to edit when an earlier one is in the way. */
+    goBackTo: string | null;
+  };
+  /** Core compacted the Conversation by itself while this Run worked. */
+  contextCompacted: boolean;
   phase: RunPhase;
   permissionProfile: PermissionProfile;
   permissionInteraction: PermissionInteraction;
@@ -1231,9 +1476,25 @@ export type RunView = {
   process: RunProcess;
   fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
-  outputs: DeliveredOutputView[];
+  outputs: OutputView[];
+  /** Only of a turn that ended without some of the files it had made. */
+  mediaJobs?: Record<"video" | "audio", LeftMediaCounts>;
+};
+/** How many files the gateway still makes for an ended turn, and how many
+ * will not come. */
+export type LeftMediaCounts = {
+  making: number;
+  lost: number;
+  waitingForWorkspace: number;
+  savedWaitingForWorkspace: number;
 };
 export type ConversationContext = {
+  /** What the Conversation takes up of its model's window; null while no
+   * reading holds for the Conversation and the model the Task has now. */
+  usage: {
+    usedTokens: string;
+    windowTokens: string;
+  } | null;
   pressure: {
     sourceRunId: string;
     currentTokens: string;
@@ -1241,13 +1502,6 @@ export type ConversationContext = {
     autoCompactThreshold: string;
     blockingLimit: string;
     severity: "warning" | "critical";
-  } | null;
-  lastAutoCompact: {
-    sourceRunId: string;
-    dropped: string;
-    kept: string;
-    beforeTokens: string;
-    afterTokens: string;
   } | null;
 };
 export const compactPhases = [
@@ -1313,6 +1567,7 @@ export type PendingUi = {
   presentation:
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
+    | ScheduledTasksPermissionPresentation
     | null;
   previousPolicy?: true;
   availableChoices: PermissionChoice[];
@@ -1331,6 +1586,13 @@ export type PendingUi = {
     | null;
   /** What a remembered answer covers when MetaWork offers its own scope. */
   remember: PermissionRemember | null;
+  /**
+   * Why a card that would offer to remember an allow offers only once: the
+   * reviewer judged a deny, the card hides part of the request, or a command
+   * runs code from a file or its own text. Null when the card offers
+   * `allow_session`, or would not offer it anyway.
+   */
+  onceOnly: PermissionOnceOnly | null;
   /** Why MetaWork leaves the request to a person, when it knows. */
   reason: PermissionReason | null;
   /**
@@ -1366,11 +1628,17 @@ export type PermissionRemember =
       target: string | null;
     }
   | { kind: "domain"; host: string };
+export type PermissionOnceOnly =
+  "reviewer_denied" | "hidden_content" | "runs_code";
 export type PermissionReason =
   | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }
   | { kind: "unverifiable_path" | "unverifiable_url" };
-export type PermissionChoice =
-  "deny_once" | "deny_session" | "allow_once" | "allow_session";
+/**
+ * A choice a permission card offers. No card offers a remembered denial
+ * (`deny_session`): the Bridge still accepts one, but the Renderer never
+ * sends it.
+ */
+export type PermissionChoice = "deny_once" | "allow_once" | "allow_session";
 export type PermissionReviewCause =
   | "unavailable"
   | "reviewer_concern"
@@ -1409,6 +1677,12 @@ export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | "policy" | null;
+  /**
+   * Why MetaWork's own rules answered: a remembered choice (`grant`), a hard
+   * limit, or a host the user wrote in the Task. Present exactly when
+   * `answeredBy` is `policy`.
+   */
+  policyBasis: "grant" | "hard_limit" | "user_named_host" | null;
   reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
@@ -1422,7 +1696,9 @@ export type UiRecord = {
     | "denied_session"
     | "cancelled"
     /** Nobody answered a scheduled run's request in time: the step was skipped. */
-    | "unanswered";
+    | "unanswered"
+    /** The user inserted a message the model had not seen: the step was dropped. */
+    | "skipped_for_input";
   agentRequestId: string;
   permission: PermissionHistory | null;
   detail: string;
@@ -1529,8 +1805,112 @@ export const sendInputReasons = [
   "combined_input_too_large",
   "checkpoint_failed",
   "schedule_failed",
+  "previous_run_ended",
+  "continue_unavailable",
+  "conversation_moved_on",
+  "edit_continued_elsewhere",
+  "shared_conversation_unavailable",
+  "model_not_changed",
+  "edit_model_not_changed",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
+/** What the user chose for a message sent while a Run is running. */
+export type InputDelivery = "next_run" | "current_run";
+/** Why a queued message cannot be inserted into the Run in flight now. */
+export const insertBlockers = [
+  "not_waiting",
+  "rewind",
+  "unsupported_input",
+  "no_run",
+  "skill_run",
+  "run_finishing",
+  "run_stopping",
+  "capacity_reached",
+] as const;
+export type InsertBlocker = (typeof insertBlockers)[number];
+/** Why an insert the user asked for did not fit the Run it named. */
+export const insertNotices = [
+  "combined_input_too_large",
+  "checkpoint_budget_required",
+  "resource_limit",
+] as const;
+export type InsertNotice = (typeof insertNotices)[number];
+/** Where a waiting message stands in its Task's queue. */
+export type WaitingInputQueue = {
+  phase: "queued" | "inserting" | "starting";
+  insertBlocker: InsertBlocker | null;
+  insertNotice: InsertNotice | null;
+};
+export type InsertInputResult = { taskId: string; operationId: string } & (
+  | { accepted: true; reason: null }
+  | { accepted: false; reason: InsertBlocker | "task_unavailable" }
+);
+/** Of a queued message asked for in place of the Run in flight. */
+export type InterruptInputResult = { taskId: string; operationId: string } & (
+  | { accepted: true; reason: null }
+  | {
+      accepted: false;
+      reason:
+        | InsertBlocker
+        | "run_changed"
+        | "history_unconfirmed"
+        | "task_unavailable";
+    }
+);
+export const withdrawInputReasons = [
+  "not_waiting",
+  "starting",
+  "task_unavailable",
+] as const;
+export type WithdrawInputResult = { taskId: string; operationId: string } & (
+  | { withdrawn: true; reason: null }
+  | { withdrawn: false; reason: (typeof withdrawInputReasons)[number] }
+);
+/** Why a waiting message was not stopped (#701): never that it is starting. */
+export const stopInputReasons = withdrawInputReasons;
+export type StopInputResult = { taskId: string; operationId: string } & (
+  | { stopped: true; reason: null }
+  | { stopped: false; reason: (typeof stopInputReasons)[number] }
+);
+export type TurnStartAnswerResult = { taskId: string; operationId: string } & (
+  { answered: true; reason: null } | { answered: false; reason: "stale" }
+);
+export type TurnStartView = {
+  state: "reading" | "question" | "returned" | "notice";
+  operationId: string | null;
+  revision: string;
+  projectUnreadable: boolean;
+  referencesUnresolved: boolean;
+  previousUnreturned: boolean;
+  projectReason:
+    | "access_denied"
+    | "not_regular_file"
+    | "outside_workspace"
+    | "not_utf8"
+    | "invalid_path"
+    | "io_error"
+    | null;
+  globalReason:
+    | "access_denied"
+    | "not_regular_file"
+    | "outside_workspace"
+    | "not_utf8"
+    | "invalid_path"
+    | "io_error"
+    | null;
+  skillSkipped: boolean;
+};
+export const deleteInputReasons = ["not_stopped", "task_unavailable"] as const;
+export type DeleteInputResult = { taskId: string; operationId: string } & (
+  | { deleted: true; reason: null }
+  | { deleted: false; reason: (typeof deleteInputReasons)[number] }
+);
+export const executionRestartOutcomes = [
+  "resumed",
+  "not_held",
+  "shutting_down",
+] as const;
+export type ExecutionRestartOutcome = (typeof executionRestartOutcomes)[number];
 export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;
@@ -1556,9 +1936,11 @@ export type InputSubmission = {
 export type WaitingInputView = {
   inputSize?: InputSizeLimit;
   submission: InputSubmission;
-  input: RunInputView;
+  input: SentInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
   reason: SendInputReason | null;
+  /** Non-null while the message is in the queue, which an edit never is. */
+  queue: WaitingInputQueue | null;
   blockingTaskId?: string;
   retryAvailable?: true;
 };
@@ -1568,6 +1950,7 @@ export type AdditionalInputView = {
   afterOutputCount: number;
   operationId: string;
   text: string;
+  quotes?: readonly MessageQuote[];
   redacted: boolean;
   sequence: number | null;
   adoptedTurn: number | null;
@@ -1599,6 +1982,25 @@ export const taskActionBlockers = [
 ] as const;
 export type TaskActionBlocker = (typeof taskActionBlockers)[number];
 
+export const goalStops = [
+  "no_action",
+  "limit",
+  "unfinished",
+  "pending",
+  "paused",
+] as const;
+
+/** What the Task works toward by itself, until the app closes. */
+export type TaskGoalView = {
+  objective: string;
+  /** Rounds that began by themselves since the user last said to go on. */
+  rounds: number;
+  maxRounds: number;
+  /** Why it goes on no further; null while it does. */
+  stopped: (typeof goalStops)[number] | null;
+  resumable: boolean;
+};
+
 export const modelInputBlockers = [
   "binding_unavailable",
   "models_catalog_loading",
@@ -1608,8 +2010,216 @@ export const modelInputBlockers = [
   "metask_connection_unavailable",
 ] as const;
 
+export const sharedStates = [
+  "closed",
+  "free",
+  "held_idle",
+  "held_busy",
+  "held_unsupported",
+  "handing_over",
+  "requesting",
+  "deleted",
+  "too_large",
+  "unavailable",
+  "syncing",
+  "idle",
+  "busy",
+  "yielding",
+] as const;
+export const sharedProducts = ["metacodes", "metawork", "other"] as const;
+export const sharedBusyReasons = [
+  "run",
+  "compact",
+  "awaiting_user",
+  "background_job",
+  "migrating",
+] as const;
+export const newTasksNotSharedReasons = [
+  "turned_off",
+  "metacodes_elsewhere",
+  "metacodes_fell_back",
+  "network_path",
+  "confirming",
+  "unconfirmed",
+  "directory_missing",
+  "cannot_open",
+  "not_absolute",
+  "overlaps_metawork",
+  "path_unusable",
+  "no_home",
+] as const;
+export const sharedFolderStates = ["confirming", "not_this_run"] as const;
+export const sharedRootProblems = ["unavailable", "moved", "emptied"] as const;
+export const sharedTakeovers = [
+  "none",
+  "confirming",
+  "asking",
+  "requesting",
+  "refused",
+] as const;
+export const sharedRefusals = [
+  "run",
+  "compact",
+  "awaiting_user",
+  "background_job",
+  "migrating",
+  "host_queue",
+  "host_busy",
+  "share_copy_unsaved",
+  "no_response",
+  "unsupported",
+  "request_pending",
+  "syncing",
+  "failed",
+] as const;
+export const sharedNotices = [
+  "none",
+  "now_free",
+  "not_taken_over",
+  "already_free",
+  "lost_race",
+  "message_returned",
+  "load_failed",
+  "copy_unwritable",
+  "checkpoint_unusable",
+] as const;
+export const sharedTaskActions = [
+  "take_over",
+  "confirm",
+  "cancel",
+  "retry",
+  "open_from_copy",
+  "dismiss",
+] as const;
+export type SharedTaskAction = (typeof sharedTaskActions)[number];
+/** A Task's row about the conversation it shares. */
+export type TaskSharingRow = {
+  /** Null until it was looked at. */
+  state: (typeof sharedStates)[number] | null;
+  product: (typeof sharedProducts)[number];
+};
+/** One part of a message somebody wrote elsewhere, as far as it is shown. */
+export type SharedMessagePart =
+  | { kind: "text"; text: string }
+  | { kind: "tool_use"; id: string; name: string; input: string }
+  | { kind: "tool_result"; id: string; content: string; failed: boolean }
+  | { kind: "image" }
+  | { kind: "unknown" };
+export type SharedMessage = {
+  index: number;
+  role: "user" | "assistant" | "other";
+  /** Something of it was left out for its length. */
+  truncated: boolean;
+  parts: SharedMessagePart[];
+};
+export type SharedMessagesPage = {
+  generation: string;
+  requestId: string;
+  /** Stale: the view names another version by now. */
+  state: "ready" | "stale";
+  /** The first message the Host holds: what is before it was let go. */
+  first: number;
+  messages: SharedMessage[];
+  next: number | null;
+};
+export const sharedSegmentKinds = [
+  "interrupted_run",
+  "metacodes",
+  "other",
+] as const;
+/** Messages of the shared conversation, both ends included, that the Task's
+ * history has taken in without having written them. */
+export type SharedSegment = {
+  first: number;
+  last: number;
+  kind: (typeof sharedSegmentKinds)[number];
+  /** The Run they follow; null before the first one. */
+  afterRunId: string | null;
+};
+export const sharedSegmentStates = [
+  "loading",
+  "ready",
+  "failed",
+  "gone",
+] as const;
+export type SharedSegments = {
+  /** Gone: the Task shares nothing any more. */
+  state: (typeof sharedSegmentStates)[number];
+  /** What can be read now, page by page. */
+  version: number | null;
+  /** Earlier ones that are not listed. */
+  omitted: number;
+  items: SharedSegment[];
+};
+/** What the open Task tells of the conversation it shares. */
+export type TaskSharing = {
+  state: (typeof sharedStates)[number];
+  product: (typeof sharedProducts)[number];
+  pid: number | null;
+  reason: (typeof sharedBusyReasons)[number] | null;
+  sinceMs: number | null;
+  wakeups: number;
+  previousExecution: boolean;
+  checking: boolean;
+  loading: boolean;
+  loadFailed: boolean;
+  newerFormat: boolean;
+  root: (typeof sharedRootProblems)[number] | null;
+  takeover: (typeof sharedTakeovers)[number];
+  refusal: (typeof sharedRefusals)[number] | null;
+  notice: (typeof sharedNotices)[number];
+  /** It went on from the shared copy: grants of the session are gone. */
+  fromCopy: boolean;
+  /** Timed loops that ended when MetaWork let go of it. */
+  wakeupsEnded: number;
+  /** A message was not sent: somebody had just written there. */
+  messageReturned: boolean;
+  /** An edit was not sent: it can no longer replace its message. */
+  editReturned: boolean;
+  loaded: number;
+  controls: {
+    send: boolean;
+    /** Null: the button is not shown. */
+    takeOver: boolean | null;
+    rename: boolean;
+    archive: boolean;
+    delete: boolean;
+    change: boolean;
+    copy: boolean;
+  };
+  content: {
+    version: number;
+    total: number;
+    begins: number;
+    rewritten: boolean;
+    compactBoundary: number;
+    writer: (typeof sharedProducts)[number];
+    /** The Run it follows; null before the first one. */
+    afterRunId: string | null;
+  } | null;
+  /** The shared folder, when it is the trouble. */
+  folder: string | null;
+  /**
+   * With `too_large` alone: nobody can open the conversation any more, and
+   * whether the Task can go on in MetaWork from what was saved there.
+   */
+  canKeep?: boolean;
+};
 export type TaskView = {
-  conversationOutputs?: (DeliveredOutputView & { runId: string })[];
+  /** Only a Task that shares a conversation has it. */
+  sharing?: TaskSharing;
+  /**
+   * The Task is not shared any more, and nobody asked for that: its shared
+   * conversation could not be made. There until it is dismissed.
+   */
+  sharingEnded?: true;
+  /** Nor is this one, whose conversation got too large. Until dismissed. */
+  sharingOutgrown?: true;
+  /** It was shared once, and what is said now is saved in MetaWork alone. */
+  savedHereOnly?: true;
+  /** Only a Task others wrote in has it, also once it shares nothing. */
+  sharedSegments?: SharedSegments;
+  conversationOutputs?: ConversationOutputView[];
   modelInputBlocker?: (typeof modelInputBlockers)[number];
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;
@@ -1621,6 +2231,7 @@ export type TaskView = {
     reason: SendInputReason | null;
   };
   inputSubmissions: WaitingInputView[];
+  goal?: TaskGoalView;
   approvalMode: ApprovalMode;
   approvalRevision: string;
   availableApprovalModes: ApprovalMode[];
@@ -1652,6 +2263,8 @@ export type TaskView = {
     selectionRevision: string;
     state: "committed" | "outcome_unknown";
   } | null;
+  /** The effort of the Task's next Run; null when its model offers none. */
+  reasoningEffort: ReasoningEffort | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
   /** Null until this process creates the Session or a Run replaces its MCP selection. */
   mcpAuthority: TaskMcpAuthority | null;
@@ -1673,6 +2286,8 @@ export type TaskView = {
     | "authority_unavailable"
     | "runtime_unavailable"
     | "history_read_only"
+    /** Nothing has the conversation any more: it never goes on. */
+    | "conversation_lost"
     | null;
   continuationRecoveryAvailable: boolean;
   archived: boolean;
@@ -1777,9 +2392,40 @@ export type RunManifest = Pick<
   /**
    * Start of the Run's own input in its readable form (text, `/skill args`,
    * or text then attachment names), whitespace folded. Null when Product
-   * withholds it: a redacted input or one holding a known credential.
+   * withholds it: a redacted input or one holding a known credential. Empty
+   * for a retry, which has no message.
    */
   excerpt: string | null;
+};
+export const sharedChanges = ["rename", "archive", "delete"] as const;
+/** Why a change of a shared Task did not happen (`sharing.manage.Why`). */
+export const sharedChangeRefusals = [
+  "in_use",
+  "handing_over",
+  "content_changed",
+  "copies_differ",
+  "newer_format",
+  "busy",
+  "root_unavailable",
+  "root_moved",
+  "root_emptied",
+  "deleted",
+  "workspace_missing",
+  "no_answer",
+  "failed",
+] as const;
+export type SharedChangeRefusal = (typeof sharedChangeRefusals)[number];
+/** The copy a Task shares with other products. */
+export type SharedCopyView = {
+  /** Another product can see the conversation. */
+  published: boolean;
+  archiving: boolean;
+  /** A deletion waits until something can be said about the copy. */
+  deletionHeld: boolean;
+  refused: {
+    change: (typeof sharedChanges)[number];
+    why: SharedChangeRefusal;
+  } | null;
 };
 export type TaskSummary = Pick<
   TaskView,
@@ -1797,7 +2443,10 @@ export type TaskSummary = Pick<
   | "activeOperation"
   | "unreadCompletionRunId"
 > & {
+  sharing?: TaskSharingRow;
   lastReplyAtUnixMs?: string;
+  /** Left out of a Task that shares nothing. */
+  sharedCopy?: SharedCopyView;
   archiveBlocker: TaskActionBlocker | null;
   deleteBlocker: TaskActionBlocker | null;
   pinned: boolean;
@@ -1830,9 +2479,9 @@ export const emptyViewVersions: ViewVersions = {
   searchIndex: "0",
 };
 export type AppSnapshot = {
-  updates: UpdateView;
   inbox: InboxView;
   revision: string;
+  execution: ExecutionStatus;
   blockVersions: ViewVersions;
   securityEpoch: string;
   historyEpoch: string;
@@ -1849,12 +2498,25 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runManifest: RunManifest[];
     task: TaskView;
+    turnStart: TurnStartView | null;
+    officeRequest: OfficeRequestView | null;
   } | null;
   historyPage: {
     beforeRunId: string;
     nextBeforeRunId: string | null;
     runs: RunView[];
   } | null;
+  /** Only while new Tasks are shared: the folder they are shared in, null when
+   * the Host cannot show it. Never beside `newTasksNotShared`. */
+  newTasksShared?: { path: string | null };
+  /** Only while new Tasks are not shared and the Host can show why. */
+  newTasksNotShared?: {
+    reason: (typeof newTasksNotSharedReasons)[number];
+    /** The folder MetaCodes uses, or else the shared one. */
+    path: string | null;
+  };
+  /** Only while the shared folder is not in use: whether it may still be. */
+  sharedFolder?: (typeof sharedFolderStates)[number];
   automaticWorkspaceRoot: {
     generation: string;
     mode: "system_default" | "custom" | null;
@@ -1943,7 +2605,9 @@ export type AppSnapshot = {
   metaskStopTargets: number;
   skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
+  mcpConnectors: McpConnector[];
   mcpInstallation: McpInstallation;
+  officeComponent: OfficeComponentView;
   workspaces: WorkspaceView[];
   scheduledTasks: ScheduledTaskView[] | null;
   tasks: TaskView[];
@@ -2002,7 +2666,9 @@ export type PersistenceRecoveryOutcome =
   | "unavailable"
   | "failed"
   | "outcome_unknown"
-  | "shutting_down";
+  | "shutting_down"
+  /** Nothing was replaced: the store can be read now, after a restart. */
+  | "readable";
 export type WorkspaceView = {
   id: string;
   epoch: string;
@@ -2012,7 +2678,8 @@ export type WorkspaceView = {
   displayName: string;
   canonicalRoot: string;
   redacted: boolean;
-  authorization: "available" | "removing" | "reauthorization_required";
+  authorization:
+    "available" | "removing" | "reauthorization_required" | "checking";
   lastRemovalFailure: "task_close_failed" | null;
   recentOrder: string;
   signals: {
@@ -2058,7 +2725,7 @@ export const skillSourceCheckReasons = [
   "unsupported_entry",
   "changed",
 ] as const;
-export const skillOriginEcosystems = ["agents", "claude", "codex"] as const;
+export const skillOriginEcosystems = ["agents"] as const;
 export const skillOriginScopes = ["personal", "project"] as const;
 export type SkillSourceRootId =
   "agents.user.default" | "agents.workspace.default";
@@ -2177,6 +2844,35 @@ export const mcpRuntimeStatusValues = [
   "disconnected",
 ] as const;
 export const mcpConnectionRecoveryValues = ["reconnecting", "stopped"] as const;
+/**
+ * Why an MCP server's row needs the person, in Product's terms; the
+ * Renderer words each code (`mcp.diagnostic.<code>`). Product writes no
+ * sentence. `__fixtures__/mcp-diagnostics.fixture` lists every code Product
+ * writes; both ends test against it.
+ */
+export const mcpDiagnosticValues = [
+  "runtime_outcome_unknown",
+  "authorization_recovery_pending",
+  "connection_capacity_full",
+  "process_handshake_incomplete",
+  "executable_missing",
+  "executable_access_denied",
+  "executable_invalid",
+  "process_spawn_failed",
+  "host_resources_unavailable",
+  "process_stdio_closed",
+  "process_close_timed_out",
+  "refresh_not_scheduled",
+  "refresh_paused",
+  "catalog_expired",
+  "configuration_not_applied",
+  "catalog_unavailable",
+  "catalog_not_observed",
+  "credential_unavailable",
+  "server_unavailable",
+  "configuration_or_catalog_invalid",
+  "server_access_denied",
+] as const;
 export const mcpNewTaskAccessValues = [
   "available",
   "not_allowed",
@@ -2290,6 +2986,7 @@ export type McpManagementView = {
   applyFailureCount: number;
   runtimeUncertain: boolean;
   runtimeTimeoutLimitMs: number;
+  closeWarning: { serverId: string; serial: string } | null;
   servers: {
     id: string;
     displayName: string;
@@ -2334,11 +3031,19 @@ export type McpManagementView = {
     /** Automatic reconnection of a `disconnected` server; null otherwise. */
     connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
-    safeDiagnostic: string;
+    diagnostic: (typeof mcpDiagnosticValues)[number] | null;
+    /**
+     * The last connection test of this server in this process: a fact of
+     * its own, never the row's status. A failed test carries the reason
+     * code a row gives the same fact, and the failing HTTP status when one
+     * was observed; `unavailable` is a test that could not run.
+     */
     connectionTest: {
-      status: "untested" | "testing" | "connected" | "failed";
+      status: "untested" | "testing" | "connected" | "failed" | "unavailable";
       toolCount: number;
       issueCount: number;
+      diagnostic: (typeof mcpDiagnosticValues)[number] | null;
+      httpStatus: number | null;
     };
     authorizationFailure: McpAuthorizationFailure | null;
     tools: {
@@ -2363,10 +3068,62 @@ export type McpMutationResult = {
   desiredGeneration: string | null;
 };
 export type McpCreateResult = McpMutationResult & { serverId: string | null };
+export const officeComponentPhases = [
+  "not_installed",
+  "downloading",
+  "verifying",
+  "installing",
+  "ready",
+  "cancelled",
+  "failed",
+  "repair_required",
+] as const;
+export type OfficeComponentPhase = (typeof officeComponentPhases)[number];
+export const officeComponentFailures = [
+  "network",
+  "checksum",
+  "archive",
+  "no_space",
+  "storage",
+  "imports",
+  "blocked",
+  "timeout",
+] as const;
+export type OfficeComponentFailure = (typeof officeComponentFailures)[number];
+export const officeComponentActions = ["install", "repair", "cancel"] as const;
+export type OfficeComponentAction = (typeof officeComponentActions)[number];
+/**
+ * The managed Office Python component, `context.officeComponent`. `actions`
+ * are what the Host offers a Task's card; the card shows nothing else.
+ */
+export type OfficeComponentView = {
+  phase: OfficeComponentPhase;
+  reason: OfficeComponentFailure | null;
+  revision: number;
+  version: string;
+  python: string;
+  bytes: string;
+  installedBytes: string;
+  received: string;
+  /** How far a cancelled job got; null in every other phase. */
+  cancelledStage: "downloading" | "verifying" | "installing" | null;
+  actions: OfficeComponentAction[];
+};
+/**
+ * A Task's Office request, `taskPage.officeRequest`: its card's Run and what
+ * it allows. `continueBlocker` is why the Task would refuse the continuation
+ * as a message now, in the Composer's reasons.
+ */
+export type OfficeRequestView = {
+  runId: string;
+  canDecline: boolean;
+  canContinue: boolean;
+  continueBlocker: SendInputReason | null;
+};
+export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
+export type OfficeAnswerResult = { accepted: boolean };
 export const mcpInstallationPhases = [
   "preparing",
-  "needs_authorization",
-  "acquiring_credentials",
   "needs_credentials",
   "needs_oauth",
   "connecting",
@@ -2378,8 +3135,6 @@ export const mcpInstallationPhases = [
 ] as const;
 export const mcpInstallationFailures = [
   "invalid_request",
-  "credential_request_failed",
-  "credential_request_interrupted",
   "configuration_changed",
   "connection_failed",
   "authorization_failed",
@@ -2397,14 +3152,22 @@ export type McpInstallationOperation = {
   failure: (typeof mcpInstallationFailures)[number] | null;
   /** Present only when `failure` is `authorization_failed`. */
   authorizationFailure: McpAuthorizationFailure | null;
-  sourceOrigin: string;
+  /** An HTTP server's origin; null for STDIO. */
   targetOrigin: string | null;
+  /** A STDIO server's executable; null for HTTP. */
+  command: string | null;
   canCancel: boolean;
   missingCredentials: string[];
 };
+/**
+ * A connector by the MCP namespace its tool calls carry, on every page. One
+ * whose name cannot be shown is left out.
+ */
+export type McpConnector = { namespace: string; displayName: string };
 export type McpInstallation = {
   operations: McpInstallationOperation[];
-  notice: { taskId: string; runId: string } | null;
+  /** A ManageMcp request of that Run that MetaWork did not carry out. */
+  notice: { taskId: string; runId: string; action: "add" | "remove" } | null;
 };
 export type McpAuthorizationResult = {
   outcome:
@@ -2532,7 +3295,8 @@ export type TaskCreateResult =
       projectId: string | null;
       taskId: string;
       bindingEpoch: string;
-      mcpAuthority: TaskMcpAuthority;
+      /** Null while the Task has no Session, so nothing is known of it yet. */
+      mcpAuthority: TaskMcpAuthority | null;
       reason: null;
     }
   | {
@@ -2630,6 +3394,10 @@ export type TaskModelSelectionReason =
   | "model_selection_changed"
   | "task_unavailable"
   | "task_busy"
+  /** The history was still being saved when the choice had waited its limit. */
+  | "history_busy"
+  | "history_unconfirmed"
+  | "approval_mode_changing"
   | "shutting_down"
   | "capacity_reached";
 export type TaskModelSelectionResult =
@@ -2645,6 +3413,9 @@ export type TaskModelSelectionResult =
       selectionRevision: null;
       reason: TaskModelSelectionReason;
     };
+export type TaskReasoningEffortResult =
+  | { accepted: true; taskId: string; reason: null }
+  | { accepted: false; taskId: string; reason: TaskModelSelectionReason };
 export type TaskCompactReason =
   | "binding_changed"
   | "binding_unavailable"

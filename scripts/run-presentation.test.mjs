@@ -3,7 +3,10 @@ import test from "node:test";
 
 import {
   deriveRunPresentation,
+  formatModelErrorDetailsText,
   formatRunFinishedTime,
+  modelErrorDetailFields,
+  modelErrorMessageVisible,
   runElapsedSeconds,
 } from "../frontend/src/features/tasks/run-presentation.ts";
 import { withToolSummary } from "./test-support/run-tools-fixture.mjs";
@@ -14,9 +17,10 @@ function terminal(outcome, cause = null) {
     cause,
     diagnosticDisposition: "absent",
     recordingIncomplete: false,
-    feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+    feedback: { guidance: "none", reason: null },
     environmentFault: null,
     modelError: null,
+    executionLoss: null,
   };
 }
 
@@ -59,6 +63,9 @@ function run(overrides = {}) {
     id: "7",
     conversationCoverage: "included",
     editAdmitted: false,
+    recovery: null,
+    forgotten: false,
+    contextCompacted: false,
     phase: "running",
     permissionProfile: "approval_required",
     permissionInteraction: "interactive",
@@ -80,11 +87,13 @@ function run(overrides = {}) {
     submittedAtUnixMs: null,
     finishedAtUnixMs: null,
     instructions: null,
+    memory: null,
     terminal: null,
     usage: { input: "0", output: "0", cacheRead: "0", cacheCreation: "0" },
     additionalInputs: [],
     tools: [],
     fileChanges: null,
+    outputs: [],
     ...overrides,
   });
 }
@@ -145,7 +154,6 @@ test("presentation reads the Tool summary without deriving activity from records
     kind: "executing_tools",
     inFlight: "1",
   });
-  assert.equal(presentation.runningToolName, "other");
 
   const ambiguous = deriveRunPresentation(
     run({
@@ -157,7 +165,6 @@ test("presentation reads the Tool summary without deriving activity from records
     kind: "executing_tools",
     inFlight: "2",
   });
-  assert.equal(ambiguous.runningToolName, null);
 
   for (const inFlight of ["2", null]) {
     const inconsistent = deriveRunPresentation(
@@ -170,7 +177,6 @@ test("presentation reads the Tool summary without deriving activity from records
       kind: "executing_tools",
       inFlight,
     });
-    assert.equal(inconsistent.runningToolName, null);
   }
   const degraded = deriveRunPresentation(
     run({
@@ -178,7 +184,6 @@ test("presentation reads the Tool summary without deriving activity from records
       tools: [tool("old", "1", "running")],
     }),
   );
-  assert.equal(degraded.runningToolName, null);
 });
 
 test("successful final response retains Tool evidence without a duplicate notice", () => {
@@ -220,6 +225,33 @@ test("a completed Run with a recording gap keeps a visible notice without becomi
   assert.equal(value.output.responseKind, "final");
 });
 
+test("a completed Run whose reply is a video or audio it shows needs no missing-response notice", () => {
+  const video = (anchor, redacted = false) => ({
+    id: "01".repeat(16),
+    displayPath: redacted ? "" : "generated-videos/clip.mp4",
+    kind: "video",
+    anchor,
+    sizeBytes: "42",
+    redacted,
+  });
+  const completed = (outputs) =>
+    deriveRunPresentation(
+      run({
+        phase: "completed",
+        activity: null,
+        terminal: terminal("completed"),
+        outputs,
+      }),
+    ).showTerminalNotice;
+  const placed = { afterOutputCount: "0", presentationOrder: "1" };
+  assert.equal(completed([video(placed)]), false);
+  assert.equal(completed([{ ...video(placed), kind: "audio" }]), false);
+  // An output with no place, a hidden one, or a file is no reply.
+  assert.equal(completed([video(null)]), true);
+  assert.equal(completed([video(placed, true)]), true);
+  assert.equal(completed([{ ...video(placed), kind: "file" }]), true);
+});
+
 test("failure, missing response, and partial response keep truthful terminal treatment", () => {
   const failed = deriveRunPresentation(
     run({
@@ -247,4 +279,126 @@ test("failure, missing response, and partial response keep truthful terminal tre
   );
   assert.equal(partial.responseVisible, true);
   assert.equal(partial.showTerminalNotice, true);
+});
+
+test("modelErrorMessageVisible hides empty, whitespace-only, and fully masked messages", () => {
+  assert.equal(
+    modelErrorMessageVisible({ message: "", hostRedacted: false }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "   \n\t  ", hostRedacted: false }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "**** ***", hostRedacted: true }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "**** quota", hostRedacted: true }),
+    true,
+  );
+  assert.equal(
+    modelErrorMessageVisible({
+      message: "Could not reach the model endpoint: ConnectionRefused.",
+      hostRedacted: false,
+    }),
+    true,
+  );
+});
+
+test("modelErrorDetailFields keeps visible fields, drops masked code/requestId and attempts-only records, and formats copy text", () => {
+  const fields = modelErrorDetailFields({
+    message:
+      "No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+    hostRedacted: false,
+    code: null,
+    httpStatus: null,
+    requestId: "  ",
+    attempts: "3",
+  });
+  assert.deepEqual(fields, [
+    {
+      key: "message",
+      value:
+        "No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+    },
+    { key: "attempts", value: "3" },
+  ]);
+
+  const text = formatModelErrorDetailsText(fields, {
+    message: "原始信息",
+    code: "错误码",
+    httpStatus: "HTTP 状态",
+    requestId: "请求 ID",
+    attempts: "尝试次数",
+  });
+  assert.equal(
+    text,
+    [
+      "原始信息: No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+      "尝试次数: 3",
+    ].join("\n"),
+  );
+
+  // Only attempts left (even attempts === "1") yields no detail disclosure.
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "   ",
+      hostRedacted: false,
+      code: null,
+      httpStatus: null,
+      requestId: null,
+      attempts: "1",
+    }),
+    [],
+  );
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "***",
+      hostRedacted: true,
+      code: "***",
+      httpStatus: null,
+      requestId: "**** ???",
+      attempts: "1",
+    }),
+    [],
+  );
+
+  // Masked code and requestId are omitted alongside visible message/status.
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "The connection dropped while the response was streaming.",
+      hostRedacted: true,
+      code: "***",
+      httpStatus: 200,
+      requestId: "**** ****",
+      attempts: "2",
+    }),
+    [
+      {
+        key: "message",
+        value: "The connection dropped while the response was streaming.",
+      },
+      { key: "httpStatus", value: "200" },
+      { key: "attempts", value: "2" },
+    ],
+  );
+
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "**** ****",
+      hostRedacted: true,
+      code: "timeout_error",
+      httpStatus: 200,
+      requestId: "req-42",
+      attempts: "2",
+    }),
+    [
+      { key: "code", value: "timeout_error" },
+      { key: "httpStatus", value: "200" },
+      { key: "requestId", value: "req-42" },
+      { key: "attempts", value: "2" },
+    ],
+  );
 });

@@ -199,6 +199,7 @@ function scheduleSnapshot(overrides = {}) {
         modelRef: { sourceId: "metask", modelId: "old-model" },
         sourceGeneration: "1",
         protocol: "anthropic_messages",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -497,6 +498,15 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
       { unapprovedSteps: true },
     ],
     ["submitted", "failed", "3", "运行失败", false, null],
+    ["submitted", "stopped", "3", "已停止", false, null],
+    [
+      "submitted",
+      "stopped",
+      "3",
+      "重复调用工具且无进展，已自动停止",
+      false,
+      "tool_failure",
+    ],
     // The Task's own reason follows the outcome.
     [
       "submitted",
@@ -932,6 +942,7 @@ test("Scheduled tasks is a truthful independent management page", () => {
         modelRef: { sourceId: "metask", modelId: "fixture-model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -1187,6 +1198,141 @@ test("schedule selection submits exact source proof independently of generic New
   assert.equal(screen.getByRole("button", { name: "Confirm" }).disabled, false);
 });
 
+function effortSnapshot(overrides = {}) {
+  const snapshot = scheduleSnapshot(overrides);
+  const [model] = snapshot.models.providers[0].models;
+  const named = (id, reasoningEffort) => ({
+    ...model,
+    id,
+    displayName: id,
+    reasoningEffort,
+  });
+  snapshot.models.providers[0].models = [
+    { ...model, reasoningEffort: { efforts, selected: "max" } },
+    named("other-model", { efforts: ["medium", "high"], selected: "medium" }),
+    named("plain-model", null),
+  ];
+  return snapshot;
+}
+const efforts = ["low", "high", "max"];
+const effortField = () =>
+  screen.queryByRole("combobox", { name: "Reasoning effort" });
+async function choose(user, field, option) {
+  await user.click(screen.getByRole("combobox", { name: field }));
+  await user.click(await screen.findByRole("option", { name: option }));
+}
+
+test("a new plan starts at the model's effort and submits only one picked in the form", async () => {
+  const created = [];
+  const user = userEvent.setup({ document });
+  renderDom(
+    scheduledElement(effortSnapshot(), {
+      onCreate: async (input) => {
+        created.push(input.reasoningEffort);
+      },
+    }),
+  );
+  const start = async () => {
+    await user.click(screen.getByRole("button", { name: "New" }));
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "Work summary" },
+    });
+    fireEvent.change(screen.getByLabelText("Instruction"), {
+      target: { value: "Summarize current work" },
+    });
+  };
+  const confirm = async (count) => {
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => assert.equal(created.length, count));
+  };
+
+  await start();
+  assert.equal(effortField().textContent, "Max");
+  await confirm(1);
+
+  // Picking the marked one is a pick.
+  await start();
+  await choose(user, "Reasoning effort", "Max");
+  await confirm(2);
+
+  await start();
+  await choose(user, "Reasoning effort", "Low");
+  assert.equal(effortField().textContent, "Low");
+  await confirm(3);
+
+  // A pick belongs to the model it was made for.
+  await start();
+  await choose(user, "Reasoning effort", "High");
+  await choose(user, "Model", "other-model");
+  assert.equal(effortField().textContent, "Medium");
+  await confirm(4);
+
+  await start();
+  await choose(user, "Model", "plain-model");
+  assert.equal(effortField() === null, true);
+  await confirm(5);
+
+  assert.deepEqual(created, [null, "max", "low", null, null]);
+});
+
+test("a plan shows its own effort and an edit that leaves it alone submits none", async () => {
+  const updated = [];
+  const user = userEvent.setup({ document });
+  const snapshot = effortSnapshot();
+  Object.assign(snapshot.scheduledTasks[0].binding, {
+    modelRef: { sourceId: "metask", modelId: "fixture-model" },
+    reasoningEffort: "low",
+  });
+  renderDom(
+    scheduledElement(snapshot, {
+      onUpdate: async (...args) => {
+        updated.push(args[2]);
+      },
+    }),
+  );
+  const edit = () =>
+    user.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  const confirm = async (count) => {
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => assert.equal(updated.length, count));
+  };
+
+  await edit();
+  assert.equal(effortField().textContent, "Low");
+  await confirm(1);
+
+  await edit();
+  await choose(user, "Reasoning effort", "High");
+  await confirm(2);
+
+  // Another model starts at its own, and coming back shows the plan's again.
+  await edit();
+  await choose(user, "Model", "other-model");
+  assert.equal(effortField().textContent, "Medium");
+  await choose(user, "Model", "Fixture model");
+  assert.equal(effortField().textContent, "Low");
+  await confirm(3);
+
+  assert.deepEqual(
+    updated.map((input) => [
+      input.reasoningEffort,
+      input.modelSelection?.targetModelRef.modelId ?? null,
+    ]),
+    [
+      [null, null],
+      ["high", null],
+      [null, "fixture-model"],
+    ],
+  );
+});
+
+test("a plan whose model is not listed offers no effort", async () => {
+  const user = userEvent.setup({ document });
+  renderDom(scheduledElement(effortSnapshot()));
+  await user.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  assert.equal(effortField() === null, true);
+});
+
 test("a newly chosen Metask model waits out its connection before saving", async () => {
   const snapshot = scheduleSnapshot();
   snapshot.newTaskAdmission.metask = "unreachable";
@@ -1207,6 +1353,43 @@ test("a newly chosen Metask model waits out its connection before saving", async
   fireEvent.click(screen.getByRole("button", { name: "Edit", exact: true }));
   assert.equal(screen.getByRole("button", { name: "Confirm" }).disabled, false);
   assert.equal(screen.queryByText(/Can't reach Metask right now/), null);
+});
+
+test("a schedule is not saved on a newly chosen model above the account's level", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const snapshot = scheduleSnapshot();
+  const [model] = snapshot.models.providers[0].models;
+  model.vipLock = { minLevel: 3 };
+  snapshot.models.providers[0].models.push({
+    ...model,
+    id: "open-model",
+    displayName: "Open model",
+    vipLock: null,
+  });
+  renderDom(scheduledElement(snapshot));
+  fireEvent.click(screen.getByRole("button", { name: "New" }));
+  fireEvent.change(screen.getByLabelText("Name"), {
+    target: { value: "Work summary" },
+  });
+  fireEvent.change(screen.getByLabelText("Instruction"), {
+    target: { value: "Summarize current work" },
+  });
+  const confirm = () => screen.getByRole("button", { name: "Confirm" });
+  assert.equal(confirm().disabled, true);
+  assert.ok(screen.getByText(/needs a higher VIP level/));
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const locked = await screen.findByRole("option", { name: /VIP3 or higher/ });
+  assert.equal(locked.getAttribute("aria-disabled"), "true");
+  await user.click(screen.getByRole("option", { name: "Open model" }));
+  assert.equal(confirm().disabled, false);
+  assert.ok(screen.queryByText(/needs a higher VIP level/) === null);
+  cleanup();
+
+  // An edit that keeps the stored binding resolves no model.
+  renderDom(scheduledElement(snapshot));
+  fireEvent.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  assert.equal(confirm().disabled, false);
+  assert.ok(screen.queryByText(/needs a higher VIP level/) === null);
 });
 
 test("schedule instructions have no separate Skill or Workspace configuration", () => {
@@ -1666,34 +1849,51 @@ test("relative execution times handle minutes, hours, days and overdue admission
   }
 });
 
-test("the display countdown updates without a snapshot and clears its timer on unmount", async (ctx) => {
-  let now = 1_800_000_000_000;
-  let tick;
+test("each countdown changes on its own minute without a snapshot, and the timer ends with the page", async (ctx) => {
+  // Ten seconds before a whole minute, which only the first plan falls on.
+  const opened = 1_800_000_000_000 - 10_000;
+  let now = opened;
+  let timer;
   let cleared = false;
   ctx.mock.method(Date, "now", () => now);
-  ctx.mock.method(window, "setInterval", (callback, delay) => {
-    assert.equal(delay, 60_000);
-    tick = callback;
+  ctx.mock.method(window, "setTimeout", (callback, delay) => {
+    timer = { callback, delay };
     return 123;
   });
-  ctx.mock.method(window, "clearInterval", (id) => {
+  ctx.mock.method(window, "clearTimeout", (id) => {
     cleared = id === 123;
   });
-  const view = renderDom(
-    scheduledElement(
-      scheduleSnapshot({ nextRunAtUnixSeconds: String(now / 1000 + 5 * 60) }),
-    ),
-  );
-  assert.match(
-    document.querySelector(".scheduled-row-next").textContent,
-    /in 5 minutes/,
-  );
-  now += 60_000;
-  await act(() => tick());
-  assert.match(
-    document.querySelector(".scheduled-row-next").textContent,
-    /in 4 minutes/,
-  );
+  const snapshot = scheduleSnapshot({
+    nextRunAtUnixSeconds: String(opened / 1000 + 130),
+  });
+  snapshot.scheduledTasks.push({
+    ...structuredClone(snapshot.scheduledTasks[0]),
+    id: "9",
+    nextRunAtUnixSeconds: String(opened / 1000 + 167),
+  });
+  const view = renderDom(scheduledElement(snapshot));
+  for (const [at, shown, next] of [
+    [0, ["Runs in 3 minutes", "Runs in 3 minutes"], 10],
+    [10, ["Runs in 2 minutes", "Runs in 3 minutes"], 37],
+    [47, ["Runs in 2 minutes", "Runs in 2 minutes"], 23],
+    // The computer slept past a change.
+    [100, ["Runs in 1 minute", "Runs in 2 minutes"], 7],
+    [107, ["Runs in 1 minute", "Runs in 1 minute"], 23],
+    [130, ["Waiting to run", "Runs in 1 minute"], 37],
+    [167, ["Waiting to run", "Waiting to run"], 60],
+  ]) {
+    if (at > 0) {
+      now = opened + at * 1000;
+      await act(() => timer.callback());
+    }
+    const rows = [...document.querySelectorAll(".scheduled-row-next")];
+    assert.deepEqual(
+      rows.map((row) => row.textContent.replace(/^Next run\s*/, "")),
+      shown,
+      `${at} s`,
+    );
+    assert.equal(timer.delay, next * 1000, `${at} s`);
+  }
   view.unmount();
   assert.equal(cleared, true);
 });

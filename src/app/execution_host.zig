@@ -36,17 +36,12 @@ pub const mode_flag = "--execution-host";
 pub const stop_grace_ms: u64 = 5_000;
 
 pub const CoreState = struct {
-    data_root: []const u8,
+    /// AgentCore's own directory, absolute.
+    directory: []const u8,
 
-    pub fn directory(self: CoreState, allocator: std.mem.Allocator) ![]u8 {
-        if (!std.fs.path.isAbsolute(self.data_root)) return error.InvalidDataRoot;
-        return std.fs.path.join(allocator, &.{ self.data_root, "agentcore" });
-    }
-
-    fn prepare(self: CoreState, io: std.Io, allocator: std.mem.Allocator) !void {
-        const root = try self.directory(allocator);
-        defer allocator.free(root);
-        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{
+    fn prepare(self: CoreState, io: std.Io) !void {
+        if (!std.fs.path.isAbsolute(self.directory)) return error.InvalidStateDirectory;
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, self.directory, .{
             .open_options = .{ .follow_symlinks = false },
             .permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700),
         });
@@ -182,7 +177,9 @@ pub const Host = struct {
         explicit: []const []const u8,
     };
 
-    pub const max_extra_arguments = 4;
+    /// The Session id floor, the data root, the log directory and session, and
+    /// the shared sessions' directory with what closes it.
+    pub const max_extra_arguments = 5 + max_sessions_closed;
 
     /// Run once the child has been reaped and before the read end closes.
     ///
@@ -214,7 +211,7 @@ pub const Host = struct {
         var self_argv: [2 + max_extra_arguments][]const u8 = undefined;
         const argv: []const []const u8 = switch (spawn) {
             .self => |options| blk: {
-                options.state.prepare(io, allocator) catch return .spawn_failed;
+                options.state.prepare(io) catch return .spawn_failed;
                 const extra = options.arguments;
                 std.debug.assert(extra.len <= max_extra_arguments);
                 const path_len = std.process.executablePath(io, &path_storage) catch
@@ -584,8 +581,32 @@ pub fn processNumber(route_id: u64) u64 {
 /// `--session-id-floor=<decimal>`. A number, so it cannot redirect anything.
 pub const session_floor_flag = "--session-id-floor=";
 
-/// The window's data root for the execution process's fault record and AgentCore state.
+/// The window's data root, from which the execution process finds its fault
+/// record and AgentCore's state, and closes the rest to the Agent.
 pub const data_root_flag = "--data-root=";
+
+/// The directory of the sessions shared with MetaCodes, as the window decided
+/// it (`shared_sessions.zig`). Absent when they are not shared.
+pub const sessions_root_flag = "--sessions-root=";
+
+/// What closes that directory to the model: a write pattern, once for each
+/// name the directory has. With `--sessions-root=` and never without.
+pub const sessions_closed_flag = "--sessions-closed=";
+pub const max_sessions_closed = 2;
+
+/// The longest directory passed as an argument.
+pub const max_root_bytes = 4096;
+/// The longest write pattern: such a directory, and `/**`.
+pub const max_closed_bytes = max_root_bytes + "/**".len;
+
+comptime {
+    // Windows takes a command line of 32767 UTF-16 units. Every argument at
+    // its longest, one unit a byte, and an executable's path as long as a
+    // directory fit, with room for quotes.
+    const executable, const data_root, const log_directory, const sessions_root = .{max_root_bytes} ** 4;
+    const longest = executable + data_root + log_directory + sessions_root + max_sessions_closed * max_closed_bytes + 1024;
+    if (longest > 32_767) @compileError("the execution process's arguments do not fit a Windows command line");
+}
 
 /// The data root the window passed, if it passed one. The caller owns it.
 pub fn dataRoot(args: std.process.Args, gpa: std.mem.Allocator) ?[]u8 {
@@ -595,10 +616,58 @@ pub fn dataRoot(args: std.process.Args, gpa: std.mem.Allocator) ?[]u8 {
     while (iterator.next()) |argument| {
         if (!std.mem.startsWith(u8, argument, data_root_flag)) continue;
         const value = argument[data_root_flag.len..];
-        if (value.len == 0) return null;
+        if (!std.fs.path.isAbsolute(value)) return null;
         return gpa.dupe(u8, value) catch null;
     }
     return null;
+}
+
+/// The shared sessions a process is started with.
+pub const SharedSessions = struct {
+    /// The directory as it was named. A link may be on the way, so nothing is
+    /// looked for or judged by it: that is what `place` is for.
+    given: []const u8,
+    /// One pattern or two: for the name, and last for the place.
+    closed: []const []const u8,
+
+    /// Where the directory really is, with every link on the way followed. Both
+    /// processes know it by this path alone, and AgentCore is given it.
+    pub fn place(self: SharedSessions) []const u8 {
+        const last = self.closed[self.closed.len - 1];
+        return std.mem.cutSuffix(u8, last, "/**") orelse last;
+    }
+};
+
+pub const SharedSessionsError = error{InvalidSharedSessions} || std.mem.Allocator.Error;
+
+/// The shared sessions the window passed, or null when it passed nothing of
+/// them. Anything in between is an error, never "not shared": the window has
+/// decided that they are. Everything returned is `arena`'s.
+pub fn sharedSessions(args: std.process.Args, arena: std.mem.Allocator) SharedSessionsError!?SharedSessions {
+    var iterator = try std.process.Args.Iterator.initAllocator(args, arena);
+    defer iterator.deinit();
+    _ = iterator.next(); // argv[0]
+    return readSharedSessions(&iterator, arena);
+}
+
+/// `sharedSessions` over any iterator of the arguments after the first.
+pub fn readSharedSessions(arguments: anytype, arena: std.mem.Allocator) SharedSessionsError!?SharedSessions {
+    var directory: ?[]const u8 = null;
+    var closed: std.ArrayList([]const u8) = .empty;
+    while (arguments.next()) |argument| {
+        if (std.mem.startsWith(u8, argument, sessions_root_flag)) {
+            const value = argument[sessions_root_flag.len..];
+            if (directory != null or value.len > max_root_bytes or !std.fs.path.isAbsolute(value)) return error.InvalidSharedSessions;
+            directory = try arena.dupe(u8, value);
+        } else if (std.mem.startsWith(u8, argument, sessions_closed_flag)) {
+            const value = argument[sessions_closed_flag.len..];
+            if (closed.items.len == max_sessions_closed or value.len == 0 or value.len > max_closed_bytes) return error.InvalidSharedSessions;
+            try closed.append(arena, try arena.dupe(u8, value));
+        }
+    }
+    if (directory == null and closed.items.len == 0) return null;
+    if (directory == null or closed.items.len == 0) return error.InvalidSharedSessions;
+    return .{ .given = directory.?, .closed = closed.items };
 }
 
 extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.winapi) std.os.windows.DWORD;
@@ -629,15 +698,69 @@ test "execution host prepares an absolute Core state directory and replaces stal
     defer tmp.cleanup();
     const data = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(data);
-    const relative: CoreState = .{ .data_root = "relative" };
-    try std.testing.expectError(error.InvalidDataRoot, relative.prepare(io, allocator));
-    const state: CoreState = .{ .data_root = data };
-    try state.prepare(io, allocator);
+    const directory = try std.fs.path.join(allocator, &.{ data, "agentcore" });
+    defer allocator.free(directory);
+    const relative: CoreState = .{ .directory = "relative" };
+    try std.testing.expectError(error.InvalidStateDirectory, relative.prepare(io));
+    const state: CoreState = .{ .directory = directory };
+    try state.prepare(io);
     try tmp.dir.writeFile(io, .{ .sub_path = "agentcore/models.toml", .data = "[models]\ngpt-5 = 1\n" });
-    try state.prepare(io, allocator);
+    try state.prepare(io);
     const table = try tmp.dir.readFileAlloc(io, "agentcore/models.toml", allocator, .limited(1024));
     defer allocator.free(table);
     try std.testing.expectEqualStrings("# Intentionally empty: use host model declarations and protocol defaults.\n", table);
+}
+
+const TestArguments = struct {
+    items: []const []const u8,
+
+    fn next(self: *TestArguments) ?[]const u8 {
+        if (self.items.len == 0) return null;
+        defer self.items = self.items[1..];
+        return self.items[0];
+    }
+};
+
+test "the shared sessions arrive whole or not at all" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = "--sessions-root=/home/u/.metask/sessions";
+    const one = "--sessions-closed=/home/u/.metask/sessions/**";
+    const two = "--sessions-closed=/moved/sessions/**";
+    // Nothing of them is "not shared"; other arguments do not matter.
+    for ([_][]const []const u8{ &.{}, &.{ "--execution-host", "--data-root=/data" } }) |items| {
+        var arguments: TestArguments = .{ .items = items };
+        try std.testing.expect(try readSharedSessions(&arguments, arena.allocator()) == null);
+    }
+    for ([_][]const []const u8{ &.{ root, one }, &.{ "--data-root=/data", root, one, two } }, [_]usize{ 1, 2 }) |items, count| {
+        var arguments: TestArguments = .{ .items = items };
+        const shared = (try readSharedSessions(&arguments, arena.allocator())).?;
+        try std.testing.expectEqualStrings("/home/u/.metask/sessions", shared.given);
+        // Two patterns are a link: the last says where it leads.
+        try std.testing.expectEqualStrings(if (count == 2) "/moved/sessions" else "/home/u/.metask/sessions", shared.place());
+        try std.testing.expectEqual(count, shared.closed.len);
+        try std.testing.expectEqualStrings("/home/u/.metask/sessions/**", shared.closed[0]);
+    }
+    for ([_][]const []const u8{
+        // One without the other.
+        &.{root},
+        &.{one},
+        // Too many of either.
+        &.{ root, root, one },
+        &.{ root, one, two, two },
+        // Empty or no path.
+        &.{ "--sessions-root=", one },
+        &.{ "--sessions-root=relative", one },
+        &.{ root, "--sessions-closed=" },
+        &.{ root, one, "--sessions-closed=" },
+        // Longer than the window ever passes.
+        &.{ "--sessions-root=/" ++ "x" ** max_root_bytes, one },
+        &.{ root, "--sessions-closed=/" ++ "x" ** max_closed_bytes },
+    }, 0..) |items, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var arguments: TestArguments = .{ .items = items };
+        try std.testing.expectError(error.InvalidSharedSessions, readSharedSessions(&arguments, arena.allocator()));
+    }
 }
 
 test "the mode flag is the only thing that selects the execution half" {

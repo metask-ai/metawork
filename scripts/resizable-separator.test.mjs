@@ -119,7 +119,6 @@ function renderTaskPanelShell(viewportWidth, overrides = {}) {
         {
           taskTitle: "Task",
           contextVisible: true,
-          attentionNotice: null,
           onSearch() {},
           navigation: (dismissDrawer) =>
             createElement(
@@ -577,6 +576,45 @@ test("a closed Task Panel preserves its target placement for exit motion", () =>
   assert.equal(root?.style.getPropertyValue("--right-panel-width"), "400px");
 });
 
+for (const [platform, size] of [
+  ["MacIntel", "compact"],
+  ["Win32", "large"],
+  ["Linux x86_64", null],
+]) {
+  test(`task title has one location on ${platform} and none for a new task`, (t) => {
+    const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
+    Object.defineProperty(navigator, "platform", {
+      configurable: true,
+      value: platform,
+    });
+    t.after(() => {
+      if (saved) Object.defineProperty(navigator, "platform", saved);
+      else delete navigator.platform;
+    });
+
+    const taskTitle = "A long title for the active conversation";
+    const { root, resizeViewport } = renderTaskPanelShell(1200, { taskTitle });
+    const titles = ".titlebar-task, .task-stage-title";
+    assert.equal(root.querySelectorAll(titles).length, 1);
+    const title = root.querySelector(titles);
+    assert.equal(title.textContent, taskTitle);
+    if (size) {
+      assert.ok(title.matches(".task-stage > h1:first-child"));
+      assert.equal(title.dataset.size, size);
+      assert.equal(title.title, taskTitle);
+      assert.equal(title.closest("[data-native-window-drag]"), null);
+    } else {
+      assert.ok(title.matches(".titlebar-context .titlebar-task"));
+    }
+    resizeViewport(390);
+    assert.equal(root.querySelector(titles), title);
+    cleanup();
+
+    const draft = renderTaskPanelShell(1200, { contextVisible: false });
+    assert.equal(draft.root.querySelector(titles), null);
+  });
+}
+
 test("native titlebar declarations exclude controls and the hittable inert outer groups", () => {
   const audit = () => {
     const header = document.querySelector("header[data-native-window-drag]");
@@ -591,13 +629,12 @@ test("native titlebar declarations exclude controls and the hittable inert outer
     return header;
   };
   renderTaskPanelShell(1200, {
-    headerActions: createElement("button", null, "Dynamic task action"),
-    attentionNotice: "Connection failed",
+    titlebarActions: createElement("button", null, "Dynamic task action"),
   });
   const header = audit();
   assert.equal(
     header
-      .querySelector(".commandbar-task")
+      .querySelector(".titlebar-task")
       .closest("[data-native-window-drag-exclude]"),
     null,
     "ordinary title text must remain draggable",
@@ -605,7 +642,6 @@ test("native titlebar declarations exclude controls and the hittable inert outer
   cleanup();
   renderTaskPanelShell(390, {
     overlayOpen: true,
-    attentionNotice: "Connection failed",
   });
   audit();
   for (const element of document.querySelectorAll("header [inert]")) {

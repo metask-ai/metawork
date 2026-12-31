@@ -5,7 +5,7 @@ import type {
   RunView,
 } from "../../contracts/contracts.ts";
 import { translate, type Locale } from "../../i18n/runtime.ts";
-import { formatDateTime } from "../../i18n/formatters.ts";
+import { formatDateTime, formatInteger } from "../../i18n/formatters.ts";
 
 const nonTerminalPhases = new Set<RunPhase>([
   "queued",
@@ -19,15 +19,71 @@ export type RunPresentation = {
   activity: RunActivity | null;
   responseVisible: boolean;
   showTerminalNotice: boolean;
-  runningToolName: string | null;
 };
 
+export type ModelErrorDetailFieldKey =
+  "message" | "code" | "httpStatus" | "requestId" | "attempts";
+
+export type ModelErrorDetailField = {
+  key: ModelErrorDetailFieldKey;
+  value: string;
+};
+
+export type ModelErrorDetailSource = Pick<
+  RunModelError,
+  "message" | "hostRedacted" | "code" | "httpStatus" | "requestId" | "attempts"
+>;
+
+export function modelErrorTextVisible(
+  value: string | null | undefined,
+  hostRedacted: boolean,
+): boolean {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed === "") return false;
+  return !(hostRedacted && /^[*?\s]+$/.test(trimmed));
+}
+
 /** Host-cleaned model error text is shown unless it is empty or fully masked. */
-export function modelErrorMessageVisible(modelError: RunModelError): boolean {
-  return (
-    modelError.message !== "" &&
-    !(modelError.hostRedacted && /^[*?\s]+$/.test(modelError.message))
-  );
+export function modelErrorMessageVisible(
+  modelError: Pick<RunModelError, "message" | "hostRedacted">,
+): boolean {
+  return modelErrorTextVisible(modelError.message, modelError.hostRedacted);
+}
+
+export function modelErrorDetailFields(
+  modelError: ModelErrorDetailSource,
+): ModelErrorDetailField[] {
+  const fields: ModelErrorDetailField[] = [];
+  if (modelErrorMessageVisible(modelError)) {
+    fields.push({ key: "message", value: modelError.message });
+  }
+  if (modelErrorTextVisible(modelError.code, modelError.hostRedacted)) {
+    fields.push({ key: "code", value: modelError.code!.trim() });
+  }
+  if (
+    typeof modelError.httpStatus === "number" &&
+    Number.isFinite(modelError.httpStatus)
+  ) {
+    fields.push({ key: "httpStatus", value: String(modelError.httpStatus) });
+  }
+  if (modelErrorTextVisible(modelError.requestId, modelError.hostRedacted)) {
+    fields.push({ key: "requestId", value: modelError.requestId!.trim() });
+  }
+  if (fields.length === 0) return [];
+  const attempts = modelError.attempts?.trim() ?? "";
+  if (attempts !== "" && attempts !== "0") {
+    fields.push({ key: "attempts", value: attempts });
+  }
+  return fields;
+}
+
+export function formatModelErrorDetailsText(
+  fields: readonly ModelErrorDetailField[],
+  labels: Record<ModelErrorDetailFieldKey, string>,
+): string {
+  return fields
+    .map((field) => `${labels[field.key]}: ${field.value}`)
+    .join("\n");
 }
 
 /** A display estimate since a Host sample, never a liveness observation. */
@@ -40,6 +96,10 @@ export function runElapsedSeconds(
     (BigInt(elapsedMs) + BigInt(Math.floor(Math.max(0, now - receivedAt)))) /
     1000n
   );
+}
+
+export function formatElapsedDuration(locale: Locale, seconds: bigint): string {
+  return `${formatInteger(locale, seconds / 60n)}:${String(seconds % 60n).padStart(2, "0")}`;
 }
 
 export type RunTimestamp = {
@@ -125,8 +185,12 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
     ? (run.activity ?? fallbackActivity(run.phase))
     : null;
   const responseVisible = run.output.response.length > 0;
-  const generatedVideoVisible = (run.fileReferences?.media ?? []).some(
-    (reference) => reference.generatedVideo,
+  // A video or audio shown where it happened is a reply in itself.
+  const played = run.outputs.some(
+    (output) =>
+      (output.kind === "video" || output.kind === "audio") &&
+      output.anchor !== null &&
+      !output.redacted,
   );
 
   return {
@@ -138,11 +202,6 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
       (run.terminal.recordingIncomplete ||
         run.output.responseKind === "partial" ||
         run.terminal.outcome !== "completed" ||
-        (!responseVisible && !generatedVideoVisible)),
-    runningToolName:
-      activity?.kind === "executing_tools" && activity.inFlight === "1"
-        ? (run.process.segments.find((s) => s.runningCount === 1)?.running
-            ?.kind ?? null)
-        : null,
+        (!responseVisible && !played)),
   };
 }

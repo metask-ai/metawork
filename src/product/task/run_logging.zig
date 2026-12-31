@@ -1,4 +1,5 @@
 //! Product's finalized Run observation. Only typed facts cross the Sink port.
+const std = @import("std");
 const log = @import("metawork_log_contract");
 const state = @import("product_task_state");
 const agent = @import("metawork_agent_contract");
@@ -22,6 +23,58 @@ fn providerOrigin(category: agent.ModelError.Category) log.Origin {
         .context_window, .output_limit => .user,
         .invalid_request, .not_found => .internal,
         .unknown => .unknown,
+    };
+}
+
+/// Why Core compacted during a Run, in its own names. Its set is open: a name
+/// not listed here is recorded as `other`, never as the text it came in.
+const AutoCompactCause = enum {
+    pre_sampling_pending_turn_threshold,
+    pre_sampling_previous_model_smaller_window,
+    post_tool_follow_up_threshold,
+    context_window_exceeded_recovery,
+    context_window_exceeded_trim,
+    durable_capacity_threshold,
+    durable_capacity_recovery,
+    summary_fallback,
+    tool_result_pressure,
+    other,
+};
+
+/// One compaction Core made by itself; a manual one is `task.compact_finished`.
+pub fn contextCompacted(sink: log.Sink, task_id: u64, run_id: u64, compact: anytype, duration_ms: ?u64) void {
+    const cause = std.meta.stringToEnum(AutoCompactCause, compact.cause) orelse .other;
+    // Both dropped the earlier messages and left no summary of them.
+    const unsummarized = cause == .summary_fallback or cause == .context_window_exceeded_trim;
+    sink.record(if (unsummarized) .warn else .info, .@"run.context_compacted", .{
+        .task_id = task_id,
+        .run_id = run_id,
+        .cause = cause,
+        .origin = if (unsummarized) @as(?log.Origin, .unknown) else null,
+        .before_tokens = compact.before_tokens,
+        .after_tokens = compact.after_tokens,
+        .dropped = compact.dropped,
+        .kept = compact.kept,
+        .duration_ms = duration_ms,
+    });
+}
+
+/// What a Run is doing, or was doing until now.
+pub fn phase(sink: log.Sink, comptime event: log.Event, task_id: u64, run_id: u64, stay: state.run_phases.Stay) void {
+    sink.record(.info, event, .{ .task_id = task_id, .run_id = run_id, .phase = stay.phase, .phase_ms = stay.elapsed_ms, .tool = stay.tool });
+}
+
+fn phaseTimes(meter: *const state.run_phases.Meter, run_id: u64) ?log.RunPhaseTimes {
+    if (meter.run_id != run_id) return null;
+    const spent = &meter.spent_ms;
+    return .{
+        .model_ms = spent.get(.model),
+        .tools_ms = spent.get(.tools),
+        .review_ms = spent.get(.review),
+        .user_ms = spent.get(.user),
+        .retry_ms = spent.get(.retry),
+        .compact_ms = spent.get(.compact),
+        .other_ms = spent.get(.other),
     };
 }
 
@@ -88,6 +141,7 @@ pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRe
         .input_tokens = run.usage.input_tokens,
         .output_tokens = run.usage.output_tokens,
         .cache_read_tokens = run.usage.cache_read_input_tokens,
+        .phases = phaseTimes(&task.run_phases, run.id),
     });
     if (source == .live and run.observed_budget != null and (run.budget_status == .checkpoint_budget_required or run.budget_stop == .checkpoint_budget_exhausted or run.budget_stop == .checkpoint_resource_limit)) {
         const outcome: enum { budget_required, budget_exhausted, resource_limit } = if (run.budget_status == .checkpoint_budget_required) .budget_required else if (run.budget_stop == .checkpoint_budget_exhausted) .budget_exhausted else .resource_limit;
@@ -106,14 +160,22 @@ pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRe
     }
     const value = model orelse return;
     const detail = value.detail.view();
+    const message = log.ModelErrorMessage.init(detail.message);
     sink.record(classification.level, .@"run.finished_model_error", .{
         .task_id = task.durable.id,
         .run_id = run.id,
         .origin = classification.origin,
         .model_error_category = detail.category,
+        .model_error_code = log.ModelErrorTag.init(detail.code),
+        .model_error_type = log.ModelErrorTag.init(detail.type),
+        .model_error_message = message,
+        .model_error_message_redacted = value.host_redacted or message == null or message.?.redacted,
+        .model_error_message_truncated = detail.truncated or value.host_truncated or (message != null and message.?.truncated),
+        .model_error_message_bytes = detail.message.len,
         .model_error_http_status = detail.http_status,
         .model_error_request_id = if (detail.request_id) |id| log.RequestId.init(id) else null,
         .model_error_retry = detail.retry,
+        .model_error_retry_after_ms = detail.retry_after_ms,
         .model_error_attempts = detail.attempts,
         .model_error_source = value.source,
     });

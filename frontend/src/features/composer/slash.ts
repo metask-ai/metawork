@@ -5,8 +5,19 @@ import type {
   TaskActionBlocker,
   TaskRunInput,
 } from "../../contracts/contracts.ts";
+import {
+  maxMessageQuotes,
+  type MessageQuote,
+} from "../../contracts/message-quotes.ts";
+import { parseGoalCommand } from "../../contracts/goal-command.ts";
 
-export type ComposerTextDraft = {
+/**
+ * What the draft quotes, in every shape of it. Required, so that turning one
+ * shape into another cannot drop a quote unseen.
+ */
+type DraftQuotes = { quotes: readonly MessageQuote[] };
+
+export type ComposerTextDraft = DraftQuotes & {
   kind: "text";
   text: string;
   attachmentsReloadRequired?: true;
@@ -30,7 +41,7 @@ export type ComposerSkillSelection = {
   maxValues: number;
 };
 
-export type ComposerMultimodalDraft = {
+export type ComposerMultimodalDraft = DraftQuotes & {
   kind: "multimodal";
   text: string;
   attachments: ComposerAttachment[];
@@ -38,7 +49,8 @@ export type ComposerMultimodalDraft = {
   skill: ComposerSkillSelection | null;
 };
 
-export type ComposerSkillDraft = { kind: "skill" } & ComposerSkillSelection & {
+export type ComposerSkillDraft = { kind: "skill" } & ComposerSkillSelection &
+  DraftQuotes & {
     argumentValues: string[];
     /** The attachments sent with this Skill were lost and must be re-chosen. */
     attachmentsReloadRequired?: true;
@@ -55,8 +67,14 @@ export const maxSkillRunInputBytes = 64 * 1024;
 export const emptyComposerDraft = (): ComposerDraft => ({
   kind: "text",
   text: "",
+  quotes: [],
 });
 
+/**
+ * Whether there is a message to send: words, files or a Skill. Quotes alone
+ * are none, since the conversation already holds them and nothing says what
+ * is wanted of them.
+ */
 export function composerDraftHasContent(draft: ComposerDraft) {
   return (
     draft.kind === "skill" ||
@@ -65,13 +83,62 @@ export function composerDraftHasContent(draft: ComposerDraft) {
   );
 }
 
+/**
+ * Whether the draft holds anything the user has not sent yet, so that it is
+ * kept and nothing is put in its place: its content, only quotes, or only
+ * the note that its files are to be chosen again (#696). The last two alone
+ * cannot be sent, which `composerDraftHasContent` answers.
+ */
+export function composerDraftUnsent(draft: ComposerDraft) {
+  return (
+    composerDraftHasContent(draft) ||
+    draft.quotes.length > 0 ||
+    (draft.kind === "text" && draft.attachmentsReloadRequired === true)
+  );
+}
+
+/**
+ * Whether the insert shortcut takes a queued message instead of the draft:
+ * only where nothing is being written, quotes included.
+ */
+export function composerInsertsQueued(draft: ComposerDraft) {
+  return !composerDraftHasContent(draft) && draft.quotes.length === 0;
+}
+
 function utf8ByteLength(value: string) {
   return new TextEncoder().encode(value).byteLength;
 }
 
+const quoteLineBreak = /\r\n|[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]/;
+
+/**
+ * At most the bytes a message takes where the Host measures it: with quotes
+ * that is one text, in which each line of a quote is marked and each quote
+ * and the message have a heading. The Host words it
+ * (src/product/task/quote.zig) and keeps to these allowances.
+ */
+export function composerMessageBytes(
+  text: string,
+  quotes: readonly MessageQuote[],
+) {
+  let bytes = utf8ByteLength(text);
+  if (quotes.length > 0) bytes += 256;
+  for (const quote of quotes)
+    bytes +=
+      64 +
+      utf8ByteLength(quote.text) +
+      3 * quote.text.split(quoteLineBreak).length;
+  return bytes;
+}
+
 export function composerDraftWithinLimits(draft: ComposerDraft) {
-  if (draft.kind === "text" || draft.kind === "multimodal")
-    return utf8ByteLength(draft.text) <= maxComposerTextBytes;
+  if (
+    draft.quotes.length > maxMessageQuotes ||
+    composerMessageBytes(composerDraftText(draft), draft.quotes) >
+      maxComposerTextBytes
+  )
+    return false;
+  if (draft.kind !== "skill") return true;
   if (
     !Number.isInteger(draft.maxValues) ||
     draft.maxValues < 0 ||
@@ -92,20 +159,28 @@ export function composerDraftWithinLimits(draft: ComposerDraft) {
   return bytes <= maxSkillRunInputBytes;
 }
 
+/** The words a draft without a Skill sends; null for a command. */
+export function messageText(text: string): string | null {
+  const goal = parseGoalCommand(text);
+  if (goal) return goal.kind === "set" ? goal.text : null;
+  return parseSlashInput(text) ? null : text;
+}
+
 export function composerDraftToRunInput(
   draft: ComposerDraft,
 ): TaskRunInput | null {
-  if (draft.kind === "text")
-    return parseSlashInput(draft.text)
-      ? null
-      : { kind: "text", text: draft.text };
-  if (draft.kind === "multimodal")
-    return draft.attachments.length === 0 ||
-      (draft.skill === null && parseSlashInput(draft.text))
+  const quotes = draft.quotes.length ? { quotes: [...draft.quotes] } : {};
+  if (draft.kind === "text") {
+    const text = messageText(draft.text);
+    return text === null ? null : { kind: "text", text, ...quotes };
+  }
+  if (draft.kind === "multimodal") {
+    const text = draft.skill ? draft.text : messageText(draft.text);
+    return draft.attachments.length === 0 || text === null
       ? null
       : {
           kind: "multimodal",
-          text: draft.text,
+          text,
           attachmentTokens: draft.attachments.map(
             (attachment) => attachment.token,
           ),
@@ -114,13 +189,16 @@ export function composerDraftToRunInput(
             catalogRevision: draft.skill.catalogRevision,
             selectionRevision: draft.skill.selectionRevision,
           },
+          ...quotes,
         };
+  }
   return {
     kind: "skill",
     skillId: draft.skillId,
     catalogRevision: draft.catalogRevision,
     selectionRevision: draft.selectionRevision,
     argumentValues: draft.argumentValues,
+    ...quotes,
   };
 }
 
@@ -173,6 +251,7 @@ export function draftWithAttachments(
     text: composerDraftText(draft),
     attachments,
     skill: draftSkillSelection(draft),
+    quotes: draft.quotes,
   };
 }
 
@@ -193,15 +272,32 @@ export function draftWithoutAttachments(
         kind: "skill",
         ...draft.skill,
         argumentValues: draft.text ? [draft.text] : [],
+        quotes: draft.quotes,
         ...marker,
       }
-    : { kind: "text", text: draft.text, ...marker };
+    : { kind: "text", text: draft.text, quotes: draft.quotes, ...marker };
 }
 
-/** Removes the selected Skill and keeps the text and any attachments. */
+/** The draft with more quotes after its own, or why it cannot hold them. */
+export function draftWithQuotes(
+  draft: ComposerDraft,
+  quotes: readonly MessageQuote[],
+): { draft: ComposerDraft } | { refused: "too_many" | "too_long" } {
+  const next = { ...draft, quotes: [...draft.quotes, ...quotes] };
+  if (next.quotes.length > maxMessageQuotes) return { refused: "too_many" };
+  return composerDraftWithinLimits(next)
+    ? { draft: next }
+    : { refused: "too_long" };
+}
+
+/** Removes the selected Skill and keeps the text, attachments and quotes. */
 export function draftWithoutSkill(draft: ComposerDraft): ComposerDraft {
   if (draft.kind === "multimodal") return { ...draft, skill: null };
-  return { kind: "text", text: composerDraftText(draft) };
+  return {
+    kind: "text",
+    text: composerDraftText(draft),
+    quotes: draft.quotes,
+  };
 }
 
 function selectedSkill(
@@ -336,7 +432,7 @@ export function isSkillDraftCurrent(
   );
 }
 
-export const slashCommandNames = ["new", "compact"] as const;
+export const slashCommandNames = ["new", "compact", "goal"] as const;
 
 export type SlashCommandName = (typeof slashCommandNames)[number];
 
@@ -372,6 +468,7 @@ export function resolveSlashCommandStates({
   );
 
   return slashCommandNames.map((name) => {
+    if (name === "goal") return { name, enabled: true, disabledReason: null };
     if (name === "new")
       return {
         name,
@@ -434,6 +531,8 @@ export function parseSlashInput(text: string): SlashInput | null {
   if (!match) return null;
   const token = match[1] ?? "";
   if (token.includes("/")) return null;
+  // The goal follows: nothing is left to choose.
+  if (match[2] !== undefined && parseGoalCommand(text)) return null;
   if (token.toLocaleLowerCase().startsWith("skill:"))
     return {
       query: token.slice("skill:".length),
@@ -469,8 +568,10 @@ export function resolveSlashCandidates({
 }): SlashCandidate[] {
   const candidates: SlashCandidate[] = [];
   const commandNames = new Set(commands.map((command) => command.name));
-  if (!input.explicitSkill && !skillsOnly) {
+  if (!input.explicitSkill) {
     for (const command of commands) {
+      // A goal takes attachments and quotes along; the others would not.
+      if (skillsOnly && command.name !== "goal") continue;
       if (!matches(input.query, command.name)) continue;
       if (input.tail.length > 0) continue;
       candidates.push({
@@ -536,17 +637,20 @@ function skillSelectionFromCandidate(
 
 export function skillDraftFromCandidate(
   candidate: Extract<SlashCandidate, { kind: "skill" }>,
+  quotes: readonly MessageQuote[] = [],
 ): ComposerSkillDraft {
   return {
     kind: "skill",
     ...skillSelectionFromCandidate(candidate),
     argumentValues: candidate.tail ? [candidate.tail] : [],
+    quotes,
   };
 }
 
 /**
- * Selects a Skill in the current draft. Attachments stay and the candidate's
- * tail becomes the message text; without attachments it is a Skill draft.
+ * Selects a Skill in the current draft. Attachments and quotes stay and the
+ * candidate's tail becomes the message text; without attachments it is a
+ * Skill draft.
  */
 export function draftWithSkillCandidate(
   draft: ComposerDraft,
@@ -558,5 +662,5 @@ export function draftWithSkillCandidate(
         text: candidate.tail,
         skill: skillSelectionFromCandidate(candidate),
       }
-    : skillDraftFromCandidate(candidate);
+    : skillDraftFromCandidate(candidate, draft.quotes);
 }

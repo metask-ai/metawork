@@ -32,6 +32,12 @@ pub const Admission = enum { runnable, waiting, signed_out, other_account, model
 pub const AdmissionProjection = struct {
     context: ?*const anyopaque,
     admission_fn: *const fn (?*const anyopaque, state.Binding) Admission,
+    /// The effort the next occurrence uses; null when the model offers none.
+    effort_fn: ?*const fn (?*const anyopaque, state.Binding) ?state.ReasoningEffort = null,
+
+    fn effort(self: AdmissionProjection, binding: state.Binding) ?state.ReasoningEffort {
+        return (self.effort_fn orelse return null)(self.context, binding);
+    }
 };
 
 /// What the occurrence's Task says about its Run. Schedule stores no copy:
@@ -82,7 +88,7 @@ pub fn writeProjection(
         if (count != 0) writer.writeByte(',') catch
             return error.SnapshotTooLarge;
         count += 1;
-        try writeItem(writer, item, text, admission.admission_fn(admission.context, item.bindingView()), tasks);
+        try writeItem(writer, item, text, admission.admission_fn(admission.context, item.bindingView()), admission.effort(item.bindingView()), tasks);
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
@@ -92,6 +98,7 @@ fn writeItem(
     item: *const state.Item,
     text: TextProjection,
     admission: Admission,
+    reasoning_effort: ?state.ReasoningEffort,
     tasks: TaskFactsProjection,
 ) Error!void {
     writer.print(
@@ -116,10 +123,14 @@ fn writeItem(
     try text.writeJson(writer, binding.model_ref.source_id);
     writer.writeAll(",\"modelId\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, binding.model_ref.model_id);
-    writer.print("}},\"sourceGeneration\":\"{d}\",\"protocol\":\"{s}\"}}", .{
+    writer.print("}},\"sourceGeneration\":\"{d}\",\"protocol\":\"{s}\",\"reasoningEffort\":", .{
         binding.source_generation,
         @tagName(binding.protocol),
     }) catch return error.SnapshotTooLarge;
+    if (reasoning_effort) |effort|
+        writer.print("\"{s}\"}}", .{@tagName(effort)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null}") catch return error.SnapshotTooLarge;
     writer.print(",\"approvalMode\":\"{s}\",\"input\":{{\"kind\":\"text\",\"text\":", .{
         approvalMode(item.permission_profile),
     }) catch
@@ -237,8 +248,11 @@ test "Renderer projection includes calendar and legacy recurrence definitions" {
         fn admission(_: ?*const anyopaque, binding: state.Binding) Admission {
             return @enumFromInt(binding.source_generation - 1);
         }
+        fn effort(_: ?*const anyopaque, binding: state.Binding) ?state.ReasoningEffort {
+            return if (binding.source_generation == 1) null else @enumFromInt(binding.source_generation - 1);
+        }
     };
-    const admission: AdmissionProjection = .{ .context = null, .admission_fn = Judged.admission };
+    const admission: AdmissionProjection = .{ .context = null, .admission_fn = Judged.admission, .effort_fn = Judged.effort };
     const NoFacts = struct {
         fn facts(_: ?*const anyopaque, _: u64, _: ?state.OccurrenceTaskOutcome) OccurrenceTaskFacts {
             return .{};

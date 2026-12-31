@@ -3,7 +3,8 @@ const std = @import("std");
 const wire = @import("persistence.zig");
 
 fn structural(comptime T: type, comptime name: []const u8) bool {
-    const names: []const []const u8 = if (T == wire.StateWire) &.{ "default_permission_profile", "default_approval_mode" } else if (T == wire.WorkspaceWire) &.{"kind"} else if (T == wire.TaskWire) &.{ "permission_profile", "permission_interaction", "checkpoint_anchor", "checkpoint_attempt" } else if (T == wire.BindingWire) &.{"protocol"} else if (T == wire.OperationWire or T == wire.CheckpointTerminalWire or T == wire.RunInputWire) &.{"kind"} else if (T == wire.RunWire) &.{ "coverage", "execution_protocol", "permission_profile", "permission_interaction", "assistant_output_kind", "phase", "outcome", "cause", "file_change_observation", "event_projection_failure" } else if (T == wire.ToolWire or T == wire.AdditionalInputWire or T == wire.InputSubmissionWire) &.{"state"} else if (T == wire.CompactWire) &.{ "coverage", "phase", "cause" } else if (T == wire.ReviewWire) &.{ "outcome", "cause" } else if (T == wire.UiRecordWire) &.{ "kind", "state", "answered_by" } else if (T == wire.SubmissionWire) &.{"presentation_state"} else if (T == wire.PermissionSummaryWire) &.{ "tool_namespace", "decision", "source", "callback_outcome", "canonical_arguments_digest" } else if (T == wire.AttachmentWire) &.{ "kind", "format" } else if (T == wire.AttachmentMediaWire) &.{ "original_name", "thumbnail_name" } else if (T == wire.FileReferenceWire) &.{ "locator_kind", "presentation_state" } else if (T == wire.FileChangeWire) &.{ "kind", "status" } else if (T == wire.CheckpointBlobWire or T == wire.FileChangeArtifactWire) &.{"digest"} else if (T == wire.OutputWire) &.{ "id", "sha256" } else if (T == wire.PermissionGrantWire) &.{ "effect", "kind", "tool_namespace" } else &.{};
+    @setEvalBranchQuota(10_000);
+    const names: []const []const u8 = if (T == wire.StateWire) &.{ "default_permission_profile", "default_approval_mode" } else if (T == wire.WorkspaceWire) &.{"kind"} else if (T == wire.TaskWire) &.{ "permission_profile", "permission_interaction", "checkpoint_anchor", "checkpoint_attempt", "share_state" } else if (T == wire.SharedSessionWire) &.{ "session_id", "origin" } else if (T == wire.OwnCopyWire) &.{ "content_id", "tail_digest" } else if (T == wire.ForeignSegmentWire) &.{"kind"} else if (T == wire.BindingWire) &.{"protocol"} else if (T == wire.OperationWire or T == wire.CheckpointTerminalWire or T == wire.RunInputWire) &.{"kind"} else if (T == wire.RunWire) &.{ "coverage", "execution_protocol", "permission_profile", "permission_interaction", "assistant_output_kind", "phase", "outcome", "cause", "file_change_observation", "event_projection_failure", "shared_copy" } else if (T == wire.ToolWire or T == wire.AdditionalInputWire or T == wire.InputSubmissionWire) &.{"state"} else if (T == wire.CompactWire) &.{ "coverage", "phase", "cause" } else if (T == wire.ReviewWire) &.{ "outcome", "cause" } else if (T == wire.UiRecordWire) &.{ "kind", "state", "answered_by" } else if (T == wire.SubmissionWire) &.{"presentation_state"} else if (T == wire.PermissionSummaryWire) &.{ "tool_namespace", "decision", "source", "callback_outcome", "canonical_arguments_digest" } else if (T == wire.AttachmentWire) &.{ "kind", "format" } else if (T == wire.AttachmentMediaWire) &.{ "original_name", "thumbnail_name" } else if (T == wire.FileReferenceWire) &.{ "locator_kind", "presentation_state" } else if (T == wire.FileChangeWire) &.{ "kind", "status" } else if (T == wire.CheckpointBlobWire or T == wire.FileChangeArtifactWire) &.{"digest"} else if (T == wire.OutputWire) &.{ "id", "sha256" } else if (T == wire.MediaJobWire) &.{ "kind", "id" } else if (T == wire.PermissionGrantWire) &.{ "effect", "kind", "tool_namespace" } else &.{};
     for (names) |item| if (std.mem.eql(u8, item, name)) return true;
     return false;
 }
@@ -81,6 +82,17 @@ pub fn redact(allocator: std.mem.Allocator, value: anytype, secret: []const u8) 
             };
             if (comptime T == wire.ModelErrorWire)
                 result.host_redacted = value.host_redacted or try contains(allocator, value, secret);
+            // A path with bytes masked in it is none: an output is hidden with
+            // its path, and one that was renamed only loses the name it had.
+            if (comptime T == wire.OutputWire) {
+                if (matches(value.locator, secret)) {
+                    result.locator = "";
+                    result.redacted = true;
+                    result.renamed = null;
+                } else if (value.renamed) |renamed| if (matches(renamed.from, secret)) {
+                    result.renamed = null;
+                };
+            }
             break :blk result;
         },
         .optional => if (value) |item| try redact(allocator, item, secret) else null,

@@ -11,7 +11,6 @@ const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
 const format = @import("format.zig");
 
-pub const directory_name = "drafts";
 const prefix = fs.Prefix.init("drafts");
 const quarantine_suffix = ".quarantine";
 
@@ -55,19 +54,20 @@ pub const Store = struct {
     total_bytes: u64 = 0,
     handoffs: usize = 0,
 
-    /// Opens or creates the store directory of `identity` under `data_root`
-    /// and takes stock of its files. Never fails: an unusable directory is
+    /// Opens or creates the store directory of `identity` in `directory`,
+    /// where drafts are kept, and takes stock of its files. Closes
+    /// `directory`; an error is why it could not be opened. Never fails: an unusable directory is
     /// reported and the store stays unavailable.
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
         files: fs.Files,
-        data_root: std.Io.Dir,
+        directory: anyerror!std.Io.Dir,
         identity: format.StoreIdentity,
         log_sink: ?log.Sink,
     ) Store {
         var store: Store = .{ .allocator = allocator, .io = io, .files = files, .log_sink = log_sink, .identity = identity };
-        store.load(data_root) catch |err| {
+        store.load(directory) catch |err| {
             store.close();
             log.storageOpenFailed(log_sink, .drafts, err);
         };
@@ -94,8 +94,8 @@ pub const Store = struct {
         return self.dir != null;
     }
 
-    fn load(self: *Store, data_root: std.Io.Dir) !void {
-        const root = try self.files.ensureDir(self.io, data_root, directory_name, null);
+    fn load(self: *Store, directory: anyerror!std.Io.Dir) !void {
+        const root = try directory;
         defer root.close(self.io);
         const created = try self.files.ensureDir(self.io, root, &self.identity, null);
         created.close(self.io);
@@ -254,11 +254,25 @@ pub const Store = struct {
         tasks: []const u64,
         /// Every Workspace in the registry, ascending.
         workspaces: []const u64,
+
+        /// Whether `slot` belongs to a Task or Workspace that is gone.
+        fn lost(self: Live, slot: Slot) bool {
+            return switch (slot) {
+                .task => |id| std.sort.binarySearch(u64, self.tasks, id, order) == null,
+                .new => |key| key == .workspace and std.sort.binarySearch(u64, self.workspaces, key.workspace, order) == null,
+                .handoff => false,
+            };
+        }
+
+        fn order(key: u64, item: u64) std.math.Order {
+            return std.math.order(key, item);
+        }
     };
 
     /// Removes the drafts of Tasks and Workspaces the history no longer
-    /// has, and handoff slots left without their record. The caller asks
-    /// only while the history was read completely.
+    /// has, with the copies set aside from them, and handoff slots left
+    /// without their record. The caller asks only while the history was read
+    /// completely.
     pub fn prune(self: *Store, live: Live) usize {
         if (self.dir == null) return 0;
         var doomed: std.ArrayList(Slot) = .empty;
@@ -267,13 +281,11 @@ pub const Store = struct {
         while (it.next()) |name| {
             const slot = Slot.parseFileName(name.*).?;
             const orphan = switch (slot) {
-                .task => |id| std.sort.binarySearch(u64, live.tasks, id, order) == null,
                 .new => |key| switch (key) {
-                    .unscoped => false,
-                    .workspace => |id| std.sort.binarySearch(u64, live.workspaces, id, order) == null,
                     .handoff => |operation| !self.contains(.{ .handoff = operation }),
+                    else => live.lost(slot),
                 },
-                .handoff => false,
+                else => live.lost(slot),
             };
             if (orphan) doomed.append(self.allocator, slot) catch break;
         }
@@ -281,15 +293,38 @@ pub const Store = struct {
         for (doomed.items) |slot| {
             if (self.remove(slot) == .removed) removed += 1;
         }
+        self.pruneCopies(live) catch {};
         return removed;
     }
 
-    fn order(key: u64, item: u64) std.math.Order {
-        return std.math.order(key, item);
+    /// Best effort: a copy that stays is looked at again at the next start.
+    fn pruneCopies(self: *Store, live: Live) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var doomed: std.ArrayList([]const u8) = .empty;
+        {
+            const listing = try self.dir.?.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false });
+            defer listing.close(self.io);
+            var it = listing.iterate();
+            while (try it.next(self.io)) |entry| {
+                const slot = copiedSlot(entry.name) orelse continue;
+                if (entry.kind == .file and live.lost(slot)) try doomed.append(arena, try arena.dupe(u8, entry.name));
+            }
+        }
+        for (doomed.items) |name| self.files.remove(self.io, self.dir.?, name, null) catch {};
+    }
+
+    /// The slot whose file `quarantine` gave this name, or null.
+    fn copiedSlot(name: []const u8) ?Slot {
+        const tail = 1 + 16 + quarantine_suffix.len;
+        if (name.len <= 1 + tail or name[0] != '.' or !std.mem.endsWith(u8, name, quarantine_suffix)) return null;
+        var storage: [Slot.max_name_bytes]u8 = undefined;
+        return Slot.parseFileName(std.fmt.bufPrint(&storage, "{s}.json", .{name[1 .. name.len - tail]}) catch return null);
     }
 
     /// Moves an undecodable file to `.<name>.<hex>.quarantine`, where no
-    /// later read finds it and nothing deletes it.
+    /// later read finds it and only `prune` deletes it.
     fn quarantine(self: *Store, name: []const u8, reason: anyerror) void {
         const dir = self.dir orelse return;
         var random: [8]u8 = undefined;

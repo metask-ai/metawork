@@ -9,10 +9,11 @@ import {
   type Dispatch,
   type RefObject,
 } from "react";
-import type { AppSnapshot, TaskView } from "../contracts/contracts.ts";
+import { useEventCallback } from "../components/ui/useEventCallback.ts";
+import type { AppSnapshot } from "../contracts/contracts.ts";
 import type { ModelSetup } from "../features/models/hooks.ts";
 import { useHostConnection, useHostSession } from "../services/react/host.tsx";
-import { attentionStatus, observeFeedback } from "../stores/feedback-state.ts";
+import { announceFeedback, attentionStatus } from "../stores/feedback-state.ts";
 import { feedbackWriter } from "../stores/feedback-writer.ts";
 import {
   navigationStore,
@@ -57,13 +58,20 @@ function focusTarget(...targets: (HTMLElement | null)[]) {
   );
 }
 
-function notificationUnavailable() {
+/**
+ * A system notification asked for a Task the window cannot find (deleted
+ * or archived since), or for one its event did not name readably: the
+ * workbench shows with its Task list open, which says so at its top, and
+ * the window reads it out once (app/AppShell.tsx, features/tasks/TaskList).
+ */
+function notificationTaskMissing() {
+  navigationWriter.closeSettings();
+  showPage("workbench");
+  navigationWriter.notificationTaskMissing();
   feedbackWriter.update((current) =>
-    observeFeedback(
+    announceFeedback(
       current,
-      "notification:navigation",
-      "result",
-      attentionStatus("scheduled.notification_unavailable", {
+      attentionStatus("tasks.notification_task_missing", {
         scope: "execution",
       }),
     ),
@@ -72,15 +80,13 @@ function notificationUnavailable() {
 
 /**
  * What navigation needs of the App's other parts. Several features own the
- * state that moving through the window settles (plan §7): the handoff, the
+ * state that moving through the window settles: the handoff, the
  * new task's draft and its submission, the model setup, what search shows.
  * Until they leave the App, the App hands their parts in here.
  */
 export type NavigationInput = {
   /** The snapshot the App renders: an archived Task opens the archive. */
   snapshot: AppSnapshot;
-  /** The Task the workbench shows. */
-  activeTask: TaskView | null;
   activeTaskId: string | null;
   /** The App's Task selection (stores/store.ts). */
   dispatch: Dispatch<AppAction>;
@@ -112,7 +118,7 @@ export type NavigationInput = {
 };
 
 /**
- * Navigation, the app layer's coordination across features (plan §7): where
+ * Navigation, the app layer's coordination across features: where
  * the person is, in stores/navigation.ts, and every way they move. Opening a
  * Task, a draft, a page, Settings or search; where focus returns when
  * Settings or search closes; the keyboard shortcuts; a Task a system
@@ -129,7 +135,6 @@ export type NavigationInput = {
 export function useNavigation(input: NavigationInput) {
   const {
     snapshot,
-    activeTask,
     activeTaskId,
     dispatch,
     composer,
@@ -171,6 +176,7 @@ export function useNavigation(input: NavigationInput) {
     }
     leaveHandoff();
     pendingTaskSelection.current = null;
+    navigationWriter.clearNotificationTaskMissing();
     showPage("workbench");
     dispatch({ type: "task.selected", taskId });
   }
@@ -179,17 +185,22 @@ export function useNavigation(input: NavigationInput) {
     pendingTaskSelection.current = null;
     showPage(destination);
   }
-  function openSettings(target: SettingsFocusTarget = "title") {
+  function openSettings(
+    target: SettingsFocusTarget = "title",
+    returnFocus?: HTMLElement | null,
+  ) {
     if (modelSetup.open) {
       modelSetup.returnFocus.current = null;
       modelSetup.finish();
     }
     if (!settingsOpen) {
-      settingsRestoreFocus.current = modelSetup.open
-        ? composer.current
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
+      settingsRestoreFocus.current =
+        returnFocus ??
+        (modelSetup.open
+          ? composer.current
+          : document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null);
     }
     navigationWriter.openSettings(target);
   }
@@ -205,11 +216,12 @@ export function useNavigation(input: NavigationInput) {
     (projectId: string | null) => {
       const created = prepareNewTaskDraft(projectId);
       pendingTaskSelection.current = null;
+      navigationWriter.clearNotificationTaskMissing();
       showPage("workbench");
       dispatch({ type: "task.draft.opened", projectId });
       if (created) {
         pendingTaskSelection.current = created;
-        void refreshSnapshot();
+        void refreshSnapshot().catch(() => undefined);
       }
       window.requestAnimationFrame(() => composer.current?.focus());
     },
@@ -296,35 +308,20 @@ export function useNavigation(input: NavigationInput) {
     }
   }
 
-  // Cmd+K opens search and Cmd+N the new task's draft, except while the
-  // session is unavailable, the model setup is open or a Task is renamed.
-  useEffect(() => {
-    const openSearchOrDraft = (event: KeyboardEvent) => {
-      if (!event.metaKey && !event.ctrlKey) return;
-      const key = event.key.toLowerCase();
-      if (key !== "k" && key !== "n") return;
-      event.preventDefault();
-      if (unavailable || modelSetup.open || renaming) return;
-      if (key === "k") {
-        openSearch();
-      } else {
-        beginNewTask();
-      }
-    };
-    window.addEventListener("keydown", openSearchOrDraft);
-    return () => window.removeEventListener("keydown", openSearchOrDraft);
-  }, [beginNewTask, unavailable, modelSetup.open, openSearch, renaming]);
   /**
-   * The native shortcut that opens Settings, except while the session is
-   * unavailable or a Task is renamed. The App's listener keeps this
-   * function from the render it last subscribed in.
+   * The native shortcuts (`app.zon`): Settings, search and the new task's
+   * draft. Each does nothing while the session is unavailable or a Task is
+   * renamed, and the last two while the model setup is open. The page
+   * itself listens for none of them, so each press arrives once, whether
+   * the interface or a web page beside it has the keyboard.
    */
-  const settingsShortcut = useCallback(() => {
+  const shortcut = useEventCallback((id: string) => {
     if (unavailable || renaming) return;
-    openSettings();
-    // openSettings is this render's, as the listener always had it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [unavailable, renaming]);
+    if (id === "settings.open") openSettings();
+    if (modelSetup.open) return;
+    if (id === "search.open") openSearch();
+    if (id === "task.new") beginNewTask();
+  });
 
   /**
    * A system notification asks to open a Task. It goes ahead in its own
@@ -363,11 +360,9 @@ export function useNavigation(input: NavigationInput) {
             ?.taskIndex.some((task) => task.id === target.taskId)
         ) {
           pendingTaskSelection.current = null;
-          notificationUnavailable();
+          notificationTaskMissing();
         } else {
-          feedbackWriter.update((current) =>
-            observeFeedback(current, "notification:navigation", "result", null),
-          );
+          navigationWriter.clearNotificationTaskMissing();
         }
       })
       .catch(() => {
@@ -439,15 +434,6 @@ export function useNavigation(input: NavigationInput) {
     [],
   );
 
-  /** Takes the person to the open Task's request that needs them. */
-  function focusPendingRequest() {
-    const requestId = activeTask?.pendingUi?.requestId;
-    if (!requestId) return;
-    const target = document.getElementById(`ui-request-${requestId}`);
-    target?.scrollIntoView({ block: "center", behavior: "smooth" });
-    window.requestAnimationFrame(() => target?.focus());
-  }
-
   const actions = useMemo<NavigationActions>(
     () => ({
       openTask: (taskId) => latest.current.openTask(taskId),
@@ -474,13 +460,14 @@ export function useNavigation(input: NavigationInput) {
     closeSearch,
     showSearchResult,
     restoreSearchFocus,
-    settingsShortcut,
+    shortcut,
     taskOpenRequested,
-    notificationUnavailable,
+    notificationTaskMissing,
+    dismissNotificationTaskMissing:
+      navigationWriter.clearNotificationTaskMissing,
     selectTaskWhenListed,
     forgetPendingTask,
     taskPending,
     openListedTask,
-    focusPendingRequest,
   };
 }

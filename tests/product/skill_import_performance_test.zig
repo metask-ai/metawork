@@ -1,6 +1,7 @@
 //! Isolated real-file measurement. Occupied workers model shared-pool pressure,
 //! not AgentCore Runs; desktop event-pump acceptance remains a separate gate.
 const std = @import("std");
+const config_file = @import("config_file");
 const builtin = @import("builtin");
 const product = @import("metawork_product_control");
 const management = @import("product_skill_management");
@@ -66,7 +67,8 @@ fn measure(workload: Workload, occupied_workers: usize, sample: usize) !void {
         defer zip.close(std.testing.io);
         try package.exportArchive(std.testing.io, source.dir, zip, &manifest);
     }
-    var store: management.FileStore = .{ .io = std.testing.io, .dir = home.dir };
+    const store_path: config_file.testing.Directory = try .of(home.dir);
+    var store: management.FileStore = .{ .file = store_path.file(.skill_installations) };
     const control = try std.testing.allocator.create(product.Runtime);
     defer std.testing.allocator.destroy(control);
     try product.TestSupport.skillImportFixture(control, home_path, &store);

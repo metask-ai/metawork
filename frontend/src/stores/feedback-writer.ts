@@ -16,7 +16,7 @@ import { snapshotStore } from "./snapshot.ts";
 
 /**
  * The write side of the feedback store, and the store itself: the operation
- * feedback the command bar, the Task view and the composer show. The module
+ * feedback the Task view, the composer and Settings show. The module
  * that holds the value is the only one that can change it. R8 keeps this
  * module to app/; stores/feedback.ts takes `feedbackSource`, and nothing
  * else, from it and is what every other layer reads. The transitions are the
@@ -45,7 +45,7 @@ export const feedbackSource = {
 };
 
 /**
- * Called by the app layer, and by the command bar port it hands to
+ * Called by the app layer, and by the feedback port it hands to
  * HostProvider for useHostCommand. Each method stands alone: it can be
  * taken off the object.
  */
@@ -63,10 +63,11 @@ export const feedbackWriter = {
   },
   /** An operation began: shows it pending until its settle. */
   begin(source: string, audience: StatusAudience): FeedbackToken {
-    const started = beginFeedback(state, source, {
-      ...quietStatus("feedback.pending", audience),
-      local: true,
-    });
+    const started = beginFeedback(
+      state,
+      source,
+      quietStatus("feedback.pending", audience),
+    );
     publish(started.state);
     return started.token;
   },
@@ -88,7 +89,6 @@ export const feedbackWriter = {
         status
           ? {
               ...status,
-              local: true,
               diagnostic:
                 diagnosticSecurityEpoch &&
                 diagnosticSecurityEpoch === snapshotStore.get()?.securityEpoch
@@ -110,7 +110,7 @@ export const feedbackWriter = {
         state,
         source,
         "result",
-        status ? { ...status, local: true } : null,
+        status,
         Boolean(
           status && localFeedbackApplicable(context, source, status.audience),
         ),

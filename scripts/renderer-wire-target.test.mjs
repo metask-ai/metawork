@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
+import { nativeBuildArguments } from "./build.mjs";
 import { rendererWireBuildArguments } from "./generate-renderer-wire.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -66,12 +67,50 @@ test("every Renderer build names the target it was verified for", () => {
 
 // The same canonical target the main build is given, taken from the verified
 // bundle manifest: wire generation configures the build graph that the build
-// right after it then compiles.
+// right after it then compiles. Every Native build therefore follows the
+// Renderer build for the same bundle in the same function, and build.mjs hands
+// the target it receives to the build as -Dtarget= unchanged, whichever
+// artifact it builds.
 test("packaging passes one canonical target to both builds", () => {
-  const windows = read("scripts/package-windows.mjs");
+  const target = "aarch64-windows.win10...win11_dt-msvc";
+  for (const artifact of [{}, { automation: true }, { distribution: true }]) {
+    const args = nativeBuildArguments({
+      optimize: "ReleaseSafe",
+      target,
+      ...artifact,
+    });
+    assert.deepEqual(
+      args.filter((argument) => argument.startsWith("-Dtarget=")),
+      [`-Dtarget=${target}`],
+    );
+  }
+
+  let callSites = 0;
+  for (const name of readdirSync(new URL("scripts/", root))) {
+    if (!name.endsWith(".mjs") || name.endsWith(".test.mjs")) continue;
+    const source = read(`scripts/${name}`);
+    for (const call of source.matchAll(/await buildNative\([^;]*?\);/gsu)) {
+      const where = `${name}: ${call[0]}`;
+      assert.match(call[0], /target: bundle\.target/u, where);
+      const before = source.slice(0, call.index);
+      const frontend = before.lastIndexOf("await buildFrontend(");
+      assert.notEqual(frontend, -1, where);
+      const span = before.slice(frontend);
+      assert.match(
+        span,
+        /^await buildFrontend\([^;]*?target: bundle\.target[^;]*?\);/su,
+        where,
+      );
+      assert.doesNotMatch(span, /\bbundle\s*=|\bfunction\b/u, where);
+      callSites += 1;
+    }
+  }
+  assert.equal(callSites, 5);
+
+  // macOS packages through build.mjs's own entry, for the target id whose
+  // bundle the packager staged.
   assert.match(
-    windows,
-    /await buildFrontend\(repositoryRoot, \{ target: bundle\.target \}\);/u,
+    read("scripts/package-macos.mjs"),
+    /runNode\("scripts\/build\.mjs", \[\s*"release",\s*distribution\.targetId,/u,
   );
-  assert.match(windows, /`-Dtarget=\$\{bundle\.target\}`/u);
 });

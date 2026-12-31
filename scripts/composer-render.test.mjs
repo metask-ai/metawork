@@ -7,6 +7,10 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
 
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -17,6 +21,9 @@ const vite = await createServer({
 
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
+);
+const { MessageQueue } = await vite.ssrLoadModule(
+  "/src/features/composer/MessageQueue.tsx",
 );
 const { AppShell, resolveAppColumns } = await vite.ssrLoadModule(
   "/src/app/AppShell.tsx",
@@ -50,7 +57,7 @@ const base = {
   closing: false,
   unavailable: false,
   unavailableReason: null,
-  draft: { kind: "text", text: "" },
+  draft: { kind: "text", quotes: [], text: "" },
   attachmentsEnabled: false,
   attachmentMaxFileBytes: "3750000",
   attachmentBusy: false,
@@ -109,7 +116,7 @@ test("detached Conversation recovery stays invisible until normal send", () => {
   const required = render({
     unavailable: true,
     unavailableReason: "session_recovery_required",
-    draft: { kind: "text", text: "Continue" },
+    draft: { kind: "text", quotes: [], text: "Continue" },
     canSubmit: true,
   });
   assert.doesNotMatch(required, /conversation-recovery/);
@@ -129,7 +136,11 @@ test("detached Conversation recovery stays invisible until normal send", () => {
   const failed = render({
     unavailable: true,
     unavailableReason: "session_recovery_failed",
-    draft: { kind: "text", text: "Retry without a recovery control" },
+    draft: {
+      kind: "text",
+      quotes: [],
+      text: "Retry without a recovery control",
+    },
     canSubmit: true,
   });
   assert.doesNotMatch(failed, /Try again|Restore conversation/);
@@ -246,6 +257,8 @@ function renderCompletedSurface(
     inputSubmissions = [],
     uiHistory = [],
     conversationCoverage = "included",
+    forgotten = false,
+    contextCompacted = false,
     outputs = [],
     outputsEnabled = false,
     loadAttachmentThumbnail,
@@ -260,6 +273,9 @@ function renderCompletedSurface(
         id: "9",
         conversationCoverage,
         editAdmitted: false,
+        recovery: null,
+        forgotten,
+        contextCompacted,
         phase: pendingUi ? "waiting_ui" : "completed",
         execution: {
           generation: "1",
@@ -281,6 +297,7 @@ function renderCompletedSurface(
         submittedAtUnixMs: null,
         finishedAtUnixMs: null,
         instructions: null,
+        memory: null,
         terminal: pendingUi
           ? null
           : {
@@ -288,13 +305,10 @@ function renderCompletedSurface(
               cause: null,
               diagnosticDisposition: "absent",
               recordingIncomplete,
-              feedback: {
-                guidance: "none",
-                reason: null,
-                offerInputPreparation: false,
-              },
+              feedback: { guidance: "none", reason: null },
               environmentFault: null,
               modelError: null,
+              executionLoss: null,
             },
         usage: { input: "12", output: "5", cacheRead: "0", cacheCreation: "0" },
         tools: [
@@ -336,13 +350,10 @@ function renderCompletedSurface(
         task: withToolSummaries(task),
         runToolsCache: runToolsCacheFor(task),
         revision: "1",
-        composerHasDraft: false,
-        retryAvailable: true,
         responseDisabled: false,
         fileChangesEnabled: false,
         outputsEnabled,
-        onPrepareRetry() {},
-        onPreviewFile() {},
+        onContinueRun() {},
         loadAttachmentThumbnail,
         onOpenSentAttachment,
         onReviewFileChanges() {},
@@ -563,11 +574,11 @@ test("model selection keeps its exact identity when display metadata is absent",
 
 test("App places the brand before the sidebar and Search controls", () => {
   const markup = renderShell(null);
-  const leading = markup.indexOf('class="commandbar-leading-actions"');
+  const leading = markup.indexOf('class="titlebar-leading-actions"');
   const brand = markup.indexOf('aria-label="MetaWork"');
   const sidebar = markup.indexOf('aria-label="Toggle task sidebar"');
   const search = markup.indexOf('aria-label="Search"');
-  const context = markup.indexOf('class="commandbar-context"');
+  const context = markup.indexOf('class="titlebar-context"');
   assert.ok(leading >= 0 && brand > leading && sidebar > brand);
   assert.ok(search > sidebar && context > search);
   assert.equal(markup.match(/aria-label="MetaWork"/g)?.length, 1);
@@ -691,7 +702,6 @@ test("Assistant reply is primary and completed does not add a redundant outcome"
 test("a completed response with a recording gap shows the Host warning once", () => {
   const markup = renderCompletedSurface("Release is ready", undefined, [], {
     recordingIncomplete: true,
-    feedback: { guidance: "none", reason: null, offerInputPreparation: false },
   });
   assert.match(markup, /Release is ready/);
   assert.equal(
@@ -745,11 +755,11 @@ test("pending UI follows the unified Assistant output without technical history"
   const assistant = markup.indexOf("Review this before continuing");
   const pending = markup.indexOf("Pending decision");
   assert.ok(assistant < pending);
-  assert.match(markup, />Needs attention</);
+  assert.match(markup, />Waiting for you</);
   // The running Run keeps its tool group as a closed summary row.
   assert.match(markup, /run-process-group" data-expanded="false"/);
-  assert.match(markup, /<strong>Read<\/strong>/);
-  assert.doesNotMatch(markup, /run-process-tools/);
+  assert.match(markup, />1 file read</);
+  assert.doesNotMatch(markup, /run-steps/);
   assert.doesNotMatch(markup, /fixture\.txt|>ready<|Resolved decision/);
 });
 
@@ -760,17 +770,17 @@ test("Task content keeps Tool and Run metadata out of the reading flow", () => {
   assert.doesNotMatch(markup, /Read|fixture\.txt|tokens|runId/);
 });
 
-test("excluded conversation history is explained beside its owning Run", () => {
+test("a turn the model no longer remembers says so beside its owning Run", () => {
   const markup = renderCompletedSurface(
     "The interrupted response remains visible",
     undefined,
     [],
-    { conversationCoverage: "excluded" },
+    { conversationCoverage: "excluded", forgotten: true },
   );
   const exchange = markup.search(/class="ai-exchange(?: |")/);
   const input = markup.indexOf("Inspect the release", exchange);
   const notice = markup.indexOf(
-    "This message remains in the task history, but is not included in the restored model context",
+    "The model does not remember this turn. If it still matters, describe it again.",
     exchange,
   );
   assert.ok(exchange >= 0 && input > exchange && notice > input);
@@ -778,7 +788,7 @@ test("excluded conversation history is explained beside its owning Run", () => {
     (markup.match(/run-conversation-coverage-notice/g) ?? []).length,
     1,
   );
-  assert.doesNotMatch(markup.slice(0, exchange), /restored model context/);
+  assert.doesNotMatch(markup.slice(0, exchange), /projection-notice/);
 });
 
 test("Task content displays the selected Skill and message body", () => {
@@ -851,12 +861,12 @@ test("a sent image chip reserves the same box and keeps the rest static", () => 
       text: "Inspect these files",
       attachments: [
         attachment({}),
-        // Above the published viewer ceiling: the chip still shows what was
-        // attached but offers no entry that is certain to fail.
+        // Above the published derivation ceiling: the chip still shows what
+        // was attached but offers no entry that is certain to fail.
         attachment({
           displayName: "huge.jpg",
           format: "jpeg",
-          sizeBytes: String(10 * 1024 * 1024 + 1),
+          sizeBytes: String(64 * 1024 * 1024 + 1),
         }),
         // No media to ask for, a redacted record, and a plain file each keep
         // the static chip.
@@ -912,23 +922,52 @@ test("Task content marks redacted Text and Skill inputs consistently", () => {
   assert.match(skill, /Sensitive values were hidden/);
 });
 
-test("Task content does not project manual Compact history", () => {
-  const markup = renderCompletedSurface("Release is ready", undefined, [
-    {
-      operationId: "11",
-      afterRunId: "9",
-      conversationCoverage: "included",
-      phase: "compacted",
-      cause: null,
-      beforeContextTokens: "100",
-      afterContextTokens: "40",
-      usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
-    },
-  ]);
-  assert.doesNotMatch(
-    markup,
-    /conversation-compaction|Context compacted|100|40/,
+test("a compaction leaves one line that closes its turn, with no size and nothing to press", () => {
+  const manual = (phase, cause = null) => ({
+    operationId: "11",
+    afterRunId: "9",
+    conversationCoverage: "included",
+    phase,
+    cause,
+    beforeContextTokens: "10000",
+    afterContextTokens: "4000",
+    usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
+  });
+  const line =
+    /<p class="conversation-compaction" data-state="([a-z]+)" role="status">(.*?)<\/p>/g;
+  const lines = (compacts, options) => {
+    const markup = renderCompletedSurface(
+      "Release is ready",
+      undefined,
+      compacts,
+      options,
+    );
+    assert.doesNotMatch(markup, /10000|4000|10K|4K/);
+    const found = [...markup.matchAll(line)];
+    for (const match of found) {
+      assert.doesNotMatch(match[2], /<button|<a /);
+      assert.ok(match.index > markup.indexOf("Release is ready"));
+    }
+    return found.map((match) => [
+      match[1],
+      match[2].match(/<span>(.*?)<\/span>/)[1],
+    ]);
+  };
+  const done = [["compacted", "Context compacted"]];
+  assert.deepEqual(lines([]), []);
+  assert.deepEqual(lines([manual("compacted")]), done);
+  assert.deepEqual(lines([], { contextCompacted: true }), done);
+  assert.deepEqual(
+    lines([manual("compacted")], { contextCompacted: true }),
+    done,
   );
+  assert.deepEqual(lines([manual("compacting")]), [
+    ["compacting", "Compacting context…"],
+  ]);
+  assert.deepEqual(lines([manual("failed", "agent_failure")]), [
+    ["failed", "Context compaction failed"],
+  ]);
+  assert.deepEqual(lines([manual("no_change")]), []);
 });
 
 test("new Task places the Composer after the outcome prompt", () => {
@@ -1050,6 +1089,7 @@ test("App semantic text colors meet WCAG AA contrast", async () => {
   };
   const surfaces = [
     "--metask-light-canvas",
+    "--metask-light-raised",
     "--metask-light-panel",
     "--metask-light-panel-2",
   ].map(color);
@@ -1072,7 +1112,7 @@ test("App semantic text colors meet WCAG AA contrast", async () => {
 
 test("a new Task draft is editable before its first send", () => {
   const markup = render({
-    draft: { kind: "text", text: "Ship the release" },
+    draft: { kind: "text", quotes: [], text: "Ship the release" },
     canSubmit: true,
     workspaceLabel: "alpha",
     workspaceTitle: "/repo/alpha",
@@ -1096,7 +1136,7 @@ test("a new Task draft is editable before its first send", () => {
 
 test("an active Run with content shows only Send", () => {
   const markup = render({
-    draft: { kind: "text", text: "Keep working" },
+    draft: { kind: "text", quotes: [], text: "Keep working" },
     stopAction: "run",
   });
   assert.doesNotMatch(markup, /aria-label="Stop task"|composer-stop/);
@@ -1104,7 +1144,7 @@ test("an active Run with content shows only Send", () => {
 });
 
 test("a whitespace-only draft shows Stop when running and disabled Send when idle", () => {
-  const draft = { kind: "text", text: " \n" };
+  const draft = { kind: "text", quotes: [], text: " \n" };
   for (const stopAction of ["run", "compact"]) {
     const markup = render({ draft, stopAction });
     assert.match(markup, /composer-stop/);
@@ -1122,6 +1162,7 @@ test("drafts with content that is not yet sendable keep disabled Send", () => {
   const drafts = [
     {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -1134,6 +1175,7 @@ test("drafts with content that is not yet sendable keep disabled Send", () => {
     },
     {
       kind: "skill",
+      quotes: [],
       skillId: "review",
       invocationName: "review",
       displayName: "Review",
@@ -1159,6 +1201,7 @@ test("drafts with content that is not yet sendable keep disabled Send", () => {
 test("image chips reserve a thumbnail box and only offer a viewer within the Host ceiling", () => {
   const draft = {
     kind: "multimodal",
+    quotes: [],
     text: "Check these",
     attachments: [
       {
@@ -1173,6 +1216,14 @@ test("image chips reserve a thumbnail box and only offer a viewer within the Hos
         format: "jpeg",
         token: "b".repeat(48),
         displayName: "huge.jpg",
+        sizeBytes: String(64 * 1024 * 1024 + 1),
+      },
+      // Past the WebView limits the viewer shows a fit of it, so it opens.
+      {
+        kind: "image",
+        format: "png",
+        token: "d".repeat(48),
+        displayName: "large.png",
         sizeBytes: String(10 * 1024 * 1024 + 1),
       },
       {
@@ -1188,14 +1239,14 @@ test("image chips reserve a thumbnail box and only offer a viewer within the Hos
     attachmentsEnabled: true,
     onOpenAttachment: () => {},
   });
-  // Both images reserve the box; a plain file keeps the generic icon.
-  assert.equal(markup.match(/class="attachment-thumbnail"/g)?.length, 2);
+  // Every image reserves the box; a plain file keeps the generic icon.
+  assert.equal(markup.match(/class="attachment-thumbnail"/g)?.length, 3);
   assert.match(markup, /small\.png/);
   assert.match(markup, /huge\.jpg/);
   assert.match(markup, /lucide-file-text/);
   // The viewer entry depends on the original alone: present before any
-  // thumbnail decoded, and never for the oversized original.
-  assert.equal(markup.match(/attachment-thumbnail-open/g)?.length, 1);
+  // thumbnail decoded, and never for an original past the derivation limit.
+  assert.equal(markup.match(/attachment-thumbnail-open/g)?.length, 2);
   assert.match(
     markup,
     /attachment-thumbnail-open[^>]*aria-label="[^"]*small\.png"/,
@@ -1208,6 +1259,7 @@ test("image chips fall back to the format label with no thumbnail loader", () =>
   const markup = render({
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -1226,7 +1278,7 @@ test("image chips fall back to the format label with no thumbnail loader", () =>
 
 test("an unavailable workspace preserves editable text and offers folder reselection", () => {
   const markup = render({
-    draft: { kind: "text", text: "Keep this draft" },
+    draft: { kind: "text", quotes: [], text: "Keep this draft" },
     accessRequired: true,
     workspaceLabel: "/repo/alpha",
     workspaceTitle: "/repo/alpha",
@@ -1278,6 +1330,31 @@ test("a poisoned Session shows a neutral unavailable Composer placeholder", () =
   assert.match(markup.match(/<textarea[^>]*>/)?.[0] ?? "", /disabled/);
   assert.match(markup, /This task cannot continue right now/);
   assert.doesNotMatch(markup, /End this task and start a new one/);
+});
+
+test("a Conversation that is lost says so in the Composer, and one that only cannot go on now does not", () => {
+  const lost =
+    /This task(?:'|&#x27;)s conversation can(?:'|&#x27;)t be recovered, so it can(?:'|&#x27;)t go on\. You can still view and copy it; start a new task to continue/;
+  const placeholder = (unavailableReason) =>
+    render({ unavailable: true, unavailableReason }).match(
+      /<textarea[^>]*>/,
+    )?.[0] ?? "";
+  const { continuationUnavailableReason: reported } = decodedTaskFields(
+    hostFixture("conversation-lost"),
+    { atRest: true },
+  );
+  assert.match(placeholder(reported), lost);
+  assert.doesNotMatch(placeholder(reported), /right now/);
+  for (const reason of [
+    "checkpoint_unavailable",
+    "persistence_unavailable",
+    "runtime_unavailable",
+    "authority_unavailable",
+    "workspace_unavailable",
+  ]) {
+    assert.match(placeholder(reason), /This task cannot continue right now/);
+    assert.doesNotMatch(placeholder(reason), lost);
+  }
 });
 
 test("execution target incompatibility does not mislabel the Conversation as lost", () => {
@@ -1598,8 +1675,9 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   assert.match(projects, /title="\/repo\/beta"/);
   assert.match(projects, /Archived tasks are hidden/);
   assert.match(projects, /No tasks in this project yet/);
-  assert.equal((markup.match(/aria-current="page"/g) ?? []).length, 2);
-  assert.equal((markup.match(/aria-label="Attention"/g) ?? []).length, 2);
+  assert.equal((markup.match(/aria-current="page"/g) ?? []).length, 1);
+  assert.match(alpha, /data-task-id="2"[^>]*aria-current="page"/);
+  assert.equal((markup.match(/aria-label="Needs approval"/g) ?? []).length, 2);
   assert.equal((markup.match(/task-notification-dot/g) ?? []).length, 2);
 
   const suppressed = renderTaskList(tasks, {
@@ -1609,7 +1687,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   });
   assert.doesNotMatch(
     suppressed,
-    /task-notification-dot|aria-label="Attention"|aria-label="Running"/,
+    /task-notification-dot|aria-label="Needs approval"|aria-label="Running"/,
   );
 });
 
@@ -1639,18 +1717,58 @@ test("Task list states how many saved Tasks this version kept unopened", () => {
   );
 });
 
-test("Sidebar typography reserves bold weight for the product identity", async () => {
+test("New tasks and conversations share the same composer dock and autosized input", async () => {
+  const css = await readFile(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.new-task-view,\s*\.composer-bar\s*\{[^}]*padding-bottom: 18px;/,
+  );
+  assert.doesNotMatch(
+    css,
+    /\.new-task-content\s+\.ai-composer(?:\s+textarea)?\s*\{[^}]*(?:min-height|border-radius|padding-top):/,
+  );
+  assert.doesNotMatch(css, /composer-dock-in/);
+  assert.match(css, /\.composer-message > textarea\s*\{[^}]*flex: auto;/);
+});
+
+test("Navigation and task titles share the reading size without bold selection", async () => {
   const stylesheet = await readFile(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
   );
-  assert.match(stylesheet, /\.sidebar-action\s*\{[^}]*font-weight: 500/s);
+  const tokens = await readFile(
+    new URL("../frontend/src/styles/metask-tokens.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(tokens, /--metask-text-reading: 14px;/);
+  assert.match(tokens, /--text-reading: var\(--metask-text-reading\);/);
+  for (const selector of [
+    ".primary-navigation-label",
+    ".sidebar-action",
+    ".workspace-sidebar .section-label",
+    ".task-project-heading",
+    ".task-list-title",
+  ]) {
+    const rules = stylesheet
+      .split(selector + " {")
+      .map((block) => block.split("}")[0])
+      .slice(1);
+    assert.ok(
+      rules.some(
+        (block) =>
+          block.includes("font-size: var(--text-reading);") &&
+          block.includes("font-weight: 400;"),
+      ),
+      selector,
+    );
+  }
   assert.doesNotMatch(stylesheet, /\.task-group/);
-  assert.match(stylesheet, /\.section-label\s*\{[^}]*font-weight: 500/s);
-  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*font-weight: 400/s);
-  assert.match(
+  assert.doesNotMatch(
     stylesheet,
-    /\.task-list-item\[aria-current="page"\] \.task-list-title\s*\{[^}]*font-weight: 500/s,
+    /\.task-list-item\[aria-current="page"\] \.task-list-title\s*\{[^}]*font-weight:/,
   );
 });
 
@@ -1666,11 +1784,49 @@ test("Account identity and its menu stay compact without shrinking the hit targe
   );
   assert.match(
     stylesheet,
-    /\.account-identity-trigger,\s*\.account-update-trigger\s*\{[^}]*min-width: 44px;[^}]*min-height: 44px;/s,
+    /\.account-identity-trigger\s*\{[^}]*min-width: 44px;[^}]*min-height: 44px;/s,
   );
+  // The update marker is a 44 × 44 icon button, styled by one rule, with
+  // no text to overflow it.
+  const updateMarkerRules = stylesheet.match(
+    /^\.account-update-trigger\s*\{[^}]*\}/gm,
+  );
+  assert.equal(updateMarkerRules?.length, 1);
+  assert.match(updateMarkerRules[0], /^\s*width: 44px;/m);
+  assert.match(updateMarkerRules[0], /^\s*height: 44px;/m);
+  assert.match(updateMarkerRules[0], /flex-shrink: 0;/);
+  assert.doesNotMatch(stylesheet, /\.account-update-trigger\s*>\s*span/);
   assert.match(
     stylesheet,
     /\.account-menu\s*\{[^}]*width: min\(224px, calc\(100vw - 24px\)\);/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.account-menu-heading\s*\{[^}]*padding: 8px 9px;/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.account-menu-heading \.account-avatar\s*\{[^}]*width: 36px;[^}]*height: 36px;/s,
+  );
+});
+
+test("New task Composer shares the conversation model trigger width budget", async () => {
+  const stylesheet = await readFile(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+
+  assert.doesNotMatch(
+    stylesheet,
+    /\.new-task-content\s+\.composer-model-context\s*\{[^}]*max-width:/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-model-trigger\s*\{[^}]*max-width:\s*min\(280px,\s*100%\);/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-model-actions\s*\{[^}]*max-width:\s*50%;/s,
   );
 });
 
@@ -1685,7 +1841,7 @@ test("Task list keeps compact row density without group-owned spacing", async ()
     stylesheet,
     /\.task-list-heading \+ \.task-list-entry\s*\{[^}]*margin-top: 4px;/s,
   );
-  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*line-height: 18px;/s);
+  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*line-height: 20px;/s);
   assert.doesNotMatch(stylesheet, /\.task-group/);
 });
 
@@ -1728,7 +1884,7 @@ test("Task completion dot consumes only the canonical unread receipt", () => {
 
 test("the primary action follows draft presence independently of send readiness", () => {
   const markup = render({
-    draft: { kind: "text", text: "follow up" },
+    draft: { kind: "text", quotes: [], text: "follow up" },
     stopAction: "run",
     runInFlight: true,
     canSubmit: true,
@@ -1737,7 +1893,7 @@ test("the primary action follows draft presence independently of send readiness"
   assert.match(markup, /aria-label="Send"/);
   assert.doesNotMatch(markup, /composer-draft-note|await adoption/);
   const stopping = render({
-    draft: { kind: "text", text: "follow up" },
+    draft: { kind: "text", quotes: [], text: "follow up" },
     stopAction: "run",
     stopDisabled: true,
     runInFlight: true,
@@ -1750,7 +1906,7 @@ test("the primary action follows draft presence independently of send readiness"
     /<button(?=[^>]*aria-label="Send")(?=[^>]*disabled)[^>]*>/,
   );
   const empty = render({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     runInFlight: true,
   });
@@ -1763,6 +1919,8 @@ test("Task shows only explicit delivered Output records and hides redacted paths
   const output = {
     id: "01".repeat(16),
     displayPath: "results/年度报告.docx",
+    kind: "file",
+    anchor: null,
     sizeBytes: "42",
     redacted: false,
   };
@@ -1788,6 +1946,105 @@ test("Task shows only explicit delivered Output records and hides redacted paths
   });
   assert.match(hidden, /File path hidden/);
   assert.doesNotMatch(hidden, /年度报告|results\//);
+});
+
+test("a waiting retry reads as Retry in the queue and can only be removed", () => {
+  const row = (input) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(MessageQueue, {
+          messages: [
+            {
+              submission: {
+                operationId: "waiting",
+                receivedAtUnixMs: null,
+                presentationOrder: null,
+                anchorRunId: "1",
+                afterOutputCount: 0,
+              },
+              input,
+              state: "waiting",
+              reason: null,
+              queue: {
+                phase: "queued",
+                insertBlocker: null,
+                insertNotice: null,
+              },
+            },
+          ],
+          draft: { kind: "text", quotes: [], text: "" },
+          draftOf: () => null,
+          onAction() {},
+        }),
+      ),
+    );
+  const labels = (html) =>
+    [...html.matchAll(/aria-label="([^"]+)"/g)].map((match) => match[1]);
+  const retry = row({ kind: "retry" });
+  assert.match(retry, /<p class="composer-queue-text">Retry<\/p>/);
+  assert.deepEqual(labels(retry), ["Queued messages", "Delete"]);
+  assert.deepEqual(
+    labels(row({ kind: "text", text: "hello", redacted: false })).length,
+    5,
+  );
+});
+
+test("no turn is stopped for a queued message while it is unknown whether the history was saved", () => {
+  const interrupts = (historyUnconfirmed) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(MessageQueue, {
+          messages: ["first", "second"].map((operationId) => ({
+            submission: {
+              operationId,
+              receivedAtUnixMs: null,
+              presentationOrder: null,
+              anchorRunId: null,
+              afterOutputCount: 0,
+            },
+            input: { kind: "text", text: operationId, redacted: false },
+            state: "waiting",
+            reason: null,
+            queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+          })),
+          draft: { kind: "text", quotes: [], text: "" },
+          draftOf: () => null,
+          historyUnconfirmed,
+          onAction() {},
+        }),
+      ),
+    )
+      .match(/<button[^>]*>/g)
+      .filter((button) =>
+        button.includes(
+          `aria-label="${translate("en-US", "queue.interrupt")}"`,
+        ),
+      );
+  const held = translate("en-US", "queue.interrupt_history_unconfirmed");
+  for (const unconfirmed of [false, true]) {
+    const buttons = interrupts(unconfirmed);
+    assert.equal(buttons.length, 2);
+    for (const button of buttons) {
+      assert.equal(button.includes(`title="${held}"`), unconfirmed);
+      assert.equal(/ disabled(=|\s|>)/.test(button), unconfirmed);
+    }
+  }
 });
 
 test("A failed queued resume names the Task blocking its Session", () => {

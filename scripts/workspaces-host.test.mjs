@@ -303,7 +303,7 @@ async function openProjectMenuItem(user, name) {
   await user.click(await screen.findByRole("menuitem", { name, exact: true }));
 }
 
-// workspace.choose (plan §6, D4): a directory choice and Add project hold
+// workspace.choose: a directory choice and Add project hold
 // it, and while either is in flight the new task's draft can be neither
 // sent nor moved to another directory or model.
 
@@ -343,7 +343,7 @@ test("a directory choice holds the draft until the view it made is read, then gi
   assert.equal(app.named(command.choose).length, 1);
 });
 
-test("a directory choice whose view cannot be read fails below the Composer", async (ctx) => {
+test("a directory choice the Host made is applied even when its view cannot be read", async (ctx) => {
   const app = await renderApp(ctx, {
     replies: {
       [command.choose]: async () => ({
@@ -353,18 +353,41 @@ test("a directory choice whose view cannot be read fails below the Composer", as
     },
   });
   await draftNewTask(app.user);
-  const before = directorySelector().textContent;
   await chooseLocalFolder(app.user);
   await app.refreshed(1);
   await act(async () => app.refreshes[0].reject(new Error("ViewUnreadable")));
   await waitFor(() =>
-    assert.equal(workspaceNotice(), t("workspace.selection_failed")),
+    assert.equal(directorySelector().textContent, "metawork-test"),
   );
-  const details = document.querySelector(".composer-workspace-notice details");
-  assert.equal(details?.querySelector("pre")?.textContent, "ViewUnreadable");
-  assert.equal(directorySelector().textContent, before);
+  // The read that failed is the connection's to report.
+  assert.equal(workspaceNotice(), null);
   assert.equal(send().disabled, false);
   assert.equal(app.refreshes.length, 1);
+});
+
+test("a directory chosen for the first time takes no message until a view shows it", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: {
+      [command.choose]: async () => ({ selected: true, workspaceId: "2" }),
+    },
+  });
+  await draftNewTask(app.user);
+  await chooseLocalFolder(app.user);
+  await app.refreshed(1);
+  await act(async () => app.refreshes[0].reject(new Error("ViewUnreadable")));
+  await waitFor(() => assert.equal(directorySelector().disabled, false));
+  assert.equal(send().disabled, true);
+  assert.equal(workspaceNotice(), null);
+  app.snapshot.workspaces.push({
+    ...structuredClone(app.workspace),
+    id: "2",
+    displayName: "Chosen directory",
+    canonicalRoot: "/chosen",
+    projectEntry: false,
+  });
+  await app.publish();
+  assert.equal(directorySelector().textContent, "Chosen directory");
+  assert.equal(send().disabled, false);
 });
 
 test("a directory choice the Host refuses explains itself without waiting for a view", async (ctx) => {
@@ -445,6 +468,43 @@ test("a directory choice waits while Add project is in flight", async (ctx) => {
   assert.equal(app.named(command.choose).length, 0);
 });
 
+// Add project is unavailable while it would do nothing: a directory
+// choice, the draft's or its own, holds `workspace.choose`.
+const addProjectButton = () =>
+  projects().getByRole("button", { name: t("task.add_project") });
+
+test("Add project is unavailable while the draft's directory choice is in flight, until the view it made is read", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [command.choose]: () => reply.promise },
+  });
+  await draftNewTask(app.user);
+  assert.equal(addProjectButton().disabled, false);
+  await chooseLocalFolder(app.user);
+  await waitFor(() => assert.equal(addProjectButton().disabled, true));
+  await act(async () =>
+    reply.resolve({ selected: true, workspaceId: app.workspace.id }),
+  );
+  await app.refreshed(1);
+  // Held through the view the choice made, as the draft is.
+  assert.equal(addProjectButton().disabled, true);
+  await act(async () => app.refreshes[0].resolve());
+  await waitFor(() => assert.equal(addProjectButton().disabled, false));
+  assert.equal(app.named(command.addProject).length, 0);
+});
+
+test("Add project in flight makes its own button unavailable; a new generation frees it at once", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: { [command.addProject]: () => new Promise(() => {}) },
+  });
+  await app.user.click(addProjectButton());
+  assert.equal(app.named(command.addProject).length, 1);
+  await waitFor(() => assert.equal(addProjectButton().disabled, true));
+  // The older generation's choice never answers; the button is free now.
+  await app.connect("2");
+  await waitFor(() => assert.equal(addProjectButton().disabled, false));
+});
+
 test("a Task history persistence failure holds neither the draft's directory nor its sending; the session does", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (snapshot) => {
@@ -506,6 +566,12 @@ const pinNotice = () =>
     ?.parentElement?.querySelector(".task-list-empty[role=status]")
     ?.textContent ?? null;
 
+/** What the pin's failure says in its details, opened by the person. */
+async function pinDetails(user) {
+  await user.click(await projects().findByText(t("feedback.details")));
+  return projects().getByText(t("feedback.details")).parentElement;
+}
+
 test("a pin the Host rejects explains itself before the view is read", async (ctx) => {
   const app = await renderApp(ctx, {
     replies: {
@@ -524,10 +590,9 @@ test("a pin the Host rejects explains itself before the view is read", async (ct
   });
   await app.refreshed(1);
   await screen.findByText(t("workspace.pin_failed"));
-  // Its reason is never kept as a diagnostic.
-  assert.equal(
-    feedbackStore.get().entries["workspace:pin:1"]?.diagnostic,
-    undefined,
+  const details = await pinDetails(app.user);
+  await waitFor(() =>
+    assert.ok(details.textContent.includes("workspace_changed")),
   );
   await act(async () => app.refreshes[0].resolve());
   assert.equal(app.refreshes.length, 1);
@@ -581,10 +646,9 @@ for (const confirmed of [true, false])
       );
     } else {
       await screen.findByText(t("workspace.pin_not_confirmed"));
-      assert.equal(
-        feedbackStore.get().entries["workspace:pin:1"]?.diagnostic,
-        undefined,
-      );
+      const { diagnostic } = feedbackStore.get().entries["workspace:pin:1"];
+      const details = await pinDetails(app.user);
+      await waitFor(() => assert.ok(details.textContent.includes(diagnostic)));
     }
     assert.equal(app.named(command.setProjectPinned).length, 1);
   });
@@ -687,13 +751,31 @@ test("a removal reads the view before its confirmation closes", async (ctx) => {
   assert.equal(app.named(command.removeProject).length, 1);
 });
 
-test("a removal whose view cannot be read fails in its confirmation", async (ctx) => {
+test("a removal the Host made closes its confirmation even when its view cannot be read", async (ctx) => {
   const app = await renderApp(ctx, {
     replies: {
       [command.removeProject]: async ({ workspaceId }) => ({
         workspaceId,
         accepted: true,
         reason: null,
+      }),
+    },
+  });
+  await confirmRemoval(app.user);
+  await app.refreshed(1);
+  await act(async () => app.refreshes[0].reject(new Error("ViewUnreadable")));
+  await waitFor(() =>
+    assertNotShown(screen.queryByRole("alertdialog"), "The confirmation"),
+  );
+});
+
+test("a removal the Host refuses says so in its confirmation, whether or not its view can be read", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: {
+      [command.removeProject]: async ({ workspaceId }) => ({
+        workspaceId,
+        accepted: false,
+        reason: "workspace_changed",
       }),
     },
   });
@@ -705,7 +787,7 @@ test("a removal whose view cannot be read fails in its confirmation", async (ctx
   assert.equal(remove.disabled, false);
 });
 
-// D9 (plan §5.2): what an older generation held ends with it, and an answer
+// What an older generation held ends with it, and an answer
 // it brings back is not shown, applied or followed by a read of the view.
 
 test("a new generation ends a directory choice's hold; its answer is neither applied nor followed by a view", async (ctx) => {

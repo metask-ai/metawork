@@ -7,19 +7,22 @@ const http_execution = @import("metawork_http_transport");
 const select_start = @import("metawork_select_start");
 const builtin = @import("builtin");
 const native_sdk = @import("native_sdk");
+const credential_failure = @import("app_credential_failure");
 const agent = @import("metawork_agent");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_oauth = @import("metawork_mcp_oauth");
 const app_identity = @import("metawork_app_identity");
-const process_compat = @import("metawork_mcp_process_compat");
 const fs = @import("metawork_fs_contract");
 const catalog_budget = @import("mcp_catalog_budget.zig");
 const process_observation = @import("mcp_process_observation.zig");
+const child_reaper = @import("mcp_child_reaper.zig");
 const connection_observation = @import("mcp_connection_observation.zig");
+const log = @import("metawork_log_contract");
 // The window's one spawn boundary, shared with the execution host. Formal
 // connections and disposable test Runtime connections both go through it.
 const process_spawn = @import("app_process_spawn");
 pub const StdioObservations = process_observation.Collection;
+pub const StdioObservationSlot = process_observation.Slot;
 pub const ConnectionObservations = connection_observation.Collection;
 pub const ConnectionObservation = connection_observation.Observation;
 pub const ConnectionNotifier = connection_observation.Notifier;
@@ -33,19 +36,38 @@ const max_custom_headers: usize = 128;
 const stdio_io_buffer_bytes: usize = 4096;
 const max_stdio_argv_count: usize = 129;
 const max_stdio_argv_bytes: usize = 64 * 1024;
+const close_wait_ms: u32 = 5_000;
+const main_thread_close_wait_ms: u32 = 250;
+var shutdown_close_deadline_ms: std.atomic.Value(i64) = .init(0);
 
-/// Each quarantine move is one exclusive rename through `files`, which must
-/// outlive the store it is given to: a taken target keeps both sides, and
-/// nothing is copied or replaced.
-pub fn quarantineMove(files: *const fs.Files) mcp_configuration.QuarantineMove {
-    return .{ .context = @ptrCast(@constCast(files)), .move_fn = moveQuarantine };
+/// All MCP closes in one application shutdown share this deadline. A close
+/// already underway also observes it on its next bounded wait interval.
+pub fn beginShutdownClose(io: std.Io) void {
+    beginShutdownCloseWithLimit(io, close_wait_ms);
 }
 
-fn moveQuarantine(context: ?*anyopaque, io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
-    const files: *const fs.Files = @ptrCast(@alignCast(context orelse return error.WriteFailed));
-    var storage: [25]u8 = undefined;
-    io.checkCancel() catch return error.WriteFailed;
-    files.move(io, source, request.sourceName(), target, request.targetName(&storage), .exclusive, null) catch return error.WriteFailed;
+fn beginShutdownCloseWithLimit(io: std.Io, limit_ms: u32) void {
+    shutdown_close_deadline_ms.store(std.Io.Clock.awake.now(io).toMilliseconds() + limit_ms, .release);
+    child_reaper.stopReports();
+}
+
+pub fn endShutdownClose() void {
+    shutdown_close_deadline_ms.store(0, .release);
+    if (builtin.is_test) child_reaper.resetReportsForTest();
+}
+
+fn closeDeadline(io: std.Io, requested_ms: u32, main_thread: bool) i64 {
+    const now = std.Io.Clock.awake.now(io).toMilliseconds();
+    const local = now + @as(i64, if (main_thread) @min(requested_ms, main_thread_close_wait_ms) else requested_ms);
+    const shutdown = shutdown_close_deadline_ms.load(.acquire);
+    return if (shutdown == 0) local else @min(local, shutdown);
+}
+
+fn remainingCloseMs(io: std.Io, deadline: i64) u32 {
+    const now = std.Io.Clock.awake.now(io).toMilliseconds();
+    const shutdown = shutdown_close_deadline_ms.load(.acquire);
+    const remaining = @min(deadline, if (shutdown == 0) deadline else shutdown) - now;
+    return if (remaining <= 0) 0 else @intCast(@min(remaining, std.math.maxInt(u32)));
 }
 
 pub const CredentialStore = struct {
@@ -141,7 +163,11 @@ pub const CredentialStore = struct {
         _ = (self.runtime.getCredential(.{
             .service = credential_service,
             .account = locator,
-        }, &storage) catch return .unavailable) orelse return .missing;
+        }, &storage) catch |err| return switch (credential_failure.classify(err)) {
+            .locked => .locked,
+            .access_denied => .access_denied,
+            .failed => .unavailable,
+        }) orelse return .missing;
         return .present;
     }
 
@@ -982,6 +1008,11 @@ pub const HostEnvironment = struct {
     http_engine: ?*http_execution.Engine = null,
     process_attempt: u64 = 0,
     process_notifier: ?process_observation.Notifier = null,
+    log_sink: ?log.Sink = null,
+    main_thread_id: ?std.Thread.Id = null,
+    test_close_signal: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void = if (builtin.is_test) null else {},
+    test_close_wait_limit_ms: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {},
+    test_close_probe: if (builtin.is_test) ?*TestCloseProbe else void = if (builtin.is_test) null else {},
     /// Told when AgentCore retires a serving member's connection. Absent for
     /// a connection test, whose Runtime serves no Task.
     connection_notifier: ?connection_observation.Notifier = null,
@@ -1001,6 +1032,11 @@ pub const HostEnvironment = struct {
         };
     }
 };
+
+pub const TestCloseProbe = if (builtin.is_test) struct {
+    started_ms: std.atomic.Value(i64) = .init(0),
+    returned_ms: std.atomic.Value(i64) = .init(0),
+} else void;
 
 /// Builds a single-use Agent input from eligible servers only. On failure no
 /// transport owner is consumed; successful Agent input construction takes all
@@ -1072,7 +1108,9 @@ pub fn buildRuntime(
         var authorization: ?*HttpAuthSlot = null;
         var observation: ?*process_observation.Slot = null;
         if (std.mem.eql(u8, server.transport.kind, "stdio")) if (host_environment.process_notifier) |notifier| {
-            const slot = process_observation.Slot.init(allocator, server, host_environment.process_attempt, notifier) catch |err| {
+            // Not the caller's allocator: a monitor let go at close can hold
+            // the slot past this Runtime.
+            const slot = process_observation.Slot.init(std.heap.c_allocator, server, host_environment.process_attempt, notifier) catch |err| {
                 allocator.destroy(owner);
                 return err;
             };
@@ -1205,7 +1243,7 @@ fn serverSecrets(
     server: mcp_configuration.ServerWire,
     preparation: *const mcp_configuration.Preparation,
 ) BuildError![]const []const u8 {
-    const count = server.transport.environment.len + server.transport.headers.len + if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
+    const count = server.transport.environment.len + server.transport.headers.len;
     const values = try allocator.alloc([]const u8, count);
     var write: usize = 0;
     for (server.transport.environment) |entry| {
@@ -1226,13 +1264,6 @@ fn serverSecrets(
             write += 1;
         }
     }
-    if (server.installation) |operation| for (operation.credentials) |slot| if (slot.credential_ref) |locator| {
-        const secret = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        if (!containsSecret(values[0..write], secret)) {
-            values[write] = secret;
-            write += 1;
-        }
-    };
     return values[0..write];
 }
 
@@ -1241,9 +1272,93 @@ fn containsSecret(values: []const []const u8, candidate: []const u8) bool {
     return false;
 }
 
+/// A stdio server's process tree ends with its connection. On POSIX the child
+/// leads its own process group (`pgid = 0`), and terminating the connection
+/// kills the group. On Windows the child starts suspended, joins this
+/// non-inheritable kill-on-close Job and only then runs; closing the Job's
+/// only handle ends the tree, descendants holding pipe ends included. Spawn
+/// and pipe I/O stay with std.process and std.Io.
+const WindowsJob = struct {
+    handle: ?windows.HANDLE,
+
+    const windows = std.os.windows;
+    const BasicLimits = extern struct {
+        process_time: i64 = 0,
+        job_time: i64 = 0,
+        flags: u32 = 0,
+        min_working_set: usize = 0,
+        max_working_set: usize = 0,
+        active_processes: u32 = 0,
+        affinity: usize = 0,
+        priority: u32 = 0,
+        scheduling: u32 = 0,
+    };
+    const ExtendedLimits = extern struct {
+        basic: BasicLimits = .{},
+        io_counters: [6]u64 = @splat(0),
+        process_memory: usize = 0,
+        job_memory: usize = 0,
+        peak_process_memory: usize = 0,
+        peak_job_memory: usize = 0,
+    };
+    const kill_on_job_close: u32 = 0x00002000;
+    const extended_limit_information: u32 = 9;
+
+    extern "kernel32" fn CreateJobObjectW(?*const anyopaque, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+    extern "kernel32" fn SetInformationJobObject(windows.HANDLE, u32, *const anyopaque, u32) callconv(.winapi) i32;
+    extern "kernel32" fn QueryInformationJobObject(windows.HANDLE, u32, *anyopaque, u32, ?*u32) callconv(.winapi) i32;
+    extern "kernel32" fn AssignProcessToJobObject(windows.HANDLE, windows.HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
+    extern "kernel32" fn TerminateJobObject(windows.HANDLE, u32) callconv(.winapi) i32;
+    extern "kernel32" fn TerminateProcess(windows.HANDLE, u32) callconv(.winapi) i32;
+
+    fn init() error{JobUnavailable}!WindowsJob {
+        const handle = CreateJobObjectW(null, null) orelse return error.JobUnavailable;
+        errdefer windows.CloseHandle(handle);
+        const limits: ExtendedLimits = .{ .basic = .{ .flags = kill_on_job_close } };
+        if (SetInformationJobObject(handle, extended_limit_information, &limits, @sizeOf(ExtendedLimits)) == 0)
+            return error.JobUnavailable;
+        var installed: ExtendedLimits = .{};
+        if (QueryInformationJobObject(handle, extended_limit_information, &installed, @sizeOf(ExtendedLimits), null) == 0 or
+            (installed.basic.flags & kill_on_job_close) == 0) return error.JobUnavailable;
+        return .{ .handle = handle };
+    }
+
+    /// The caller cleans up the still-suspended child on either failure.
+    fn attachAndResume(self: *WindowsJob, child: *std.process.Child) error{JobUnavailable}!void {
+        const process = child.id orelse return error.JobUnavailable;
+        if (AssignProcessToJobObject(self.handle.?, process) == 0)
+            return error.JobUnavailable;
+        if (ResumeThread(child.thread_handle) == std.math.maxInt(u32))
+            return error.JobUnavailable;
+    }
+
+    /// No other component receives this handle. Closing its only reference
+    /// terminates the assigned tree, including descendants holding pipe ends.
+    fn deinit(self: *WindowsJob) void {
+        if (self.handle) |handle| windows.CloseHandle(handle);
+        self.handle = null;
+    }
+
+    /// The query in init proved kill-on-close is installed. Explicitly send
+    /// termination as well; if that call fails, closing the only Job handle
+    /// still directs Windows to terminate every assigned process.
+    fn terminate(self: *WindowsJob) void {
+        if (self.handle) |handle| _ = TerminateJobObject(handle, 1);
+        self.deinit();
+    }
+};
+
 const StdioContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    main_thread_id: std.Thread.Id,
+    log_sink: ?log.Sink = null,
+    close_wait_limit_ms: u32 = close_wait_ms,
+    test_signal: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void = if (builtin.is_test) null else {},
+    test_wait_windows: if (builtin.is_test) ?*const fn (std.os.windows.HANDLE, u32) u32 else void = if (builtin.is_test) null else {},
+    test_close_probe: if (builtin.is_test) ?*TestCloseProbe else void = if (builtin.is_test) null else {},
+    test_last_spawned_pid: if (builtin.is_test) std.atomic.Value(i32) else void = if (builtin.is_test) .init(0) else {},
     arena: std.heap.ArenaAllocator,
     environment: std.process.Environ.Map,
     argv: []const []const u8,
@@ -1288,20 +1403,56 @@ const StdioContext = struct {
         stdout_buffer: []u8,
         stdout_reader: std.Io.File.Reader,
         stderr_task: std.Io.Future(void),
-        job: if (builtin.os.tag == .windows) process_compat.Job else void,
+        job: if (builtin.os.tag == .windows) WindowsJob else void,
+        reaper: child_reaper.Lease,
         dead: std.atomic.Value(bool) = .init(false),
 
         fn terminate(self: *Connection) void {
             if (self.dead.swap(true, .acq_rel)) return;
+            const io = self.context.io;
+            if (builtin.is_test) if (self.context.test_close_probe) |probe| probe.started_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
+            defer if (builtin.is_test) if (self.context.test_close_probe) |probe| probe.returned_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
+            const deadline = closeDeadline(io, self.context.close_wait_limit_ms, std.Thread.getCurrentId() == self.context.main_thread_id);
             if (builtin.os.tag == .windows) {
-                self.job.deinit();
-                if (self.child.id != null) self.child.kill(self.context.io);
+                self.job.terminate();
+                var monitor_owned = true;
+                if (self.child.id) |handle| {
+                    self.reaper.setTestWindowsWait(if (builtin.is_test) self.context.test_wait_windows else null);
+                    const caller_owns_handle = self.reaper.armWindows(handle, self.context.closeReport());
+                    if (caller_owns_handle) {
+                        while (true) {
+                            const remaining = remainingCloseMs(io, deadline);
+                            const waited = if (builtin.is_test) if (self.context.test_wait_windows) |wait| wait(handle, @min(remaining, 10)) else child_reaper.waitProcess(handle, @min(remaining, 10)) else child_reaper.waitProcess(handle, @min(remaining, 10));
+                            if (waited == 0) break;
+                            if (waited != 0x102) {
+                                self.reaper.noteWaitFailure(self.reaper.elapsed(), child_reaper.lastWaitError());
+                                break;
+                            }
+                            if (remaining == 0) break;
+                        }
+                        std.os.windows.CloseHandle(handle);
+                    }
+                    std.os.windows.CloseHandle(self.child.thread_handle);
+                    self.child.id = null;
+                } else {
+                    self.reaper.abort();
+                    monitor_owned = false;
+                }
+                if (monitor_owned) self.reaper.finish(self.reaper.done());
                 return;
             }
             if (self.child.id) |pid| {
-                std.posix.kill(-pid, .KILL) catch {};
-                _ = self.child.wait(self.context.io) catch {};
-            }
+                if (builtin.is_test) {
+                    if (self.context.test_signal) |signal| signal(pid) else std.posix.kill(-pid, .KILL) catch {};
+                } else std.posix.kill(-pid, .KILL) catch {};
+                self.reaper.armPosix(pid, self.context.closeReport());
+                while (!self.reaper.done() and remainingCloseMs(io, deadline) != 0) {
+                    child_reaper.pause();
+                }
+                const ended = self.reaper.done();
+                self.reaper.finish(ended);
+                self.child.id = null;
+            } else self.reaper.abort();
         }
 
         fn deinit(self: *Connection) void {
@@ -1315,6 +1466,15 @@ const StdioContext = struct {
             context.allocator.destroy(self);
         }
     };
+
+    fn closeReport(self: *StdioContext) child_reaper.Report {
+        return .{
+            .slot = self.observation,
+            .sink = self.log_sink,
+            .limit_ms = if (builtin.is_test) self.close_wait_limit_ms else close_wait_ms,
+            .suppress = shutdown_close_deadline_ms.load(.acquire) != 0,
+        };
+    }
 
     fn open(raw: *anyopaque, _: u32) agent.McpStdioOpenOutcome {
         const self: *StdioContext = @ptrCast(@alignCast(raw));
@@ -1332,9 +1492,13 @@ const StdioContext = struct {
 
     fn openConnection(self: *StdioContext) OpenError!*Connection {
         var job = if (builtin.os.tag == .windows)
-            process_compat.Job.init() catch return error.ResourceUnavailable
+            WindowsJob.init() catch return error.ResourceUnavailable
         else {};
         errdefer if (builtin.os.tag == .windows) job.deinit();
+        var reaper = child_reaper.Lease.start() catch {
+            if (self.observation) |slot| slot.record(.host_resource_unavailable);
+            return error.ResourceUnavailable;
+        };
         // std closes temporary child-side handles before spawn returns, and
         // the boundary covers exactly that call: not activation, I/O, or
         // process waiting.
@@ -1349,6 +1513,7 @@ const StdioContext = struct {
             .create_no_window = true,
             .start_suspended = builtin.os.tag == .windows,
         }) catch |err| {
+            reaper.abort();
             if (self.observation) |slot| slot.record(switch (err) {
                 error.FileNotFound => .executable_missing,
                 error.AccessDenied => .access_denied,
@@ -1357,8 +1522,12 @@ const StdioContext = struct {
             });
             return error.SpawnFailed;
         };
-        if (self.observation) |slot| slot.record(.spawned);
-        errdefer child.kill(self.io);
+        if (self.observation) |slot| {
+            if (builtin.is_test and builtin.os.tag != .windows) slot.test_pid.store(child.id.?, .release);
+            slot.record(.spawned);
+        }
+        if (builtin.is_test and builtin.os.tag != .windows) self.test_last_spawned_pid.store(child.id.?, .release);
+        errdefer self.terminatePartialChild(&child, &job, &reaper);
         if (builtin.os.tag == .windows)
             job.attachAndResume(&child) catch return error.ResourceUnavailable;
         const stdin = child.stdin.?;
@@ -1389,6 +1558,7 @@ const StdioContext = struct {
             .stdout_reader = stdout.readerStreaming(self.io, stdout_buffer),
             .stderr_task = undefined,
             .job = job,
+            .reaper = reaper,
         };
         connection.stderr_task = std.Io.concurrent(
             self.io,
@@ -1396,6 +1566,54 @@ const StdioContext = struct {
             .{connection},
         ) catch return error.ResourceUnavailable;
         return connection;
+    }
+
+    /// Runs for a failed open after spawn.  In particular, a suspended child
+    /// that could not join its Job has no descendants and must be terminated
+    /// directly; std.process.Child.kill would wait forever here as well.
+    fn terminatePartialChild(self: *StdioContext, child: *std.process.Child, job: anytype, reaper: anytype) void {
+        const deadline = closeDeadline(self.io, self.close_wait_limit_ms, std.Thread.getCurrentId() == self.main_thread_id);
+        var monitor_owned = true;
+        if (builtin.os.tag == .windows) {
+            job.terminate();
+            if (child.id) |handle| {
+                _ = WindowsJob.TerminateProcess(handle, 1);
+                reaper.setTestWindowsWait(if (builtin.is_test) self.test_wait_windows else null);
+                const caller_owns_handle = reaper.armWindows(handle, self.closeReport());
+                if (caller_owns_handle) {
+                    while (true) {
+                        const remaining = remainingCloseMs(self.io, deadline);
+                        const waited = child_reaper.waitProcess(handle, @min(remaining, 10));
+                        if (waited == 0) break;
+                        if (waited != 0x102) {
+                            reaper.noteWaitFailure(reaper.elapsed(), child_reaper.lastWaitError());
+                            break;
+                        }
+                        if (remaining == 0) break;
+                    }
+                    std.os.windows.CloseHandle(handle);
+                }
+                std.os.windows.CloseHandle(child.thread_handle);
+                child.id = null;
+            } else {
+                reaper.abort();
+                monitor_owned = false;
+            }
+        } else if (child.id) |pid| {
+            std.posix.kill(-pid, .KILL) catch {};
+            reaper.armPosix(pid, self.closeReport());
+            while (!reaper.done() and remainingCloseMs(self.io, deadline) != 0) {
+                child_reaper.pause();
+            }
+            child.id = null;
+        } else {
+            reaper.abort();
+            monitor_owned = false;
+        }
+        if (monitor_owned) reaper.finish(reaper.done());
+        if (child.stdin) |pipe| pipe.close(self.io);
+        if (child.stdout) |pipe| pipe.close(self.io);
+        if (child.stderr) |pipe| pipe.close(self.io);
     }
 
     const WaitResult = enum { expired, cancelled };
@@ -1595,6 +1813,7 @@ pub fn createStdioTransportOwner(
     context.* = .{
         .allocator = allocator,
         .io = io,
+        .main_thread_id = if (builtin.is_test) 0 else std.Thread.getCurrentId(),
         .arena = std.heap.ArenaAllocator.init(allocator),
         .environment = std.process.Environ.Map.init(allocator),
         .argv = &.{},
@@ -1637,6 +1856,11 @@ fn createStdioOwner(
     context.* = .{
         .allocator = allocator,
         .io = io,
+        .main_thread_id = host_environment.main_thread_id orelse std.Thread.getCurrentId(),
+        .log_sink = host_environment.log_sink,
+        .test_signal = if (builtin.is_test) host_environment.test_close_signal else {},
+        .test_close_probe = if (builtin.is_test) host_environment.test_close_probe else {},
+        .close_wait_limit_ms = if (builtin.is_test) host_environment.test_close_wait_limit_ms orelse close_wait_ms else close_wait_ms,
         .arena = std.heap.ArenaAllocator.init(allocator),
         .environment = std.process.Environ.Map.init(allocator),
         .argv = &.{},
@@ -2096,7 +2320,8 @@ fn createHttpOwner(
     };
     errdefer std.crypto.secureZero(u8, @constCast(context.url));
     context.custom_headers = try owned.alloc(std.http.Header, server.transport.headers.len);
-    const installation_secret_count = if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
+    // An installation's header prefix, such as `Bearer `, frames the token.
+    const installation_secret_count = if (server.installation) |operation| operation.header_prefixes.len else @as(usize, 0);
     const private_secret_count = if (server.transport.sensitive_endpoint) |endpoint| 1 + endpoint.secret_parts.len else 0;
     var secrets = try std.ArrayList([]u8).initCapacity(owned, server.transport.headers.len + private_secret_count + installation_secret_count);
     errdefer for (secrets.items) |secret| std.crypto.secureZero(u8, secret);
@@ -2120,16 +2345,15 @@ fn createHttpOwner(
             .value = header_value,
         };
     }
-    if (server.installation) |operation| for (operation.credentials) |slot| {
-        const locator = slot.credential_ref orelse return error.InvalidConfig;
-        const value = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        // An installation may frame a stored token with a prefix and suffix.
-        // Protect the token itself if the server echoes it without that framing.
-        const token = std.mem.trim(u8, value, " \t");
-        const guarded = for (context.custom_headers) |header| {
-            if (token.len != 0 and std.mem.indexOf(u8, header.value, token) != null) break token;
-        } else value;
-        secrets.appendAssumeCapacity(try owned.dupe(u8, guarded));
+    if (server.installation) |operation| for (operation.header_prefixes) |entry| {
+        // Protect the token itself if the server echoes it without the
+        // prefix the installation put before it.
+        for (context.custom_headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, entry.name) or !std.mem.startsWith(u8, header.value, entry.prefix)) continue;
+            const token = std.mem.trim(u8, header.value[entry.prefix.len..], " \t");
+            if (token.len != 0) secrets.appendAssumeCapacity(try owned.dupe(u8, token));
+            break;
+        }
     };
     context.secret_values = secrets.items;
     if (server.auth.oauth) |oauth| {
@@ -2604,16 +2828,21 @@ test "MCP platform closes stdio after a normal child exit" {
 
 test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to Core" {
     const TestServer = struct {
+        /// Bounds a hung request only; this case does not measure latency.
+        const request_timeout_ms = 30_000;
+        const settle_s = 10;
         listener: *std.Io.net.Server,
         authorizations: *HttpAuthorizations,
         echoed: []const u8,
         sse: bool,
+        done: std.Io.Event = .unset,
         requests: usize = 0,
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {
+            defer self.done.set(std.testing.io);
             self.serve() catch |err| {
-                self.failure = err;
+                if (err != error.Canceled) self.failure = err;
             };
         }
 
@@ -2689,17 +2918,15 @@ test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to
                     }
                 }
             }
-            const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, 5000)) {
+            const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, TestServer.request_timeout_ms)) {
                 .connection => |value| value,
                 else => return error.TestUnexpectedResult,
             };
             defer transport.close_fn(connection);
             var server: TestServer = .{ .listener = &listener, .authorizations = &authorizations, .echoed = echoed, .sse = sse };
-            const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
-            const outcome = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}", 5000, .{});
-            thread.join();
-            try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-            try std.testing.expectEqual(@as(usize, 1), server.requests);
+            var serving = try io.concurrent(TestServer.run, .{&server});
+            defer serving.cancel(io);
+            const outcome = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}", TestServer.request_timeout_ms, .{});
             if (outcome == .response) {
                 defer allocator.free(outcome.response.body);
                 try std.testing.expectEqualStrings("ordinary", echoed);
@@ -2707,6 +2934,10 @@ test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to
                 try std.testing.expect(!std.mem.eql(u8, echoed, "ordinary"));
                 try std.testing.expectEqual(@as(agent.McpTransportFailure, .fatal), outcome.failure);
             }
+            server.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(TestServer.settle_s), .clock = .awake } }) catch return error.PeerNotDone;
+            serving.await(io);
+            try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+            try std.testing.expectEqual(@as(usize, 1), server.requests);
         }
     }
 }
@@ -2715,14 +2946,19 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const TestServer = struct {
+        /// Bounds a hung request only; this case checks early SSE completion.
+        const request_timeout_ms = 30_000;
+        const settle_s = 10;
         io: std.Io,
         listener: *std.Io.net.Server,
+        done: std.Io.Event = .unset,
         failure: ?anyerror = null,
         authorization_seen: bool = false,
 
         fn run(self: *@This()) void {
+            defer self.done.set(self.io);
             self.serve() catch |err| {
-                self.failure = err;
+                if (err != error.Canceled) self.failure = err;
             };
         }
 
@@ -2762,7 +2998,9 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
             try response.flush();
             // Keep the event stream open until the client has accepted the
             // complete event and closed its non-reusable response connection.
-            _ = stream_reader.interface.discardRemaining() catch {};
+            _ = stream_reader.interface.discardRemaining() catch {
+                if (stream_reader.err) |err| if (err == error.Canceled) return error.Canceled;
+            };
         }
     };
 
@@ -2808,7 +3046,7 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
         .backend = undefined,
     };
     context.backend = try agent.McpHttpBackend.init(.{
-        .io = std.testing.io,
+        .io = threaded.io(),
         .allocator = std.testing.allocator,
         .endpoint = context.endpoint(),
     });
@@ -2818,30 +3056,35 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
         transport.context,
         .actual,
         .modern_2026_07_28,
-        1000,
+        TestServer.request_timeout_ms,
     )) {
         .connection => |value| value,
         .failure => return error.TestUnexpectedResult,
     };
     defer transport.close_fn(connection);
-    const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
+    var serving = try std.testing.io.concurrent(TestServer.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const result = transport.request_fn(
         connection,
         std.testing.allocator,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
-        1000,
+        TestServer.request_timeout_ms,
         .{},
     );
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-    try std.testing.expect(server.authorization_seen);
     const response = switch (result) {
         .response => |value| value,
-        .failure => return error.TestUnexpectedResult,
+        .failure => |failure| {
+            std.debug.print("loopback SSE request failed: {t}\n", .{failure});
+            return error.TestUnexpectedResult;
+        },
     };
     defer std.testing.allocator.free(response.body);
     try std.testing.expectEqual(@as(u32, 200), response.http_status);
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1}", response.body);
+    server.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(TestServer.settle_s), .clock = .awake } }) catch return error.PeerNotDone;
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+    try std.testing.expect(server.authorization_seen);
 }
 
 test "MCP HTTP ping keeps the original stream lease session deadline and cancellation" {
@@ -2856,6 +3099,9 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         pongs: usize = 0,
         deletes: usize = 0,
         failure: ?anyerror = null,
+        /// What the peer is doing, for the report of a failed scenario.
+        step: []const u8 = "accept the tool call",
+        const request_timeout_ms = 5000;
         const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}";
         const pong = "{\"jsonrpc\":\"2.0\",\"id\":\"server-ping\",\"result\":{}}";
         const result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":42}}";
@@ -2886,6 +3132,15 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             const count = try reader.readSliceShort(storage);
             return storage[0..count];
         }
+        /// Sends a whole answer. The client may be done, and the test cancel
+        /// this peer, as soon as the bytes arrive. Windows then reports the
+        /// delivered send as canceled, which reads as a failed write, so a
+        /// cancellation waits until the send has ended.
+        fn send(self: *@This(), writer: *std.Io.net.Stream.Writer) !void {
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            writer.interface.flush() catch return writer.err.?;
+        }
         fn serve(self: *@This()) !void {
             var original = try self.listener.accept(self.io);
             defer original.close(self.io);
@@ -2894,6 +3149,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var original_reader = original.reader(self.io, &original_read);
             var original_writer = original.writer(self.io, &original_write);
             var server: std.http.Server = .init(&original_reader.interface, &original_writer.interface);
+            self.step = "read the tool call";
             var request = try server.receiveHead();
             try headers(&request, "Bearer access-one", "");
             var request_storage: [512]u8 = undefined;
@@ -2913,7 +3169,9 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
                 try response.writer.print("data: {s}\n\n", .{result});
             }
             try response.writer.flush();
-            try response.flush();
+            self.step = "send the stream with the ping";
+            try self.send(&original_writer);
+            self.step = "accept the pong";
             var reply_stream = try self.listener.accept(self.io);
             defer reply_stream.close(self.io);
             var reply_read: [4096]u8 = undefined;
@@ -2921,6 +3179,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var reply_reader = reply_stream.reader(self.io, &reply_read);
             var reply_writer = reply_stream.writer(self.io, &reply_write);
             var reply_server: std.http.Server = .init(&reply_reader.interface, &reply_writer.interface);
+            self.step = "read the pong";
             var reply = try reply_server.receiveHead();
             try headers(&reply, "Bearer access-one", "stream-session");
             var reply_storage: [512]u8 = undefined;
@@ -2928,26 +3187,41 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             if (std.mem.eql(u8, reply_body, rpc)) self.tool_posts += 1 else self.pongs += 1;
             if (!std.mem.eql(u8, reply_body, pong)) return error.UnexpectedPong;
             if (self.scenario == .cancel_pong) {
+                self.step = "leave the pong unanswered";
                 self.cancelled.store(true, .release);
                 try std.Io.sleep(self.io, .fromSeconds(60), .awake);
                 return error.ExpectedCancellation;
             }
             if (self.scenario == .auth or self.scenario == .scope_echo) {
-                try reply.respond("{\"error\":\"denied\"}", .{ .status = .unauthorized, .keep_alive = false, .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "WWW-Authenticate", .value = if (self.scenario == .scope_echo) "Bearer scope=\"access-two\"" else "Bearer scope=\"files.read\"" } } });
+                try reply.respondUnflushed("{\"error\":\"denied\"}", .{ .status = .unauthorized, .keep_alive = false, .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "WWW-Authenticate", .value = if (self.scenario == .scope_echo) "Bearer scope=\"access-two\"" else "Bearer scope=\"files.read\"" } } });
             } else {
-                try reply.respond("", .{ .status = .accepted, .keep_alive = false, .extra_headers = if (self.scenario == .wrong_session) &.{.{ .name = "Mcp-Session-Id", .value = "wrong-session" }} else &.{} });
+                try reply.respondUnflushed("", .{ .status = .accepted, .keep_alive = false, .extra_headers = if (self.scenario == .wrong_session) &.{.{ .name = "Mcp-Session-Id", .value = "wrong-session" }} else &.{} });
             }
+            self.step = "answer the pong";
+            try self.send(&reply_writer);
             if (self.scenario == .timeout_stream) {
+                // The client closes the pong's connection once it has the
+                // answer. Only then does its request reach the deadline.
+                self.step = "wait for the client to finish the pong";
+                if (reply_reader.interface.takeByte()) |_| return error.UnexpectedRequest else |err| switch (err) {
+                    error.EndOfStream => {},
+                    error.ReadFailed => return reply_reader.err.?,
+                }
+                self.step = "leave the stream open past the deadline";
+                testing.Clock.skip(request_timeout_ms);
                 try std.Io.sleep(self.io, .fromSeconds(60), .awake);
                 return error.ExpectedTimeout;
             }
             if (self.scenario == .waiting) {
                 try response.writer.print("data: {s}\n\n", .{result});
                 try response.writer.flush();
-                try response.flush();
+                self.step = "send the result";
+                try self.send(&original_writer);
             }
-            _ = original_reader.interface.discardRemaining() catch {};
+            self.step = "wait for the client to leave the stream";
+            _ = original_reader.interface.discardRemaining() catch if (original_reader.err.? == error.Canceled) return error.Canceled;
             if (self.scenario != .buffered and self.scenario != .waiting) return;
+            self.step = "accept the DELETE";
             var close_stream = try self.listener.accept(self.io);
             defer close_stream.close(self.io);
             var close_read: [4096]u8 = undefined;
@@ -2955,11 +3229,14 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var close_reader = close_stream.reader(self.io, &close_read);
             var close_writer = close_stream.writer(self.io, &close_write);
             var close_server: std.http.Server = .init(&close_reader.interface, &close_writer.interface);
+            self.step = "read the DELETE";
             var close = try close_server.receiveHead();
             if (close.head.method != .DELETE) return error.UnexpectedRequest;
             try headers(&close, "Bearer access-two", "stream-session");
             self.deletes += 1;
-            try close.respond("", .{ .keep_alive = false });
+            try close.respondUnflushed("", .{ .keep_alive = false });
+            self.step = "answer the DELETE";
+            try self.send(&close_writer);
         }
     };
     for (std.enums.values(Scenario)) |scenario| {
@@ -2967,6 +3244,8 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
         const io = threaded.io();
+        var clock: testing.Clock = undefined;
+        const client_io = clock.start(io);
         const slot = try HttpAuthSlot.create(allocator, io, "server", @splat(0), 1, 1, .{ .access_token = "access-one", .refresh_token = "refresh-one", .client_secret = "client-secret" });
         defer slot.release();
         const slots = try allocator.alloc(*HttpAuthSlot, 1);
@@ -2979,21 +3258,22 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()});
         defer allocator.free(url);
         var engine: http_execution.Engine = undefined;
-        engine.init(allocator, io);
+        engine.init(allocator, client_io);
         defer engine.deinit();
-        var context: HttpContext = .{ .http_engine = &engine, .isolation = .public, .allocator = allocator, .io = io, .arena = .init(allocator), .url = url, .custom_headers = &.{}, .secret_values = &.{}, .authorization = slot, .backend = undefined };
+        var context: HttpContext = .{ .http_engine = &engine, .isolation = .public, .allocator = allocator, .io = client_io, .arena = .init(allocator), .url = url, .custom_headers = &.{}, .secret_values = &.{}, .authorization = slot, .backend = undefined };
         defer context.arena.deinit();
-        context.backend = try agent.McpHttpBackend.init(.{ .io = io, .allocator = allocator, .endpoint = context.endpoint(), .max_response_bytes = 4096 });
+        context.backend = try agent.McpHttpBackend.init(.{ .io = client_io, .allocator = allocator, .endpoint = context.endpoint(), .max_response_bytes = 4096 });
         defer context.backend.deinit() catch unreachable;
         const transport = context.backend.transport();
         const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 5000).connection;
         var open = true;
         defer if (open) transport.close_fn(connection);
         var peer: Peer = .{ .io = io, .listener = &listener, .authorizations = &authorizations, .scenario = scenario };
+        errdefer std.debug.print("MCP HTTP ping scenario {t} failed; the peer's last step: {s}\n", .{ scenario, peer.step });
         var task = try std.Io.concurrent(io, Peer.run, .{&peer});
         var running = true;
         defer if (running) task.cancel(io);
-        const outcome = transport.request_fn(connection, allocator, Peer.rpc, if (scenario == .timeout_stream) 200 else 5000, .{ .context = &peer, .is_cancelled_fn = Peer.isCancelled });
+        const outcome = transport.request_fn(connection, allocator, Peer.rpc, Peer.request_timeout_ms, .{ .context = &peer, .is_cancelled_fn = Peer.isCancelled });
         transport.close_fn(connection);
         open = false;
         task.cancel(io);
@@ -3029,6 +3309,80 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
 }
 
 pub const testing = if (builtin.is_test) struct {
+    pub fn closeReportingOpen() bool {
+        return child_reaper.reportsEnabled() and shutdown_close_deadline_ms.load(.acquire) == 0;
+    }
+    pub const closeTwoSlow = testingCloseTwoSlow;
+    pub fn makeCloseUncooperative(owner: *agent.McpTransportOwner, limit_ms: u32) void {
+        const backend: *agent.McpStdioBackend = @ptrCast(@alignCast(owner.transport.context));
+        const context: *StdioContext = @ptrCast(@alignCast(backend.config.endpoint.context));
+        context.test_signal = ignoreCloseSignal;
+        context.close_wait_limit_ms = limit_ms;
+    }
+    pub fn spawnedPidProbe(owner: *agent.McpTransportOwner) *const std.atomic.Value(i32) {
+        const backend: *agent.McpStdioBackend = @ptrCast(@alignCast(owner.transport.context));
+        const context: *StdioContext = @ptrCast(@alignCast(backend.config.endpoint.context));
+        return &context.test_last_spawned_pid;
+    }
+    pub var ignored_close_count: std.atomic.Value(usize) = .init(0);
+    var ignore_close_enabled: std.atomic.Value(bool) = .init(false);
+    var ignored_close_pids: [64]std.atomic.Value(i32) = @splat(.init(0));
+    pub fn enableIgnoredClose(enabled: bool) void {
+        ignore_close_enabled.store(enabled, .release);
+    }
+    pub fn ignoreCloseSignal(pid: std.posix.pid_t) void {
+        if (builtin.os.tag == .macos) {
+            if (!ignore_close_enabled.load(.acquire)) {
+                std.posix.kill(-pid, .KILL) catch {};
+                return;
+            }
+            const index = ignored_close_count.fetchAdd(1, .acq_rel);
+            if (index < ignored_close_pids.len) ignored_close_pids[index].store(pid, .release);
+        }
+    }
+    pub fn releaseIgnoredClose() void {
+        if (builtin.os.tag == .macos) {
+            const count = ignored_close_count.swap(0, .acq_rel);
+            for (ignored_close_pids[0..@min(count, ignored_close_pids.len)]) |*entry| {
+                const pid = entry.swap(0, .acq_rel);
+                if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+            }
+        }
+    }
+    /// The clock an HTTP client under test times its requests by. It runs with
+    /// the machine until the test skips ahead, so a request reaches its
+    /// timeout when the test says and not because the machine is slow. The
+    /// HTTP engine looks at its clock at least once a second, which is how
+    /// soon a request notices. One test at a time uses it.
+    pub const Clock = struct {
+        var machine: std.Io = undefined;
+        var skipped_ms: std.atomic.Value(i64) = .init(0);
+        vtable: std.Io.VTable,
+
+        pub fn start(self: *Clock, io: std.Io) std.Io {
+            machine = io;
+            skipped_ms.store(0, .release);
+            self.vtable = io.vtable.*;
+            self.vtable.now = now;
+            self.vtable.sleep = sleep;
+            return .{ .userdata = io.userdata, .vtable = &self.vtable };
+        }
+
+        pub fn skip(milliseconds: u32) void {
+            _ = skipped_ms.fetchAdd(milliseconds, .acq_rel);
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            return machine.vtable.now(userdata, clock).addDuration(.fromMilliseconds(skipped_ms.load(.acquire)));
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            var until = timeout;
+            if (until == .deadline) until.deadline.raw = until.deadline.raw.subDuration(.fromMilliseconds(skipped_ms.load(.acquire)));
+            return machine.vtable.sleep(userdata, until);
+        }
+    };
+
     pub fn pendingAuthorizations(allocator: std.mem.Allocator, io: std.Io) !HttpAuthorizations {
         const slot = try HttpAuthSlot.create(allocator, io, "server", @splat(0), 1, 1, .{ .access_token = "fixture-access" });
         errdefer slot.release();
@@ -3041,16 +3395,61 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
+/// Says where a case is that does not end, before the runner gives it up: what
+/// the case waits for, and how far the other side of a connection has come.
+const Watch = if (builtin.is_test) struct {
+    /// Longer than anything a case waits for, and well within the runner's limit.
+    const patience_s = 120;
+
+    step: std.atomic.Value([*:0]const u8) = .init("not begun"),
+    peer: std.atomic.Value([*:0]const u8) = .init("none"),
+
+    fn at(self: *Watch, step: [*:0]const u8) void {
+        self.step.store(step, .release);
+    }
+
+    fn peerAt(self: *Watch, step: [*:0]const u8) void {
+        self.peer.store(step, .release);
+    }
+
+    fn tell(self: *const Watch, what: []const u8) void {
+        std.debug.print("{s}; the case: {s}; its peer: {s}\n", .{ what, self.step.load(.acquire), self.peer.load(.acquire) });
+    }
+
+    /// Runs beside the case until that cancels it.
+    fn run(self: *const Watch) void {
+        std.Io.sleep(std.testing.io, .fromSeconds(patience_s), .awake) catch return;
+        self.tell("still going on after " ++ std.fmt.comptimePrint("{d}", .{patience_s}) ++ " s");
+    }
+} else struct {};
+
 const ProcessFixture = if (builtin.is_test) struct {
+    /// How long node may take to start and answer. It only bounds a child that
+    /// never does: no case is about that time.
+    const start_ms = 60_000;
     const echo = "require('node:readline').createInterface({input:process.stdin}).on('line',line=>process.stdout.write(line+'\\n'));";
-    const hold = "process.stdin.resume();process.stdin.on('data',()=>process.stdout.write('waiting\\n'));";
+    // Keep the child alive after deinit closes stdin; the test releases it by
+    // PID, and this final timer bounds its lifetime if the test exits early.
+    const hold = "setTimeout(()=>process.exit(0),30000);process.stdin.resume();process.stdin.on('data',()=>process.stdout.write('waiting\\n'));";
+    /// The same once it said that it is up.
+    const ready_and_hold = "process.stdout.write('ready\\n');" ++ hold;
     var cancellation: std.atomic.Value(bool) = .init(false);
+
+    /// Waits until a `ready_and_hold` child is up.
+    fn expectReady(self: *StdioContext, connection: *StdioContext.Connection) !void {
+        const began: std.Io.Timestamp = .now(std.testing.io, .awake);
+        var sink: agent.McpStdioResponseSink = .{ .context = self, .feed_fn = feed, .finish_fn = finish };
+        const outcome = StdioContext.exchange(self, connection, .{ .fragments = &.{}, .timeout_ms = start_ms, .cancellation = .{} }, &sink);
+        const took_ms = began.untilNow(std.testing.io, .awake).toMilliseconds();
+        if (outcome != .completed or took_ms >= 5_000) std.debug.print("the child {s} after {d} ms\n", .{ if (outcome == .completed) "was up" else "was not up", took_ms });
+        try std.testing.expect(outcome == .completed);
+    }
 
     fn context(io: std.Io, argv: []const []const u8) !StdioContext {
         var environment = std.process.Environ.Map.init(std.testing.allocator);
         errdefer environment.deinit();
         try installStdioHostEnvironment(&environment, std.testing.allocator, testHostEnvironment(), argv[0]);
-        return .{ .allocator = std.testing.allocator, .io = io, .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .environment = environment, .argv = argv, .cwd = .inherit, .backend = undefined };
+        return .{ .allocator = std.testing.allocator, .io = io, .main_thread_id = 0, .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .environment = environment, .argv = argv, .cwd = .inherit, .backend = undefined };
     }
 
     fn cancelled(_: ?*const anyopaque) bool {
@@ -3070,6 +3469,373 @@ const ProcessFixture = if (builtin.is_test) struct {
         return .stop;
     }
 } else struct {};
+
+const CloseLimitFixture = if (builtin.is_test) struct {
+    const TestPid = if (builtin.os.tag == .windows) i32 else std.posix.pid_t;
+    var signal_count: std.atomic.Value(u32) = .init(0);
+    var last_signalled_pid: std.atomic.Value(TestPid) = .init(0);
+
+    fn ignoreSignal(pid: TestPid) void {
+        last_signalled_pid.store(pid, .release);
+        _ = signal_count.fetchAdd(1, .acq_rel);
+    }
+
+    fn releaseChild(pid: TestPid) void {
+        if (builtin.os.tag == .macos) {
+            std.posix.kill(-pid, .KILL) catch {};
+        }
+    }
+
+    fn childExists(pid: TestPid) bool {
+        if (builtin.os.tag == .macos) {
+            std.posix.kill(pid, @enumFromInt(0)) catch return false;
+            return true;
+        }
+        return false;
+    }
+
+    fn waitForReap(io: std.Io, before: usize) !void {
+        const until = std.Io.Clock.awake.now(io).toMilliseconds() + 2_000;
+        while (child_reaper.activeCount() > before and std.Io.Clock.awake.now(io).toMilliseconds() < until)
+            std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }, io) catch {};
+        try std.testing.expectEqual(before, child_reaper.activeCount());
+    }
+
+    const Close = struct {
+        connection: *StdioContext.Connection,
+        done: *std.Io.Event,
+        io: std.Io,
+
+        fn run(self: *@This()) void {
+            self.connection.context.main_thread_id = std.Thread.getCurrentId();
+            self.connection.deinit();
+            self.done.set(self.io);
+        }
+    };
+
+    /// The assertion has a deadline even on the old unbounded implementation.
+    /// Release the test child before failing so no process or blocked test
+    /// thread is left behind. A second deadline exits with a failure code,
+    /// never a panic or a crash dialog.
+    fn closeWithin(io: std.Io, connection: *StdioContext.Connection, pid: TestPid, needs_release: *bool, limit_ms: u32) !void {
+        var done: std.Io.Event = .unset;
+        var call: Close = .{ .connection = connection, .done = &done, .io = io };
+        const thread = try std.Thread.spawn(.{}, Close.run, .{&call});
+        const in_time = blk: {
+            done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(limit_ms), .clock = .awake } }) catch break :blk false;
+            break :blk true;
+        };
+        if (!in_time) {
+            needs_release.* = false;
+            releaseChild(pid);
+            done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+                std.debug.print("MCP close test could not release its own child\n", .{});
+                std.process.exit(1);
+            };
+        }
+        thread.join();
+        try std.testing.expect(in_time);
+    }
+} else struct {};
+
+test "MCP main-thread caller leaves before a normal late exit without a timeout warning" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 500;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    var records: log.testing.Records = .{ .only = .@"mcp.process_close_timed_out" };
+    context.log_sink = records.sink();
+    const connection = try context.openConnection();
+    const pid = connection.child.id.?;
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.closeWithin(io, connection, pid, &needs_release, 400);
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+}
+
+test "MCP STDIO exchange cancellation returns while the child keeps every pipe open" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
+    const before = child_reaper.activeCount();
+    ProcessFixture.cancellation.store(false, .release);
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    const connection = try context.openConnection();
+    const pid = connection.child.id.?;
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    const Round = struct {
+        connection: *StdioContext.Connection,
+        context: *StdioContext,
+        done: *std.Io.Event,
+        result: ?agent.McpStdioPerformOutcome = null,
+        fn run(self: *@This()) void {
+            var sink: agent.McpStdioResponseSink = .{ .context = self.context, .feed_fn = ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
+            self.result = StdioContext.exchange(self.context, self.connection, .{
+                .fragments = &.{},
+                .timeout_ms = 5_000,
+                .cancellation = .{ .is_cancelled_fn = ProcessFixture.cancelled },
+            }, &sink);
+            self.done.set(self.context.io);
+        }
+    };
+    var done: std.Io.Event = .unset;
+    var round: Round = .{ .connection = connection, .context = &context, .done = &done };
+    const thread = try std.Thread.spawn(.{}, Round.run, .{&round});
+    std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }, io) catch {};
+    ProcessFixture.cancellation.store(true, .release);
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        needs_release = false;
+        CloseLimitFixture.releaseChild(pid);
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    thread.join();
+    defer connection.deinit();
+    try std.testing.expect(in_time);
+    const outcome = round.result orelse return error.TestExpectedCancellation;
+    switch (outcome) {
+        .failure => |failure| try std.testing.expectEqual(agent.McpStdioPortFailure.cancelled, failure),
+        .completed => return error.TestExpectedCancellation,
+    }
+    try std.testing.expect(connection.dead.load(.acquire));
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+}
+
+test "MCP Agent transport cancellation reaches the STDIO close owner" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
+    const before = child_reaper.activeCount();
+    ProcessFixture.cancellation.store(false, .release);
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    context.backend = try agent.McpStdioBackend.init(.{ .io = io, .allocator = std.testing.allocator, .endpoint = context.endpoint() });
+    defer context.backend.deinit() catch unreachable;
+    const transport = context.backend.transport();
+    const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, 5_000)) {
+        .connection => |value| value,
+        .failure => return error.TestExpectedConnection,
+    };
+    const pid = context.test_last_spawned_pid.load(.acquire);
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    const Request = struct {
+        transport: agent.McpTransport,
+        connection: *anyopaque,
+        done: *std.Io.Event,
+        io: std.Io,
+        result: ?agent.McpExchangeOutcome = null,
+        fn run(self: *@This()) void {
+            self.result = self.transport.request_fn(self.connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", 5_000, .{ .is_cancelled_fn = ProcessFixture.cancelled });
+            self.done.set(self.io);
+        }
+    };
+    var done: std.Io.Event = .unset;
+    var request: Request = .{ .transport = transport, .connection = connection, .done = &done, .io = io };
+    const worker = try std.Thread.spawn(.{}, Request.run, .{&request});
+    std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }, io) catch {};
+    ProcessFixture.cancellation.store(true, .release);
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        needs_release = false;
+        CloseLimitFixture.releaseChild(pid);
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    worker.join();
+    transport.close_fn(connection);
+    if (!in_time) return error.TestDeadlineExceeded;
+    try std.testing.expect(request.result.? == .failure);
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+}
+
+test "MCP STDIO close returns and a late child exit is reaped" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    const Notifier = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    const server: mcp_configuration.ServerWire = .{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "modern_only", .timeout_ms = 5000, .transport = .{ .kind = "stdio", .command = "node" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} };
+    const slot = try process_observation.Slot.init(std.testing.allocator, server, 1, .{ .context = &marker, .notify_fn = Notifier.notify });
+    defer slot.release();
+    context.observation = slot;
+    var records: log.testing.Records = .{ .only = .@"mcp.process_close_timed_out" };
+    context.log_sink = records.sink();
+    const connection = try context.openConnection();
+    const pid = connection.child.id.?;
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.closeWithin(io, connection, pid, &needs_release, 500);
+    try std.testing.expectEqual(before + 1, child_reaper.activeCount());
+    const timeout_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 500;
+    while (slot.snapshot().fact != .close_timed_out and std.Io.Clock.awake.now(io).toMilliseconds() < timeout_deadline)
+        std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }, io) catch {};
+    const fact = slot.snapshot().fact;
+    if (fact != .close_timed_out) {
+        std.debug.print("late MCP close: pid={d} exists={} fact={s} reports_open={} shutdown_deadline={d} active_reapers={d}\n", .{ pid, CloseLimitFixture.childExists(pid), @tagName(fact), child_reaper.reportsEnabled(), shutdown_close_deadline_ms.load(.acquire), child_reaper.activeCount() });
+        needs_release = false;
+        CloseLimitFixture.releaseChild(pid);
+        try CloseLimitFixture.waitForReap(io, before);
+    }
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, fact);
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"mcp.process_close_timed_out", .warn, .{ .wait_limit_ms = 30, .origin = "environment" });
+    const elapsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, records.entries[0].fields.json(), .{});
+    defer elapsed.deinit();
+    const waited_ms = elapsed.value.object.get("waited_ms").?.integer;
+    try std.testing.expect(waited_ms >= 30 and waited_ms < 500);
+}
+
+test "MCP independent STDIO connection opens while an old child remains" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
+    const before = child_reaper.activeCount();
+    CloseLimitFixture.signal_count.store(0, .release);
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var stuck = try ProcessFixture.context(io, &argv);
+    defer stuck.arena.deinit();
+    defer stuck.environment.deinit();
+    stuck.close_wait_limit_ms = 200;
+    stuck.test_signal = CloseLimitFixture.ignoreSignal;
+    const old = try stuck.openConnection();
+    const old_pid = old.child.id.?;
+    var old_needs_release = true;
+    defer if (old_needs_release) CloseLimitFixture.releaseChild(old_pid);
+    var done: std.Io.Event = .unset;
+    var closing: CloseLimitFixture.Close = .{ .connection = old, .done = &done, .io = io };
+    const thread = try std.Thread.spawn(.{}, CloseLimitFixture.Close.run, .{&closing});
+    var other = try ProcessFixture.context(io, &argv);
+    defer other.arena.deinit();
+    defer other.environment.deinit();
+    const changed = try other.openConnection();
+    changed.deinit();
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        old_needs_release = false;
+        CloseLimitFixture.releaseChild(old_pid);
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    thread.join();
+    try std.testing.expect(in_time);
+    try std.testing.expectEqual(old_pid, CloseLimitFixture.last_signalled_pid.load(.acquire));
+    old_needs_release = false;
+    CloseLimitFixture.releaseChild(old_pid);
+    try CloseLimitFixture.waitForReap(io, before);
+    // No signal is sent after waitpid: a future process with this PID cannot
+    // be mistaken for the old connector.
+    try std.testing.expectEqual(@as(u32, 1), CloseLimitFixture.signal_count.load(.acquire));
+}
+
+/// A fake execution owner that closes two unreaped STDIO members while an
+/// App.stop deadline is active. Removing App's deadline makes this fail.
+fn testingCloseTwoSlow(io: std.Io) !void {
+    if (builtin.os.tag != .macos) return;
+    try std.testing.expect(shutdown_close_deadline_ms.load(.acquire) != 0);
+    // The shared deadline starts below; an earlier reaper must not spend it.
+    try CloseLimitFixture.waitForReap(io, 0);
+    beginShutdownCloseWithLimit(io, 60);
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 350;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    const first = try context.openConnection();
+    const first_pid = first.child.id.?;
+    var first_needs_release = true;
+    defer if (first_needs_release) CloseLimitFixture.releaseChild(first_pid);
+    const second = try context.openConnection();
+    const second_pid = second.child.id.?;
+    var second_needs_release = true;
+    defer if (second_needs_release) CloseLimitFixture.releaseChild(second_pid);
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    try CloseLimitFixture.closeWithin(io, first, first_pid, &first_needs_release, 500);
+    try CloseLimitFixture.closeWithin(io, second, second_pid, &second_needs_release, 500);
+    const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
+    try std.testing.expect(elapsed < 450);
+    first_needs_release = false;
+    CloseLimitFixture.releaseChild(first_pid);
+    second_needs_release = false;
+    CloseLimitFixture.releaseChild(second_pid);
+    try CloseLimitFixture.waitForReap(io, before);
+}
+
+test "MCP STDIO close shares one configured shutdown deadline" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    beginShutdownCloseWithLimit(io, 60);
+    defer endShutdownClose();
+    try testing.closeTwoSlow(io);
+}
+
+test "MCP slow-child capacity is reserved before spawn and released after reap" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    try CloseLimitFixture.waitForReap(std.testing.io, 0);
+    const before = child_reaper.activeCount();
+    var leases: [child_reaper.max_children]child_reaper.Lease = undefined;
+    const count = child_reaper.max_children - before;
+    for (leases[0..count]) |*lease| lease.* = try child_reaper.Lease.start();
+    try std.testing.expectError(error.Capacity, child_reaper.Lease.start());
+    for (leases[0..count]) |*lease| lease.abort();
+    try CloseLimitFixture.waitForReap(std.testing.io, before);
+}
 
 test "MCP real process exchange and notify progress without async capacity" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
@@ -3093,7 +3859,7 @@ test "MCP real process exchange and notify progress without async capacity" {
     defer connection.deinit();
     try std.testing.expectEqual(@as(u32, 1), spawns);
     var sink: agent.McpStdioResponseSink = .{ .context = &context, .feed_fn = ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
-    const write: agent.McpStdioWrite = .{ .fragments = &.{"{}\n"}, .timeout_ms = 5000, .cancellation = .{} };
+    const write: agent.McpStdioWrite = .{ .fragments = &.{"{}\n"}, .timeout_ms = ProcessFixture.start_ms, .cancellation = .{} };
     try std.testing.expect(StdioContext.exchange(&context, connection, write, &sink) == .completed);
     try std.testing.expectEqual(@as(?agent.McpStdioPortFailure, null), StdioContext.notify(&context, connection, write));
     try std.testing.expect(!connection.dead.load(.acquire));
@@ -3146,7 +3912,7 @@ test "MCP concurrent connections close independently" {
     one.deinit();
     const two = try second.await(io);
     var sink: agent.McpStdioResponseSink = .{ .context = &context, .feed_fn = ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
-    try std.testing.expect(StdioContext.exchange(&context, two, .{ .fragments = &.{"{}\n"}, .timeout_ms = 5000, .cancellation = .{} }, &sink) == .completed);
+    try std.testing.expect(StdioContext.exchange(&context, two, .{ .fragments = &.{"{}\n"}, .timeout_ms = ProcessFixture.start_ms, .cancellation = .{} }, &sink) == .completed);
 }
 
 test "MCP failed stderr task creation releases process resources" {
@@ -3165,6 +3931,81 @@ test "MCP failed stderr task creation releases process resources" {
     defer context.arena.deinit();
     defer context.environment.deinit();
     try std.testing.expectError(error.ResourceUnavailable, context.openConnection());
+}
+
+test "MCP Windows sends Job termination before a simulated wait timeout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Probe = struct {
+        extern "kernel32" fn GetProcessId(std.os.windows.HANDLE) callconv(.winapi) u32;
+        extern "kernel32" fn OpenProcess(u32, i32, u32) callconv(.winapi) ?std.os.windows.HANDLE;
+        var waited: std.atomic.Value(bool) = .init(false);
+
+        fn timeout(_: std.os.windows.HANDLE, _: u32) u32 {
+            waited.store(true, .release);
+            return 0x102;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_wait_windows = Probe.timeout;
+    const connection = try context.openConnection();
+    const pid = Probe.GetProcessId(connection.child.id.?);
+    const process = Probe.OpenProcess(0x00100001, 0, pid) orelse return error.TestUnexpectedResult;
+    defer std.os.windows.CloseHandle(process);
+    defer _ = std.os.windows.ntdll.NtTerminateProcess(process, @enumFromInt(1));
+    var done: std.Io.Event = .unset;
+    const Closing = struct {
+        fn run(conn: *StdioContext.Connection, io_value: std.Io, event: *std.Io.Event) void {
+            conn.deinit();
+            event.set(io_value);
+        }
+    };
+    const closer = try std.Thread.spawn(.{}, Closing.run, .{ connection, io, &done });
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        _ = std.os.windows.ntdll.NtTerminateProcess(process, @enumFromInt(1));
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    closer.join();
+    try std.testing.expect(in_time);
+    try std.testing.expect(Probe.waited.load(.acquire));
+    const timeout: std.os.windows.LARGE_INTEGER = -2 * 10_000_000;
+    try std.testing.expectEqual(std.os.windows.NTSTATUS.WAIT_0, std.os.windows.ntdll.NtWaitForSingleObject(process, .FALSE, &timeout));
+}
+
+test "MCP Windows failed child wait records an API error rather than a close timeout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Probe = struct {
+        fn failed(_: std.os.windows.HANDLE, _: u32) u32 {
+            return 0xffffffff;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.test_wait_windows = Probe.failed;
+    var errors: log.testing.Records = .{ .only = .@"mcp.process_close_wait_failed" };
+    context.log_sink = errors.sink();
+    const connection = try context.openConnection();
+    connection.deinit();
+    try CloseLimitFixture.waitForReap(io, before);
+    try std.testing.expectEqual(@as(usize, 1), errors.count);
+    try errors.expect(0, .@"mcp.process_close_wait_failed", .@"error", .{ .origin = "environment" });
 }
 
 test "MCP Windows close terminates descendants after their launcher exits" {
@@ -3202,7 +4043,7 @@ test "MCP Windows close terminates descendants after their launcher exits" {
     defer if (connection_open) connection.deinit();
     var probe: Probe = .{};
     var sink: agent.McpStdioResponseSink = .{ .context = &probe, .feed_fn = Probe.feed, .finish_fn = ProcessFixture.finish };
-    try std.testing.expect(StdioContext.exchange(&context, connection, .{ .fragments = &.{}, .timeout_ms = 5000, .cancellation = .{} }, &sink) == .completed);
+    try std.testing.expect(StdioContext.exchange(&context, connection, .{ .fragments = &.{}, .timeout_ms = ProcessFixture.start_ms, .cancellation = .{} }, &sink) == .completed);
     const pid = try std.fmt.parseInt(u32, std.mem.trim(u8, probe.bytes[0..probe.len], "\r\n"), 10);
     const process = Probe.OpenProcess(0x00100001, 0, pid) orelse return error.TestUnexpectedResult;
     defer std.os.windows.CloseHandle(process);
@@ -3289,18 +4130,29 @@ test "MCP Windows close cancels stderr while an unrelated process holds its writ
 
 test "MCP real process cancellation and deadline terminate blocked exchange" {
     for ([_]bool{ false, true }) |cancel| {
+        var watch: Watch = .{};
+        var watching = try std.testing.io.concurrent(Watch.run, .{&watch});
+        defer watching.cancel(std.testing.io);
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
         ProcessFixture.cancellation.store(false, .release);
-        const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+        const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.ready_and_hold };
         var context = try ProcessFixture.context(threaded.io(), &argv);
         defer context.arena.deinit();
         defer context.environment.deinit();
+        watch.at("start the child");
         const connection = try context.openConnection();
         defer connection.deinit();
+        defer watch.at("close the connection");
+        errdefer watch.tell(if (cancel) "to be cancelled" else "to reach its deadline");
+        watch.at("wait for the child to be up");
+        try ProcessFixture.expectReady(&context, connection);
         var sink: agent.McpStdioResponseSink = .{ .context = &context, .feed_fn = if (cancel) ProcessFixture.cancelOnResponse else ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
         // A deadline case sends no input, so the child keeps stdout open silently.
-        const write: agent.McpStdioWrite = .{ .fragments = if (cancel) &.{"{}\n"} else &.{}, .timeout_ms = if (cancel) 5000 else 100, .cancellation = .{ .is_cancelled_fn = ProcessFixture.cancelled } };
+        // The other is cancelled by the child's word that it has the input and
+        // says nothing more; its deadline only bounds a child that never does.
+        watch.at("exchange with a child that holds it");
+        const write: agent.McpStdioWrite = .{ .fragments = if (cancel) &.{"{}\n"} else &.{}, .timeout_ms = if (cancel) ProcessFixture.start_ms else 100, .cancellation = .{ .is_cancelled_fn = ProcessFixture.cancelled } };
         const result = StdioContext.exchange(&context, connection, write, &sink);
         try std.testing.expectEqual(@as(agent.McpStdioPortFailure, if (cancel) .cancelled else .timeout), result.failure);
         try std.testing.expect(connection.dead.load(.acquire));
@@ -3447,15 +4299,31 @@ test "MCP reports incomplete HTTP JSON and a reset while reading as network fail
 
 test "MCP HTTP cancellation deadline and partial startup failure close the request" {
     const Fixture = struct {
+        /// The request reaches its deadline when the server says so, once it
+        /// holds the request. On its own it only bounds one that never gets there.
+        const deadline_ms = 30_000;
+        /// How long it may take to come back. All of these together stay within
+        /// what the runner gives the case.
+        const return_s = 45;
+        /// How long the server may take then to see the connection end, and the
+        /// request to notice that the server ended it.
+        const settle_s = 10;
+        const Transport = @FieldType(agent.McpTransportOwner, "transport");
+        const Outcome = @typeInfo(@typeInfo(@FieldType(Transport, "request_fn")).pointer.child).@"fn".return_type.?;
         const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
         var io: std.Io = undefined;
         var registered: usize = 0;
         var fail_at: ?usize = null;
-        var received: std.Io.Event = .unset;
         var cancellation: std.atomic.Value(bool) = .init(false);
         listener: *std.Io.net.Server,
         cancel: bool,
+        watch: *Watch,
+        done: std.Io.Event = .unset,
         failure: ?anyerror = null,
+        transport: Transport,
+        connection: *anyopaque,
+        returned: std.Io.Event = .unset,
+        outcome: ?Outcome = null,
 
         fn concurrent(userdata: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, start_fn: *const fn (*const anyopaque) void) std.Io.ConcurrentError!void {
             const index = registered;
@@ -3470,13 +4338,25 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             return cancellation.load(.acquire);
         }
 
+        fn ask(self: *@This()) void {
+            self.outcome = self.transport.request_fn(self.connection, std.testing.allocator, rpc, deadline_ms, .{ .is_cancelled_fn = cancelled });
+            self.returned.set(std.testing.io);
+        }
+
+        fn wait(event: *std.Io.Event, seconds: i64) bool {
+            event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(seconds), .clock = .awake } }) catch return false;
+            return true;
+        }
+
         fn run(self: *@This()) void {
             self.serve() catch |err| {
                 self.failure = err;
             };
+            self.done.set(std.testing.io);
         }
 
         fn serve(self: *@This()) !void {
+            self.watch.peerAt("accept the connection");
             var connection = try self.listener.accept(std.testing.io);
             defer connection.close(std.testing.io);
             var reads: [4096]u8 = undefined;
@@ -3484,12 +4364,13 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             var reader = connection.reader(std.testing.io, &reads);
             var writer = connection.writer(std.testing.io, &writes);
             var server = std.http.Server.init(&reader.interface, &writer.interface);
+            self.watch.peerAt("read the request");
             var request = try server.receiveHead();
             const body = request.readerExpectNone(&.{});
             var data: [rpc.len]u8 = undefined;
             try body.readSliceAll(&data);
-            received.set(std.testing.io);
-            if (self.cancel) cancellation.store(true, .release);
+            self.watch.peerAt("wait for the connection to end");
+            if (self.cancel) cancellation.store(true, .release) else testing.Clock.skip(deadline_ms);
             // EOF proves the failed/cancelled fetch has released its socket.
             _ = reader.interface.takeByte() catch |err| switch (err) {
                 error.EndOfStream => return,
@@ -3499,12 +4380,17 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
         }
     };
     for (0..4) |mode| {
+        var watch: Watch = .{};
+        var watching = try std.testing.io.concurrent(Watch.run, .{&watch});
+        defer watching.cancel(std.testing.io);
+        errdefer std.debug.print("mode {d}\n", .{mode});
+        errdefer watch.tell("failed");
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
-        Fixture.io = threaded.io();
+        var clock: testing.Clock = undefined;
+        Fixture.io = clock.start(threaded.io());
         Fixture.registered = 0;
         Fixture.fail_at = if (mode >= 2) mode - 1 else null;
-        Fixture.received = .unset;
         Fixture.cancellation.store(false, .release);
         var vtable = Fixture.io.vtable.*;
         vtable.groupConcurrent = Fixture.concurrent;
@@ -3512,7 +4398,6 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
         const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
         defer listener.deinit(std.testing.io);
-        var fixture: Fixture = .{ .listener = &listener, .cancel = mode == 0 };
         const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()});
         defer std.testing.allocator.free(url);
         var engine: http_execution.Engine = undefined;
@@ -3528,9 +4413,34 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             .failure => return error.TestUnexpectedResult,
         };
         defer transport.close_fn(connection);
-        const thread = if (mode < 2) try std.Thread.spawn(.{}, Fixture.run, .{&fixture}) else null;
-        const result = transport.request_fn(connection, std.testing.allocator, Fixture.rpc, if (mode == 1) 500 else 5000, .{ .is_cancelled_fn = Fixture.cancelled });
-        if (thread) |started| started.join();
+        var fixture: Fixture = .{ .listener = &listener, .cancel = mode == 0, .watch = &watch, .transport = transport, .connection = connection };
+        watch.at("wait for the request to come back");
+        const began: std.Io.Timestamp = .now(std.testing.io, .awake);
+        const asking = try std.Thread.spawn(.{}, Fixture.ask, .{&fixture});
+        defer asking.join();
+        var serving = if (mode < 2) try std.testing.io.concurrent(Fixture.run, .{&fixture}) else null;
+        defer if (serving) |*task| task.cancel(std.testing.io);
+        if (!Fixture.wait(&fixture.returned, Fixture.return_s)) {
+            std.debug.print("MetaWork's request has not come back after {d} ms\n", .{began.untilNow(std.testing.io, .awake).toMilliseconds()});
+            watch.tell("the server ends the connection now");
+            if (serving) |*task| task.cancel(std.testing.io);
+            if (!Fixture.wait(&fixture.returned, Fixture.settle_s)) {
+                // Its thread cannot be ended, and closing the connection would
+                // wait for it as well. It goes on using what is this case's, so
+                // the program ends here; the runner goes on with the other cases.
+                std.debug.print("nor has it {d} s after that: the test program ends with it\n", .{Fixture.settle_s});
+                std.process.exit(1);
+            }
+            return error.RequestNotReturned;
+        }
+        const result = fixture.outcome.?;
+        const took_ms = began.untilNow(std.testing.io, .awake).toMilliseconds();
+        watch.at("the request came back");
+        // One that ends before it got here leaves the server waiting for it.
+        if (serving != null and !Fixture.wait(&fixture.done, Fixture.settle_s)) {
+            std.debug.print("the request came back after {d} ms, {any}; the test's server goes on waiting, {d} ms since\n", .{ took_ms, result, began.untilNow(std.testing.io, .awake).toMilliseconds() - took_ms });
+            return error.PeerNotDone;
+        }
         try std.testing.expectEqual(@as(?anyerror, null), fixture.failure);
         try std.testing.expectEqual(@as(agent.McpTransportFailure, switch (mode) {
             0 => .cancelled,
@@ -3542,13 +4452,18 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
 
 test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth rejection" {
     const TestServer = struct {
+        /// Bounds a hung request only; this case checks auth challenge classification.
+        const request_timeout_ms = 30_000;
+        const settle_s = 10;
         io: std.Io,
         listener: *std.Io.net.Server,
+        done: std.Io.Event = .unset,
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {
+            defer self.done.set(self.io);
             self.serve() catch |err| {
-                self.failure = err;
+                if (err != error.Canceled) self.failure = err;
             };
         }
 
@@ -3633,30 +4548,34 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
     });
     defer context.backend.deinit() catch unreachable;
     const transport = context.backend.transport();
-    const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
-    const first = switch (transport.open_fn(
-        transport.context,
-        .actual,
-        .modern_2026_07_28,
-        1000,
-    )) {
-        .connection => |value| value,
-        .failure => return error.TestUnexpectedResult,
-    };
-    switch (transport.request_fn(
-        first,
-        std.testing.allocator,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
-        1000,
-        .{},
-    )) {
-        .failure => return error.TestUnexpectedResult,
-        .response => |response| {
-            try std.testing.expectEqual(@as(u32, 401), response.http_status);
-            try std.testing.expectEqual(@as(usize, 0), response.body.len);
-        },
+    var serving = try std.testing.io.concurrent(TestServer.run, .{&server});
+    defer serving.cancel(std.testing.io);
+    {
+        const first = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(first);
+        switch (transport.request_fn(
+            first,
+            std.testing.allocator,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+            TestServer.request_timeout_ms,
+            .{},
+        )) {
+            .failure => return error.TestUnexpectedResult,
+            .response => |response| {
+                defer std.testing.allocator.free(response.body);
+                try std.testing.expectEqual(@as(u32, 401), response.http_status);
+                try std.testing.expectEqual(@as(usize, 0), response.body.len);
+            },
+        }
     }
-    transport.close_fn(first);
     {
         var failure = (try authorization.snapshotRuntimeAuthFailure(true)).?;
         defer failure.deinit();
@@ -3667,36 +4586,79 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
         try std.testing.expectEqualStrings("files.write", failure.challenge_scopes[1]);
         try std.testing.expect(authorization.acknowledgeRuntimeAuthFailure(&failure));
     }
-    const second = switch (transport.open_fn(
-        transport.context,
-        .actual,
-        .modern_2026_07_28,
-        1000,
-    )) {
-        .connection => |value| value,
-        .failure => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(
-        @as(?agent.McpTransportFailure, .auth),
-        transport.notify_fn(
-            second,
-            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
-            1000,
+    {
+        const second = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(second);
+        try std.testing.expectEqual(
+            @as(?agent.McpTransportFailure, .auth),
+            transport.notify_fn(
+                second,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                TestServer.request_timeout_ms,
+                .{},
+            ),
+        );
+    }
+    {
+        const third = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(third);
+        const bare_response = switch (transport.request_fn(
+            third,
+            std.testing.allocator,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}",
+            TestServer.request_timeout_ms,
             .{},
-        ),
-    );
-    transport.close_fn(second);
-    const third = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
-    const bare_response = transport.request_fn(third, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", 1000, .{}).response;
-    try std.testing.expectEqual(@as(u32, 401), bare_response.http_status);
-    transport.close_fn(third);
-    const fourth = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
-    const rejected = transport.request_fn(fourth, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}", 1000, .{});
-    transport.close_fn(fourth);
-    thread.join();
-    if (rejected == .response) std.testing.allocator.free(rejected.response.body);
+        )) {
+            .response => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(bare_response.body);
+        try std.testing.expectEqual(@as(u32, 401), bare_response.http_status);
+    }
+    {
+        const fourth = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(fourth);
+        const rejected = switch (transport.request_fn(
+            fourth,
+            std.testing.allocator,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}",
+            TestServer.request_timeout_ms,
+            .{},
+        )) {
+            .response => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(rejected.body);
+        try std.testing.expectEqual(@as(u32, 400), rejected.http_status);
+    }
     try std.testing.expectEqual(400, observation.response_status.load(.monotonic));
     try std.testing.expectEqual(0, observation.challenge_len);
+    server.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(TestServer.settle_s), .clock = .awake } }) catch return error.PeerNotDone;
+    serving.await(std.testing.io);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expect((try authorization.snapshotRuntimeAuthFailure(true)) == null);
     var bare_failure = (try authorization.snapshotRuntimeAuthFailure(false)).?;
@@ -3900,6 +4862,34 @@ test "MCP platform builds lazy stdio and HTTP transport owners without opening t
     defer input.deinit();
 }
 
+test "MCP process observation outlives the build it came from" {
+    const Host = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var servers = [_]mcp_configuration.ServerWire{.{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "modern_only", .timeout_ms = 1000, .transport = .{ .kind = "stdio", .command = "/bin/echo" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} }};
+    var states = [_]mcp_configuration.ServerPreparationState{.eligible};
+    // Borrowed throughout, so never released.
+    const preparation: mcp_configuration.Preparation = .{
+        .allocator = std.testing.allocator,
+        .state = .available,
+        .registry = .{ .arena = undefined, .value = .{ .schema_version = mcp_configuration.schema_version, .generation = 1, .oauth_operation = null, .servers = &servers } },
+        .server_states = &states,
+    };
+    var build_memory: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer _ = build_memory.deinit();
+    var marker: u8 = 0;
+    var environment = testHostEnvironment();
+    environment.process_notifier = .{ .context = &marker, .notify_fn = Host.notify };
+    var build = try buildRuntime(std.testing.io, build_memory.allocator(), &preparation, environment);
+    // A monitor let go at the close deadline keeps the slot like this.
+    const slot = build.processes.?.slots[0];
+    slot.retain();
+    defer slot.release();
+    build.deinit();
+    try std.testing.expectEqual(@as(usize, 0), build_memory.total_requested_bytes);
+    try std.testing.expectEqualStrings("local", slot.server_id);
+}
+
 test "MCP platform creates no owner and reads no credential before approval" {
     const Resolver = struct {
         calls: usize = 0,
@@ -4037,7 +5027,7 @@ test "SDK consumption MCP credentials distinguish null empty unavailable and ide
     defer std.testing.allocator.free(empty.value);
     try std.testing.expectEqual(@as(usize, 0), empty.value.len);
     harness.runtime.options.platform.services.get_credential_fn = Failure.read;
-    try std.testing.expectEqual(mcp_configuration.CredentialPresence.unavailable, effects.probe_fn(effects.context, locator));
+    try std.testing.expectEqual(mcp_configuration.CredentialPresence.access_denied, effects.probe_fn(effects.context, locator));
     try std.testing.expect(store.resolveSecret(std.testing.allocator, locator) == .unavailable);
     harness.runtime.options.platform.services.get_credential_fn = null;
     try std.testing.expect(!store.resolver().available);
@@ -4061,4 +5051,33 @@ test "SDK consumption MCP credentials distinguish null empty unavailable and ide
     try std.testing.expect(!effects.create_fn(effects.context, locator, "replacement"));
     harness.runtime.options.platform.services.set_credential_fn = set_fn;
     try std.testing.expect(store.resolveSecret(std.testing.allocator, locator) == .missing);
+}
+
+test "SDK consumption MCP credential probe says why the store refused" {
+    // What the macOS and Windows platform layers return beneath the Runtime.
+    const Inject = struct {
+        var failure: anyerror = error.CredentialStoreFailed;
+        fn read(_: ?*anyopaque, _: native_sdk.platform.CredentialKey, _: []u8) anyerror![]const u8 {
+            return failure;
+        }
+    };
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    harness.runtime.options.platform.services.get_credential_fn = Inject.read;
+    var store: CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
+    const effects = store.effects();
+    const locator = "mcp-test-locator";
+    const Case = struct { platform: anyerror, presence: mcp_configuration.CredentialPresence };
+    for ([_]Case{
+        .{ .platform = error.CredentialStoreLocked, .presence = .locked },
+        .{ .platform = error.AccessDenied, .presence = .access_denied },
+        .{ .platform = error.CredentialStoreFailed, .presence = .unavailable },
+        // What is not there is no failure.
+        .{ .platform = error.CredentialNotFound, .presence = .missing },
+    }) |case| {
+        Inject.failure = case.platform;
+        try std.testing.expectEqual(case.presence, effects.probe_fn(effects.context, locator));
+        // Only a locator found missing is written.
+        try std.testing.expectEqual(case.presence == .missing, effects.create_fn(effects.context, locator, "test-mcp-secret"));
+    }
 }

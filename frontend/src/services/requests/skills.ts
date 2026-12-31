@@ -44,7 +44,7 @@ function importTarget(target: SkillImportTarget) {
 }
 
 /**
- * The requests of the Host's `metawork.skills` namespace (D13): what each
+ * The requests of the Host's `metawork.skills` namespace: what each
  * one sends and how its reply is decoded, named after its command. The
  * client exposes them as `client.skills`; a feature takes them as
  * `Pick<BridgeClient, "skills">`. Reading a scope is ordered per reader and

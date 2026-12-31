@@ -10,6 +10,12 @@ import {
 
 import type { TaskSummary, WorkspaceView } from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
+import {
+  sharedArchiveRefusal,
+  sharedElsewhere,
+  sharedProductMessage,
+  sharedRowMark,
+} from "./shared-task.ts";
 import { ProjectSelector } from "./ProjectSelector.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -27,6 +33,8 @@ import {
 import { orderedProjects, orderedTasks } from "../../stores/selectors.ts";
 
 export type TaskMenuAction = "rename" | "archive" | "delete";
+type TaskEntry = "pinned" | "project" | "recent";
+type TaskRow = { id: string; entry: TaskEntry };
 
 const collapsedProjectsPreference =
   "metawork.panel.workspaces.collapsedProjects";
@@ -44,6 +52,37 @@ function readCollapsedProjects(): Set<string> {
     }
   }
   return new Set();
+}
+
+function SidebarGroupToggle({
+  group,
+  controls,
+  collapsed,
+  onClick,
+}: {
+  group: "pinned" | "projects" | "recent";
+  controls: string;
+  collapsed: boolean;
+  onClick: () => void;
+}) {
+  const { t } = useI18n();
+  const action = t(
+    collapsed ? `task.expand_${group}` : `task.collapse_${group}`,
+  );
+  return (
+    <button
+      type="button"
+      className="section-label focus-ring"
+      aria-label={action}
+      title={action}
+      aria-expanded={!collapsed}
+      aria-controls={controls}
+      onClick={onClick}
+    >
+      {t(`task.${group}`)}
+      <Icon name="chevron" />
+    </button>
+  );
 }
 
 function SidebarGroup({
@@ -67,6 +106,8 @@ function SidebarGroup({
   );
 }
 
+const noTaskHeld = () => false;
+
 export function TaskList({
   tasks,
   workspaces,
@@ -76,13 +117,17 @@ export function TaskList({
   onTaskAction,
   onSetProject,
   onSetTaskPinned,
+  onRetryShared,
   renderProjectFeedback,
   onAddProject,
+  addProjectDisabled = false,
   addProjectNotice,
   renderWorkspaceHeading,
   taskMutationDisabled,
+  taskHeld = noTaskHeld,
   synchronized = true,
   retainedTaskCount = 0,
+  notice,
 }: {
   tasks: TaskSummary[];
   workspaces: WorkspaceView[];
@@ -92,16 +137,30 @@ export function TaskList({
   onTaskAction: (task: TaskSummary, action: TaskMenuAction) => void;
   onSetProject?: (task: TaskSummary, projectId: string | null) => void;
   onSetTaskPinned?: (task: TaskSummary, pinned: boolean) => void;
+  /** Asks again about a shared conversation nothing could be said of. */
+  onRetryShared?: (task: TaskSummary) => void;
   renderProjectFeedback?: (task: TaskSummary) => ReactNode;
   onAddProject?: () => void;
+  /**
+   * Add project would do nothing now: a directory choice, the draft's or
+   * another Add project, is in flight.
+   */
+  addProjectDisabled?: boolean;
   addProjectNotice?: ReactNode;
   renderWorkspaceHeading?: (
     workspace: WorkspaceView,
     heading: ReactNode,
   ) => ReactNode;
   taskMutationDisabled: boolean;
+  /**
+   * Another operation on the Task is in flight: its rename, archive and
+   * deletion would do nothing until it ends.
+   */
+  taskHeld?: (taskId: string) => boolean;
   synchronized?: boolean;
   retainedTaskCount?: number;
+  /** What the list says at its top, about the list itself. */
+  notice?: ReactNode;
 }) {
   const { t } = useI18n();
   const projectListId = useId();
@@ -135,7 +194,8 @@ export function TaskList({
     open: boolean;
   } | null>(null);
   const projectDialog = useRef<HTMLDivElement>(null);
-  const [menuTaskId, setMenuTaskId] = useState<string | null>(null);
+  const [lastSelection, setLastSelection] = useState<TaskRow | null>(null);
+  const [menuRow, setMenuRow] = useState<TaskRow | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<ContextMenuAnchor | null>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const menuPopup = useRef<HTMLDivElement>(null);
@@ -149,12 +209,33 @@ export function TaskList({
     (workspace) => workspace.projectPinned,
   );
 
-  const menuTask =
-    menuTaskId === null
-      ? null
-      : (tasks.find((task) => task.id === menuTaskId) ?? null);
+  const menuTask = menuRow
+    ? (tasks.find((task) => task.id === menuRow.id) ?? null)
+    : null;
   const projectTask = tasks.find((task) => task.id === projectTarget?.taskId);
   const menuTaskReadOnly = menuTask?.historyReadOnly === true;
+
+  // A collapsed group temporarily yields the highlight without losing the
+  // selection. Tasks opened outside the list use the first visible entry.
+  function currentTaskEntry() {
+    const task = visibleTasks.find((item) => item.id === activeTaskId);
+    if (!task) return;
+    const project = projects.find((item) => item.id === task.projectId);
+    const visible = {
+      pinned: task.pinned && !pinnedCollapsed,
+      project:
+        project &&
+        !collapsedProjects.has(project.id) &&
+        !(project.projectPinned ? pinnedCollapsed : projectsCollapsed),
+      recent: !recentCollapsed,
+    };
+    if (lastSelection?.id === task.id && visible[lastSelection.entry])
+      return lastSelection.entry;
+    return (["pinned", "project", "recent"] as const).find(
+      (entry) => visible[entry],
+    );
+  }
+  const currentEntry = currentTaskEntry();
 
   function toggleProject(workspaceId: string) {
     const next = new Set(collapsedProjects);
@@ -168,12 +249,26 @@ export function TaskList({
   }
 
   function archiveDisabled(task: TaskSummary) {
-    return taskMutationDisabled || task.archiveBlocker !== null;
+    return (
+      taskMutationDisabled ||
+      task.archiveBlocker !== null ||
+      taskHeld(task.id) ||
+      sharedElsewhere(task.sharing)
+    );
+  }
+
+  /** Why a Task another application has can be neither renamed, archived nor deleted. */
+  function heldElsewhere(task: TaskSummary) {
+    return sharedElsewhere(task.sharing)
+      ? t("shared.blocked", {
+          product: t(sharedProductMessage[task.sharing!.product]),
+        })
+      : undefined;
   }
 
   function openTaskMenu(
     event: MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>,
-    taskId: string,
+    row: TaskRow,
     anchorToElement = false,
   ) {
     event.preventDefault();
@@ -190,8 +285,8 @@ export function TaskList({
           )
         : event.currentTarget,
     );
-    menuSourceTask.current = taskId;
-    setMenuTaskId(taskId);
+    menuSourceTask.current = row.id;
+    setMenuRow(row);
   }
 
   function dragAllowed(task: TaskSummary) {
@@ -228,12 +323,15 @@ export function TaskList({
     event.dataTransfer.dropEffect = "move";
     setDropTarget(projectId);
   }
-  function renderTask(task: TaskSummary, recent = false) {
+  function renderTask(task: TaskSummary, entry: TaskEntry) {
+    const row = { id: task.id, entry };
+    const selected = activeTaskId === task.id && currentEntry === entry;
+    const menuOpen = menuRow?.id === task.id && menuRow.entry === entry;
     return (
       <div key={task.id} className="task-list-entry">
         <button
           data-task-id={task.id}
-          data-task-recent={recent ? "true" : undefined}
+          data-task-recent={entry === "recent" ? "true" : undefined}
           draggable={dragAllowed(task) && Boolean(onSetProject)}
           onDragStart={(event) => {
             if (!dragAllowed(task)) {
@@ -249,17 +347,20 @@ export function TaskList({
             setDropTarget(undefined);
           }}
           className="task-list-item focus-ring"
-          aria-current={activeTaskId === task.id ? "page" : undefined}
-          onClick={() => onSelectTask(task.id)}
-          onContextMenu={(event) => openTaskMenu(event, task.id)}
+          aria-current={selected ? "page" : undefined}
+          onClick={() => {
+            setLastSelection(row);
+            onSelectTask(task.id);
+          }}
+          onContextMenu={(event) => openTaskMenu(event, row)}
           aria-haspopup="menu"
-          aria-expanded={menuTaskId === task.id}
+          aria-expanded={menuOpen}
           onKeyDown={(event) => {
             if (
               event.key === "ContextMenu" ||
               (event.shiftKey && event.key === "F10")
             )
-              openTaskMenu(event, task.id);
+              openTaskMenu(event, row);
           }}
         >
           <span className="task-list-title">
@@ -267,6 +368,7 @@ export function TaskList({
               {task.title || t("task.item", { id: task.id })}
             </span>
           </span>
+          <SharedTaskMark task={task} />
           <TaskSignals
             task={task}
             synchronized={synchronized}
@@ -279,14 +381,22 @@ export function TaskList({
           aria-label={t("task.archive_for", {
             title: task.title || t("task.item", { id: task.id }),
           })}
-          title={t(
-            task.archiveBlocker
-              ? taskActionBlockerMessageId(task.archiveBlocker)
-              : "task.archive",
-          )}
+          title={
+            (task.archiveBlocker === null && heldElsewhere(task)) ||
+            t(
+              task.archiveBlocker
+                ? taskActionBlockerMessageId(task.archiveBlocker)
+                : (sharedArchiveRefusal(task.sharedCopy) ?? "task.archive"),
+              {
+                product: t(
+                  sharedProductMessage[task.sharing?.product ?? "other"],
+                ),
+              },
+            )
+          }
           disabled={archiveDisabled(task)}
           onClick={() => onTaskAction(task, "archive")}
-          onContextMenu={(event) => openTaskMenu(event, task.id)}
+          onContextMenu={(event) => openTaskMenu(event, row)}
         >
           <Icon name="archive" />
         </button>
@@ -298,13 +408,13 @@ export function TaskList({
           })}
           title={t("task.actions")}
           aria-haspopup="menu"
-          aria-expanded={menuTaskId === task.id}
-          onClick={(event) => openTaskMenu(event, task.id, true)}
-          onContextMenu={(event) => openTaskMenu(event, task.id)}
+          aria-expanded={menuOpen}
+          onClick={(event) => openTaskMenu(event, row, true)}
+          onContextMenu={(event) => openTaskMenu(event, row)}
         >
           <Icon name="more" />
         </button>
-        {recent && renderProjectFeedback?.(task)}
+        {entry !== "project" && renderProjectFeedback?.(task)}
       </div>
     );
   }
@@ -367,7 +477,7 @@ export function TaskList({
           inert={!expanded}
         >
           <div className="task-project-items-content">
-            {projectTasks.map((task) => renderTask(task))}
+            {projectTasks.map((task) => renderTask(task, "project"))}
             {projectTasks.length === 0 && (
               <p className="task-list-empty">
                 {tasks.some((task) => task.projectId === workspace.id)
@@ -383,24 +493,17 @@ export function TaskList({
 
   return (
     <nav className="task-list" aria-label={t("task.list")}>
+      {notice}
       {(pinnedTasks.length > 0 || pinnedProjects.length > 0) && (
         <section
           className="task-projects task-pinned-projects"
           aria-label={t("task.pinned")}
         >
           <div className="task-list-heading task-projects-heading">
-            <p className="section-label">{t("task.pinned")}</p>
-            <button
-              type="button"
-              className="icon-button focus-ring"
-              aria-label={t(
-                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
-              )}
-              title={t(
-                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
-              )}
-              aria-expanded={!pinnedCollapsed}
-              aria-controls={pinnedListId}
+            <SidebarGroupToggle
+              group="pinned"
+              controls={pinnedListId}
+              collapsed={pinnedCollapsed}
               onClick={() => {
                 const next = !pinnedCollapsed;
                 setPinnedCollapsed(next);
@@ -409,12 +512,10 @@ export function TaskList({
                   String(next),
                 );
               }}
-            >
-              <Icon name="chevron" />
-            </button>
+            />
           </div>
           <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
-            {pinnedTasks.map((task) => renderTask(task, true))}
+            {pinnedTasks.map((task) => renderTask(task, "pinned"))}
             {pinnedProjects.map(renderProject)}
           </SidebarGroup>
         </section>
@@ -422,34 +523,10 @@ export function TaskList({
       {(projects.length > 0 || onAddProject) && (
         <section className="task-projects" aria-label={t("task.projects")}>
           <div className="task-list-heading task-projects-heading">
-            <p className="section-label">{t("task.projects")}</p>
-            {onAddProject && (
-              <button
-                type="button"
-                className="icon-button focus-ring"
-                aria-label={t("task.add_project")}
-                title={t("task.add_project")}
-                disabled={taskMutationDisabled}
-                onClick={onAddProject}
-              >
-                <Icon name="plus" />
-              </button>
-            )}
-            <button
-              type="button"
-              className="icon-button focus-ring"
-              aria-label={t(
-                projectsCollapsed
-                  ? "task.expand_projects"
-                  : "task.collapse_projects",
-              )}
-              title={t(
-                projectsCollapsed
-                  ? "task.expand_projects"
-                  : "task.collapse_projects",
-              )}
-              aria-expanded={!projectsCollapsed}
-              aria-controls={projectListId}
+            <SidebarGroupToggle
+              group="projects"
+              controls={projectListId}
+              collapsed={projectsCollapsed}
               onClick={() => {
                 const collapsed = !projectsCollapsed;
                 setProjectsCollapsed(collapsed);
@@ -458,9 +535,19 @@ export function TaskList({
                   String(collapsed),
                 );
               }}
-            >
-              <Icon name="chevron" />
-            </button>
+            />
+            {onAddProject && (
+              <button
+                type="button"
+                className="icon-button focus-ring"
+                aria-label={t("task.add_project")}
+                title={t("task.add_project")}
+                disabled={taskMutationDisabled || addProjectDisabled}
+                onClick={onAddProject}
+              >
+                <Icon name="plus" />
+              </button>
+            )}
           </div>
           {addProjectNotice}
           <SidebarGroup id={projectListId} collapsed={projectsCollapsed}>
@@ -476,18 +563,10 @@ export function TaskList({
         onDragOver={(event) => dragOver(event, null)}
         onDrop={(event) => dropProject(event, null)}
       >
-        <p className="section-label">{t("task.recent")}</p>
-        <button
-          type="button"
-          className="icon-button focus-ring"
-          aria-label={t(
-            recentCollapsed ? "task.expand_recent" : "task.collapse_recent",
-          )}
-          title={t(
-            recentCollapsed ? "task.expand_recent" : "task.collapse_recent",
-          )}
-          aria-expanded={!recentCollapsed}
-          aria-controls={recentListId}
+        <SidebarGroupToggle
+          group="recent"
+          controls={recentListId}
+          collapsed={recentCollapsed}
           onClick={() => {
             const collapsed = !recentCollapsed;
             setRecentCollapsed(collapsed);
@@ -496,12 +575,10 @@ export function TaskList({
               String(collapsed),
             );
           }}
-        >
-          <Icon name="chevron" />
-        </button>
+        />
       </div>
       <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
-        {visibleTasks.map((task) => renderTask(task, true))}
+        {visibleTasks.map((task) => renderTask(task, "recent"))}
         {visibleTaskCount === 0 && (
           <p className="task-list-empty">
             {tasks.length > 0 ? t("task.archived_hidden") : t("task.no_tasks")}
@@ -612,7 +689,7 @@ export function TaskList({
         open={menuTask !== null}
         onOpenChange={(open) => {
           if (open) return;
-          setMenuTaskId(null);
+          setMenuRow(null);
         }}
       >
         <Menu.Portal>
@@ -651,8 +728,11 @@ export function TaskList({
                     disabled={
                       taskMutationDisabled ||
                       menuTaskReadOnly ||
-                      menuTask.deletionStatus === "deleting"
+                      menuTask.deletionStatus === "deleting" ||
+                      taskHeld(menuTask.id) ||
+                      sharedElsewhere(menuTask.sharing)
                     }
+                    title={heldElsewhere(menuTask)}
                     onClick={() => {
                       openingDialog.current = true;
                       onTaskAction(menuTask, "rename");
@@ -683,13 +763,37 @@ export function TaskList({
                     title={
                       menuTask.archiveBlocker
                         ? t(taskActionBlockerMessageId(menuTask.archiveBlocker))
-                        : undefined
+                        : heldElsewhere(menuTask)
                     }
                     onClick={() => onTaskAction(menuTask, "archive")}
                   >
                     <Icon name="archive" />
                     {menuTask.archived ? t("task.restore") : t("task.archive")}
                   </Menu.Item>
+                  {sharedArchiveRefusal(menuTask.sharedCopy) && (
+                    <p className="task-menu-note" role="status">
+                      {t(sharedArchiveRefusal(menuTask.sharedCopy)!, {
+                        product: t(
+                          sharedProductMessage[
+                            menuTask.sharing?.product ?? "other"
+                          ],
+                        ),
+                      })}
+                    </p>
+                  )}
+                  {(menuTask.sharing?.state === "unavailable" ||
+                    menuTask.sharedCopy?.deletionHeld) && (
+                    <Menu.Item
+                      disabled={taskMutationDisabled}
+                      onClick={() => {
+                        // What comes of it shows in the row itself.
+                        onRetryShared?.(menuTask);
+                      }}
+                    >
+                      <Icon name="refresh" />
+                      {t("shared.retry")}
+                    </Menu.Item>
+                  )}
                   {onSetProject && (
                     <Menu.Item
                       disabled={
@@ -717,12 +821,15 @@ export function TaskList({
                   <Menu.Item
                     variant="danger"
                     disabled={
-                      taskMutationDisabled || menuTask.deleteBlocker !== null
+                      taskMutationDisabled ||
+                      menuTask.deleteBlocker !== null ||
+                      taskHeld(menuTask.id) ||
+                      sharedElsewhere(menuTask.sharing)
                     }
                     title={
                       menuTask.deleteBlocker
                         ? t(taskActionBlockerMessageId(menuTask.deleteBlocker))
-                        : undefined
+                        : heldElsewhere(menuTask)
                     }
                     onClick={() => {
                       // The confirmation owns focus after the menu closes.
@@ -744,6 +851,35 @@ export function TaskList({
         </Menu.Portal>
       </Menu.Root>
     </nav>
+  );
+}
+
+/** Who has the conversation a Task shares, when it is not this window. */
+export function SharedTaskMark({ task }: { task: TaskSummary }) {
+  const { t } = useI18n();
+  const mark = sharedRowMark(task.sharing);
+  if (!mark || !task.sharing) return null;
+  const label = t(mark.label, {
+    product: t(sharedProductMessage[task.sharing.product]),
+  });
+  return (
+    <span
+      className="shared-task-mark"
+      data-mark={mark.mark}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      {mark.mark === "busy" ? (
+        <Icon name="loading" />
+      ) : mark.mark === "folder" ? (
+        <Icon name="warning" />
+      ) : mark.mark === "deleted" ? (
+        <Icon name="trash" />
+      ) : (
+        <span className="shared-task-ring" aria-hidden="true" />
+      )}
+    </span>
   );
 }
 

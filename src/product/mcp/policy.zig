@@ -26,7 +26,7 @@ pub fn serverMutationBusy(
     server_id: []const u8,
 ) bool {
     if (mcp.connection_test) |test_state|
-        if (test_state.state == .testing and
+        if (test_state.result == null and
             std.mem.eql(u8, test_state.serverId(), server_id)) return true;
     const operation = mcp.authorization_operation orelse return false;
     return std.mem.eql(u8, operation.server_id, server_id);

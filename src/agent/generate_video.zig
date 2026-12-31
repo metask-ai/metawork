@@ -1,309 +1,370 @@
-//! Model-facing GenerateVideo contract. The Run supplies the execution effect.
+//! Model-facing GenerateVideo contract, and what the gateway's video jobs are
+//! asked for and answer. `media_job.zig` runs them.
 const std = @import("std");
-const delivery = @import("agent_file_delivery");
 const http = @import("agent_http_transport");
 const images = @import("image_generation.zig");
+const media_job = @import("media_job.zig");
 
 pub const name = "GenerateVideo";
-pub const description = "Generate one new MP4 video from a prompt and save it in the current workspace. The video appears in the conversation after a successful save. If the user wanted the video itself, hand the saved file over with DeliverFile; if it is material for another file, deliver that file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
+pub const description = "Generate one new MP4 video from a prompt and save it in the current workspace. The video appears in the conversation after a successful save. The saved video becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
 pub const schema =
-    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested video."}},"required":["prompt"],"additionalProperties":false}
+    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested video."},"duration_seconds":{"type":"integer","description":"Length in whole seconds; 5 when omitted. Set it only when the user asks for a length. A longer video costs more. If the model cannot make that length, nothing is generated or charged and the result says which lengths it can: ask the user which to use."},"aspect_ratio":{"type":"string","enum":["16:9","9:16","1:1","4:3","3:4"],"description":"Width to height; 16:9 when omitted. Set it only when the user asks for a shape. If the result names another one, tell the user."}},"required":["prompt"],"additionalProperties":false}
 ;
 
-pub const max_prompt_bytes = 16 * 1024;
-pub const max_arguments_bytes = max_prompt_bytes * 6 + 64;
-pub const result_bytes = delivery.Receipt.max_path_bytes * 6 + 128;
-pub const max_file_bytes = 64 * 1024 * 1024;
-pub const timeout_ns = 11 * 60 * std.time.ns_per_s;
-/// DNS, TCP and TLS share at most 15 s of each request's budget.
-const connect_timeout_ms: u32 = 15_000;
-
-/// The Run owner retains the immutable strings and effect contexts through
-/// callback quiescence. Credentials are copied into one request at a time.
-pub const Input = struct {
-    endpoint: []const u8,
-    /// Models execution source; isolates connection reuse only.
-    source: []const u8,
-    model: []const u8,
-    credential: images.CredentialReader,
-    transport: http.Transport,
-    output: Output,
-    poll_interval_ms: u32 = 5_000,
-    max_poll_backoff_ms: u32 = 30_000,
-
-    pub fn validate(self: Input) !void {
-        try images.validateEndpoint(self.endpoint);
-        if (self.poll_interval_ms == 0 or self.poll_interval_ms > self.max_poll_backoff_ms) return error.InvalidBinding;
-        if (!std.mem.endsWith(u8, self.endpoint, "/v1/videos") or self.model.len == 0 or self.model.len > 512 or
-            !std.unicode.utf8ValidateSlice(self.model)) return error.InvalidBinding;
-    }
+pub const tool: media_job.Tool = .{
+    .name = name,
+    .endpoint_path = "/v1/videos",
+    .media_type = "video/mp4",
+    .extension = ".mp4",
+    .max_prompt_bytes = 16 * 1024,
+    .shaped = true,
+    .states = .initComptime(.{
+        .{ "queued", .pending },     .{ "in_progress", .pending }, .{ "pending", .pending }, .{ "running", .pending },
+        .{ "completed", .complete }, .{ "succeeded", .complete },  .{ "failed", .failed },   .{ "cancelled", .failed },
+        .{ "canceled", .failed },    .{ "error", .failed },        .{ "expired", .failed },
+    }),
+    .body_fn = jobBody,
+    .delivery = .content,
+    .accept_fn = acceptMp4,
 };
 
-pub const Output = struct {
-    context: *anyopaque,
-    commit_fn: *const fn (*anyopaque, *std.Io.Reader, ?u64, *const http.Cancellation) Outcome,
-};
-
-pub const Receipt = struct {
-    path: [delivery.Receipt.max_path_bytes]u8 = @splat(0),
-    path_len: usize,
-    size_bytes: u64,
-
-    pub fn init(path: []const u8, size_bytes: u64) !Receipt {
-        try validateFile(path, size_bytes);
-        var receipt: Receipt = .{ .path_len = path.len, .size_bytes = size_bytes };
-        @memcpy(receipt.path[0..path.len], path);
-        return receipt;
-    }
-
-    fn validate(self: *const Receipt) !void {
-        if (self.path_len > self.path.len) return error.InvalidReceipt;
-        try validateFile(self.path[0..self.path_len], self.size_bytes);
-    }
-
-    pub fn pathView(self: *const Receipt) []const u8 {
-        return self.path[0..self.path_len];
-    }
-
-    fn validateFile(path: []const u8, size_bytes: u64) !void {
-        if (size_bytes == 0 or size_bytes > max_file_bytes or !std.mem.endsWith(u8, path, ".mp4")) return error.InvalidReceipt;
-        delivery.validatePath(path) catch return error.InvalidReceipt;
-    }
-};
-
-pub const Failure = union(enum) {
-    invalid_arguments,
-    unavailable,
-    capacity,
-    cancelled,
-    not_sent,
-    outcome_unknown,
-    provider_rejected,
-    invalid_response,
-    download_failed,
-    output_failed: enum { filesystem, resource, link_closed },
-    cleanup_incomplete,
-
-    pub fn origin(self: Failure) @import("metawork_log_contract").Origin {
-        return switch (self) {
-            .invalid_arguments, .cancelled => .user,
-            .capacity => .internal,
-            .provider_rejected, .invalid_response => .external_service,
-            .output_failed => |source| switch (source) {
-                .filesystem => .environment,
-                .resource => .internal,
-                .link_closed => .unknown,
-            },
-            .cleanup_incomplete => .environment,
-            .download_failed, .outcome_unknown, .not_sent, .unavailable => .unknown,
-        };
-    }
-};
-pub const Outcome = union(enum) { saved: Receipt, failed: Failure };
-
-const JsonText = struct {
-    value: []const u8,
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JsonText {
-        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
-        return .{ .value = try std.json.innerParse([]const u8, allocator, source, options) };
-    }
-};
-
-pub fn prompt(allocator: std.mem.Allocator, arguments: []const u8) ![]u8 {
-    if (arguments.len > max_arguments_bytes) return error.InvalidArguments;
-    const parsed = std.json.parseFromSlice(struct { prompt: JsonText }, allocator, arguments, .{
-        .duplicate_field_behavior = .@"error",
-        .max_value_len = max_prompt_bytes,
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
-    defer parsed.deinit();
-    const value = parsed.value.prompt.value;
-    if (value.len > max_prompt_bytes or std.mem.trim(u8, value, " \r\n\t").len == 0 or
-        !std.unicode.utf8ValidateSlice(value)) return error.InvalidArguments;
-    return allocator.dupe(u8, value);
+fn jobBody(allocator: std.mem.Allocator, model: []const u8, asked: media_job.Request) std.mem.Allocator.Error![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .model = model,
+        .input = .{ .prompt = asked.prompt },
+        // Written for seedance-2.0-fast, the default Metask video model:
+        // 480p or 720p as its catalog spells them, no audio output.
+        .parameters = .{ .duration = asked.seconds orelse media_job.default_seconds, .resolution = "720p", .ratio = asked.ratio },
+    }, .{});
 }
 
-pub fn result(buffer: []u8, outcome: Outcome) ![]const u8 {
-    var writer = std.Io.Writer.fixed(buffer);
-    switch (outcome) {
-        .saved => |*receipt| {
-            try receipt.validate();
-            try std.json.Stringify.value(.{
-                .status = "saved",
-                .path = receipt.path[0..receipt.path_len],
-                .media_type = "video/mp4",
-                .size_bytes = receipt.size_bytes,
-            }, .{}, &writer);
-        },
-        .failed => |failure| try std.json.Stringify.value(.{ .status = @tagName(failure) }, .{}, &writer),
-    }
-    return writer.buffered();
+fn acceptMp4(content_type: ?[]const u8, length: ?u64, reader: *std.Io.Reader) media_job.Tool.Acceptance {
+    const mime = content_type orelse return .refused;
+    const base = std.mem.trim(u8, mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len], " \t");
+    if ((!std.ascii.eqlIgnoreCase(base, "video/mp4") and !std.ascii.eqlIgnoreCase(base, "application/octet-stream")) or
+        (length != null and length.? < 16)) return .refused;
+    const header = reader.peek(12) catch return .unread;
+    const box_bytes = std.mem.readInt(u32, header[0..4], .big);
+    if (!std.mem.eql(u8, header[4..8], "ftyp") or box_bytes < 16 or (length != null and box_bytes > length.?)) return .refused;
+    return .accepted;
 }
 
-const max_id_bytes = 256;
-const max_json_bytes = 64 * 1024;
-const TaskState = enum { pending, complete, failed };
-const Task = struct {
-    id: [max_id_bytes]u8 = undefined,
-    id_len: usize,
-    state: TaskState,
-
-    fn decode(allocator: std.mem.Allocator, body: []const u8) !Task {
-        const parsed = try std.json.parseFromSlice(struct { id: ?JsonText = null, task_id: ?JsonText = null, status: JsonText }, allocator, body, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        const value = parsed.value;
-        const explicit_id = if (value.task_id) |task_id| task_id.value else "";
-        const id = if (explicit_id.len > 0) explicit_id else (value.id orelse return error.InvalidTask).value;
-        if (id.len == 0 or id.len > max_id_bytes) return error.InvalidTask;
-        for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidTask;
-        const state = std.StaticStringMap(TaskState).initComptime(.{
-            .{ "queued", .pending },     .{ "in_progress", .pending }, .{ "pending", .pending }, .{ "running", .pending },
-            .{ "completed", .complete }, .{ "succeeded", .complete },  .{ "failed", .failed },   .{ "cancelled", .failed },
-            .{ "canceled", .failed },    .{ "error", .failed },        .{ "expired", .failed },
-        }).get(value.status.value) orelse return error.InvalidTask;
-        var task: Task = .{ .id_len = id.len, .state = state };
-        @memcpy(task.id[0..id.len], id);
-        return task;
-    }
-
-    fn idView(self: *const Task) []const u8 {
-        return self.id[0..self.id_len];
-    }
-};
-
-fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const u8, buffer: []u8, stream: ?http.ResponseStream) !http.Response {
-    if (call.cancellation.isRequested()) return error.Cancelled;
-    var auth: [7 + 4096]u8 = undefined;
-    defer std.crypto.secureZero(u8, &auth);
-    const len = input.credential.read_fn(input.credential.context, auth[7..]) orelse return error.CredentialUnavailable;
-    if (len == 0 or len > auth.len - 7 or std.mem.indexOfAny(u8, auth[7..][0..len], "\r\n\x00") != null)
-        return error.CredentialUnavailable;
-    const token = std.mem.trim(u8, auth[7..][0..len], " \t");
-    if (token.len == 0) return error.CredentialUnavailable;
-    std.mem.copyForwards(u8, auth[7..][0..token.len], token);
-    @memcpy(auth[0..7], "Bearer ");
-    if (call.cancellation.isRequested()) return error.Cancelled;
-    const attempt = input.transport.performWithEvidence(.{
-        .url = endpoint,
-        .require_identity_encoding = true,
-        .method = if (body.len == 0) .get else .post,
-        .headers = &.{
-            .{ .name = "Content-Type", .value = "application/json" },
-            .{ .name = "Accept", .value = if (stream == null) "application/json" else "video/mp4" },
-            .{ .name = "Authorization", .value = auth[0 .. 7 + token.len], .sensitive = true },
-        },
-        .body = body,
-        .stream = stream,
-        .connect_timeout_ms = connect_timeout_ms,
-        .idle_timeout_ms = timeout_ns / std.time.ns_per_ms,
-        .source = input.source,
-    }, &call.cancellation, buffer);
-    if (body.len != 0) call.sent = attempt.evidence.send == .may_have_been_sent;
-    return attempt.outcome;
-}
-
-fn waitForPoll(call: *images.Call, interval_ns: i96) bool {
-    const end = std.Io.Timestamp.now(call.io, .awake).nanoseconds + interval_ns;
-    while (!call.cancellation.isRequested()) {
-        const now = std.Io.Timestamp.now(call.io, .awake).nanoseconds;
-        if (now >= call.deadline_ns) return false;
-        const remaining = @min(end, call.deadline_ns) - now;
-        if (remaining <= 0) return true;
-        std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromNanoseconds(@min(remaining, 50 * std.time.ns_per_ms)), .clock = .awake } }, call.io) catch return false;
-    }
-    return false;
-}
-
-pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call) Outcome {
-    const body = std.json.Stringify.valueAlloc(allocator, .{
-        .model = input.model,
-        .input = .{ .prompt = value },
-        .parameters = .{ .duration = @as(u8, 5), .resolution = "720P", .ratio = "16:9", .audio = true },
-    }, .{}) catch return .{ .failed = .capacity };
-    defer allocator.free(body);
-    const buffer = allocator.alloc(u8, max_json_bytes) catch return .{ .failed = .capacity };
-    defer {
-        std.crypto.secureZero(u8, buffer);
-        allocator.free(buffer);
-    }
-    const created = request(input, call, input.endpoint, body, buffer, null) catch |err| return .{ .failed = if (call.sent) .outcome_unknown else switch (err) {
-        error.Cancelled => .cancelled,
-        error.CredentialUnavailable => .unavailable,
-        else => .not_sent,
-    } };
-    switch (created.status) {
-        200...299 => {},
-        400, 401, 403, 404, 422, 429 => return .{ .failed = .provider_rejected },
-        else => return .{ .failed = .outcome_unknown },
-    }
-    const initial = Task.decode(allocator, created.body) catch return .{ .failed = .outcome_unknown };
-    var url_buffer: [2048 + 1 + max_id_bytes + "/content".len]u8 = undefined;
-    const query_url = std.fmt.bufPrint(&url_buffer, "{s}/{s}", .{ input.endpoint, initial.idView() }) catch unreachable;
-    var state = initial.state;
-    const poll_interval_ns = @as(i96, input.poll_interval_ms) * std.time.ns_per_ms;
-    const max_poll_backoff_ns = @as(i96, input.max_poll_backoff_ms) * std.time.ns_per_ms;
-    var interval_ns = poll_interval_ns;
-    while (state == .pending) {
-        if (!waitForPoll(call, interval_ns)) return .{ .failed = .outcome_unknown };
-        const queried = request(input, call, query_url, &.{}, buffer, null) catch |err| switch (err) {
-            error.DnsFailed, error.ConnectFailed, error.TlsFailed, error.WriteFailed, error.ReadFailed => {
-                interval_ns = @min(interval_ns * 2, max_poll_backoff_ns);
-                continue;
-            },
-            else => return .{ .failed = .outcome_unknown },
-        };
-        if (queried.status == 429 or (queried.status >= 500 and queried.status <= 599)) {
-            interval_ns = @min(interval_ns * 2, max_poll_backoff_ns);
-            continue;
-        }
-        if (queried.status != 200) return .{ .failed = .outcome_unknown };
-        const task = Task.decode(allocator, queried.body) catch return .{ .failed = .outcome_unknown };
-        if (!std.mem.eql(u8, initial.idView(), task.idView())) return .{ .failed = .outcome_unknown };
-        state = task.state;
-        interval_ns = poll_interval_ns;
-    }
-    if (state == .failed) return .{ .failed = .provider_rejected };
-    @memcpy(url_buffer[query_url.len..][0.."/content".len], "/content");
-    var download: Download = .{ .output = input.output, .cancellation = &call.cancellation };
-    // A cancellation can arrive after the output effect has published the file.
-    _ = request(input, call, url_buffer[0 .. query_url.len + "/content".len], &.{}, &.{}, .{ .context = &download, .receive_fn = Download.receive }) catch |err| {
-        if (err == error.Cancelled and download.outcome == .failed and download.outcome.failed == .download_failed)
-            return .{ .failed = .cancelled };
-    };
-    return download.outcome;
-}
-
-const Download = struct {
-    output: Output,
-    cancellation: *const http.Cancellation,
-    outcome: Outcome = .{ .failed = .download_failed },
-
-    fn receive(context: *anyopaque, content_type: ?[]const u8, length: ?u64, reader: *std.Io.Reader) void {
-        const self: *Download = @ptrCast(@alignCast(context));
-        if (self.cancellation.isRequested()) return;
-        const mime = content_type orelse {
-            self.outcome = .{ .failed = .invalid_response };
-            return;
-        };
-        const base = std.mem.trim(u8, mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len], " \t");
-        if ((!std.ascii.eqlIgnoreCase(base, "video/mp4") and !std.ascii.eqlIgnoreCase(base, "application/octet-stream")) or
-            (length != null and (length.? < 16 or length.? > max_file_bytes)))
-        {
-            self.outcome = .{ .failed = .invalid_response };
-            return;
-        }
-        const header = reader.peek(12) catch return;
-        const box_bytes = std.mem.readInt(u32, header[0..4], .big);
-        if (!std.mem.eql(u8, header[4..8], "ftyp") or box_bytes < 16 or (length != null and box_bytes > length.?)) {
-            self.outcome = .{ .failed = .invalid_response };
-            return;
-        }
-        self.outcome = self.output.commit_fn(self.output.context, reader, length, self.cancellation);
-    }
-};
-
-test "GenerateVideo hands the video over only when the user wanted the video itself" {
-    for ([_][]const u8{ "wanted the video itself", "DeliverFile", "material for another file", "charged even if", "Do not automatically submit" }) |required|
+test "GenerateVideo says the saved video is already a result and its material's file is presented" {
+    for ([_][]const u8{ "result of this turn automatically", "present that other file", "material for another file", "charged even if", "Do not automatically submit" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, description, required) != null);
+    for ([_][]const u8{ "wanted the video itself", "hand the saved file over", "DeliverFile", "deliver" }) |retired|
+        try std.testing.expect(std.mem.indexOf(u8, description, retired) == null);
     try std.testing.expect(std.mem.indexOf(u8, description, "only if the user explicitly requests") == null);
+}
+
+test "GenerateVideo takes a length and one of five shapes, and nothing else besides the prompt" {
+    const allocator = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(struct { properties: struct { aspect_ratio: struct { @"enum": []const media_job.Ratio } } }, allocator, schema, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualSlices(media_job.Ratio, std.enums.values(media_job.Ratio), parsed.value.properties.aspect_ratio.@"enum");
+    for ([_]struct { []const u8, ?u32, media_job.Ratio }{
+        .{ "{\"prompt\":\"a\"}", null, .@"16:9" },
+        .{ "{\"prompt\":\"a\",\"duration_seconds\":null,\"aspect_ratio\":null}", null, .@"16:9" },
+        .{ "{\"aspect_ratio\":\"9:16\",\"duration_seconds\":10,\"prompt\":\"a\"}", 10, .@"9:16" },
+        .{ "{\"prompt\":\"a\",\"duration_seconds\":10.0,\"aspect_ratio\":\"3:4\"}", 10, .@"3:4" },
+    }) |case| {
+        const asked = try media_job.parse(tool, allocator, case[0]);
+        defer allocator.free(asked.prompt);
+        try std.testing.expectEqualStrings("a", asked.prompt);
+        try std.testing.expectEqual(case[1], asked.seconds);
+        try std.testing.expectEqual(case[2], asked.ratio);
+    }
+    for ([_][]const u8{
+        "\"duration_seconds\":\"10\"", "\"duration_seconds\":10.5",        "\"duration_seconds\":-5",
+        "\"duration_seconds\":true",   "\"duration_seconds\":99999999999", "\"duration_seconds\":5,\"duration_seconds\":5",
+        "\"aspect_ratio\":\"21:9\"",   "\"aspect_ratio\":\"\"",            "\"aspect_ratio\":0",
+        "\"aspect_ratio\":\"0\"",      "\"aspect_ratio\":[\"16:9\"]",      "\"aspect_ratio\":\"1:1\",\"aspect_ratio\":\"1:1\"",
+        "\"duration\":5",              "\"resolution\":\"1080p\"",
+    }) |fields| {
+        errdefer std.debug.print("{s}\n", .{fields});
+        const arguments = try std.fmt.allocPrint(allocator, "{{\"prompt\":\"a\",{s}}}", .{fields});
+        defer allocator.free(arguments);
+        try std.testing.expectError(error.InvalidArguments, media_job.parse(tool, allocator, arguments));
+    }
+    // The longest prompt leaves room for both.
+    const prompt = try allocator.alloc(u8, tool.max_prompt_bytes);
+    defer allocator.free(prompt);
+    @memset(prompt, 1);
+    const longest = try std.json.Stringify.valueAlloc(allocator, .{ .prompt = prompt, .duration_seconds = 600, .aspect_ratio = "16:9" }, .{ .whitespace = .indent_4 });
+    defer allocator.free(longest);
+    const asked = try media_job.parse(tool, allocator, longest);
+    defer allocator.free(asked.prompt);
+    try std.testing.expectEqual(600, asked.seconds.?);
+}
+
+test "a length is sent as it was asked for or not at all, and one nobody asked for is 5 s or the nearest" {
+    const Case = struct { stretches: []const [2]u16, asked: ?u32, sent: error{ InvalidArguments, Unsupported }!u32 };
+    const range = &[_][2]u16{.{ 4, 15 }};
+    const fixed = &[_][2]u16{ .{ 6, 6 }, .{ 10, 10 } };
+    for ([_]Case{
+        .{ .stretches = range, .asked = null, .sent = 5 },
+        .{ .stretches = range, .asked = 4, .sent = 4 },
+        .{ .stretches = range, .asked = 15, .sent = 15 },
+        .{ .stretches = range, .asked = 3, .sent = error.Unsupported },
+        .{ .stretches = range, .asked = 16, .sent = error.Unsupported },
+        .{ .stretches = range, .asked = 0, .sent = error.Unsupported },
+        .{ .stretches = range, .asked = 1800, .sent = error.Unsupported },
+        .{ .stretches = &.{.{ 8, 12 }}, .asked = null, .sent = 8 },
+        .{ .stretches = &.{.{ 1, 3 }}, .asked = null, .sent = 3 },
+        .{ .stretches = fixed, .asked = null, .sent = 6 },
+        .{ .stretches = &.{ .{ 10, 10 }, .{ 3, 3 } }, .asked = null, .sent = 3 },
+        .{ .stretches = fixed, .asked = 10, .sent = 10 },
+        .{ .stretches = fixed, .asked = 8, .sent = error.Unsupported },
+        // The model list does not say: the gateway decides.
+        .{ .stretches = &.{}, .asked = null, .sent = 5 },
+        .{ .stretches = &.{}, .asked = 1, .sent = 1 },
+        .{ .stretches = &.{}, .asked = 600, .sent = 600 },
+        .{ .stretches = &.{}, .asked = 0, .sent = error.InvalidArguments },
+        .{ .stretches = &.{}, .asked = 601, .sent = error.InvalidArguments },
+    }) |case| {
+        var lengths: media_job.Lengths = @splat(@splat(0));
+        @memcpy(lengths[0..case.stretches.len], case.stretches);
+        try std.testing.expectEqual(case.sent, media_job.chooseLength(&lengths, case.asked));
+    }
+}
+
+test "GenerateVideo asks for the length and shape of the call, and tells of the video only what the gateway said" {
+    const Gateway = struct {
+        /// Added to the answer, which says at once that the job is done.
+        said: []const u8,
+        body: [256]u8 = undefined,
+        body_len: usize = 0,
+
+        fn perform(context: ?*anyopaque, request: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (request.stream) |stream| {
+                var reader: std.Io.Reader = .fixed("\x00\x00\x00\x18ftypisom rest of the video");
+                stream.receive_fn(stream.context, "video/mp4", null, &reader);
+                return .{ .status = 200, .body = &.{} };
+            }
+            @memcpy(self.body[0..request.body.len], request.body);
+            self.body_len = request.body.len;
+            return .{ .status = 200, .body = std.fmt.bufPrint(buffer, "{{\"task_id\":\"vid_1\",\"status\":\"completed\"{s}}}", .{self.said}) catch unreachable };
+        }
+        fn read(_: *anyopaque, out: []u8) ?usize {
+            @memcpy(out[0..13], "synthetic-key");
+            return 13;
+        }
+        fn commit(_: *anyopaque, _: *const media_job.Id, _: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
+            return .{ .saved = media_job.Receipt.init("generated-videos/a.mp4", 28) catch unreachable };
+        }
+    };
+    const plain = "{\"model\":\"fixture-video\",\"input\":{\"prompt\":\"a black screen\"},\"parameters\":{\"duration\":5,\"resolution\":\"720p\",\"ratio\":\"16:9\"}}";
+    for ([_]struct { said: []const u8, told: []const u8, seconds: ?u32 = null, ratio: media_job.Ratio = .@"16:9", body: []const u8 = plain }{
+        .{ .said = "", .told = "" },
+        .{
+            .said = ",\"seconds\":10,\"ratio\":\"9:16\"",
+            .told = "\"duration_seconds\":10,\"aspect_ratio\":\"9:16\",",
+            .seconds = 10,
+            .ratio = .@"9:16",
+            .body = "{\"model\":\"fixture-video\",\"input\":{\"prompt\":\"a black screen\"},\"parameters\":{\"duration\":10,\"resolution\":\"720p\",\"ratio\":\"9:16\"}}",
+        },
+        // It made another one.
+        .{ .said = ",\"seconds\":5.041667,\"ratio\":\"21:9\"", .told = "\"duration_seconds\":5.041667,\"aspect_ratio\":\"21:9\"," },
+        .{ .said = ",\"seconds\":5", .told = "\"duration_seconds\":5," },
+        .{ .said = ",\"ratio\":\"1:1\"", .told = "\"aspect_ratio\":\"1:1\"," },
+        .{ .said = ",\"seconds\":null,\"ratio\":\"\"", .told = "" },
+        .{ .said = ",\"seconds\":0,\"ratio\":null", .told = "" },
+        .{ .said = ",\"seconds\":\"5\",\"ratio\":169", .told = "" },
+        .{ .said = ",\"seconds\":-5,\"ratio\":\"adaptive\"", .told = "" },
+        .{ .said = ",\"seconds\":1e300,\"ratio\":\"0:9\"", .told = "" },
+        .{ .said = ",\"seconds\":1e-300,\"ratio\":\"9\"", .told = "" },
+        .{ .said = ",\"seconds\":{\"a\":1},\"ratio\":\"16:9:1\"", .told = "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.said});
+        var gateway: Gateway = .{ .said = case.said };
+        const transport: http.Transport = .{ .context = &gateway, .perform_fn = Gateway.perform };
+        const io = images.ManualClock.start(true);
+        var call: images.Call = .{
+            .cancellation = http.Cancellation.init(transport),
+            .deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + 60 * std.time.ns_per_s,
+            .io = io,
+        };
+        var evidence: media_job.DownloadEvidence = .{};
+        const outcome = media_job.perform(tool, std.testing.allocator, .{
+            .endpoint = "https://videos.example.test/v1/videos",
+            .source = "fixture-source",
+            .model = "fixture-video",
+            .credential = .{ .context = &gateway, .read_fn = Gateway.read },
+            .transport = transport,
+            .output = .{ .context = &gateway, .commit_fn = Gateway.commit },
+        }, .{ .prompt = "a black screen", .seconds = case.seconds, .ratio = case.ratio }, &call, &evidence);
+        try std.testing.expectEqualStrings(case.body, gateway.body[0..gateway.body_len]);
+        var buffer: [media_job.result_bytes]u8 = undefined;
+        var wanted: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&wanted, "{{\"status\":\"saved\",{s}\"path\":\"generated-videos/a.mp4\",\"media_type\":\"video/mp4\",\"size_bytes\":28}}", .{case.told}),
+            try media_job.result(tool, &buffer, outcome, .{ .seconds = call.seconds, .ratio = call.ratio }),
+        );
+    }
+}
+
+test "GenerateVideo names the lengths there are, and its longest results fit" {
+    var buffer: [media_job.result_bytes]u8 = undefined;
+    for ([_]struct { []const [2]u16, []const u8 }{
+        .{ &.{.{ 4, 15 }}, "4-15" },
+        .{ &.{ .{ 5, 5 }, .{ 10, 10 } }, "5, 10" },
+    }) |case| {
+        var facts: media_job.Facts = .{ .reason = .duration_unsupported };
+        @memcpy(facts.lengths[0..case[0].len], case[0]);
+        var wanted: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&wanted, "{{\"status\":\"not_sent\",\"reason\":\"duration_unsupported\",\"duration_seconds\":\"{s}\"}}", .{case[1]}),
+            try media_job.result(tool, &buffer, .{ .failed = .not_sent }, facts),
+        );
+    }
+    const full = std.math.maxInt(u16);
+    _ = try media_job.result(tool, &buffer, .{ .failed = .not_sent }, .{ .reason = .duration_unsupported, .lengths = @splat(.{ full - 1, full }) });
+    const max_path_bytes = @typeInfo(@FieldType(media_job.Receipt, "path")).array.len;
+    const path = "a" ** (max_path_bytes - tool.extension.len) ++ tool.extension;
+    _ = try media_job.result(tool, &buffer, .{ .saved = try .init(path, media_job.max_file_bytes) }, .{ .seconds = 99_999.123456789012, .ratio = .{ full, full } });
+}
+
+test "GenerateVideo submits again after a concurrency refusal and names what a refusal says" {
+    const limited = "{\"error\":{\"type\":\"concurrency_limited\",\"code\":\"concurrency_limited\",\"message\":\"该授权的并发已达上限，请稍后重试\"}}";
+    const Answer = struct { u16, []const u8 };
+    const Fixture = struct {
+        answers: []const Answer,
+        requests: usize = 0,
+        stop_after: ?usize = null,
+        call: ?*images.Call = null,
+        fn fetch(context: ?*anyopaque, value: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (value.method != .post) return error.Unexpected;
+            const status, const body = self.answers[@min(self.requests, self.answers.len - 1)];
+            self.requests += 1;
+            if (self.stop_after == self.requests) self.call.?.cancellation.request();
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = status, .body = buffer[0..body.len] };
+        }
+        fn read(_: *anyopaque, out: []u8) ?usize {
+            @memcpy(out[0..13], "synthetic-key");
+            return 13;
+        }
+        fn commit(_: *anyopaque, _: *const media_job.Id, _: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
+            @panic("no video arrives");
+        }
+    };
+    const Case = struct {
+        answers: []const Answer,
+        requests: usize,
+        failure: std.meta.Tag(media_job.Failure),
+        reason: ?images.Reason,
+        stop_after: ?usize = null,
+        deadline_ms: u32 = 10_000,
+    };
+    for ([_]Case{
+        .{ .answers = &.{ .{ 429, limited }, .{ 429, limited }, .{ 400, "{\"error\":{\"code\":\"content_policy_violation\"}}" } }, .requests = 3, .failure = .provider_rejected, .reason = .content_rejected },
+        .{ .answers = &.{.{ 402, "{\"error\":{\"code\":\"insufficient_balance\"}}" }}, .requests = 1, .failure = .outcome_unknown, .reason = .insufficient_balance },
+        .{ .answers = &.{.{ 402, "{\"error\":{\"code\":\"key_quota_exhausted\"}}" }}, .requests = 1, .failure = .outcome_unknown, .reason = .quota_exhausted },
+        .{ .answers = &.{.{ 429, "{\"error\":{\"code\":\"rate_limited\"}}" }}, .requests = 1, .failure = .provider_rejected, .reason = null },
+        .{ .answers = &.{.{ 503, limited }}, .requests = 1, .failure = .outcome_unknown, .reason = .timeout },
+        .{ .answers = &.{.{ 429, limited }}, .requests = 2, .failure = .cancelled, .reason = null, .stop_after = 2 },
+        // Sent at 0, 1, 3, 7, 15 and 25 ms; the next would be past the deadline.
+        .{ .answers = &.{.{ 429, limited }}, .requests = 6, .failure = .not_sent, .reason = .timeout, .deadline_ms = 30 },
+    }) |case| {
+        var fixture: Fixture = .{ .answers = case.answers, .stop_after = case.stop_after };
+        const transport: http.Transport = .{ .context = &fixture, .perform_fn = Fixture.fetch };
+        const input: media_job.Input = .{
+            .endpoint = "https://videos.example.test/v1/videos",
+            .source = "fixture-source",
+            .model = "fixture-video",
+            .credential = .{ .context = &fixture, .read_fn = Fixture.read },
+            .transport = transport,
+            .output = .{ .context = &fixture, .commit_fn = Fixture.commit },
+            .retry_delay_ms = 1,
+        };
+        try input.validate(tool);
+        // The waits alone move the time: how fast the machine runs the test
+        // does not decide how many requests fit before the deadline.
+        const io = images.ManualClock.start(true);
+        var call: images.Call = .{
+            .cancellation = http.Cancellation.init(transport),
+            .deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, case.deadline_ms) * std.time.ns_per_ms,
+            .io = io,
+        };
+        fixture.call = &call;
+        var evidence: media_job.DownloadEvidence = .{};
+        const outcome = media_job.perform(tool, std.testing.allocator, input, .{ .prompt = "a black screen" }, &call, &evidence);
+        try std.testing.expectEqual(case.failure, std.meta.activeTag(outcome.failed));
+        try std.testing.expectEqual(case.reason, call.reason);
+        try std.testing.expectEqual(case.requests, fixture.requests);
+        // A refusal for concurrency submitted nothing; any other answer may have.
+        try std.testing.expectEqual(case.failure != .not_sent and case.failure != .cancelled, call.sent);
+        var buffer: [media_job.result_bytes]u8 = undefined;
+        const encoded = try media_job.result(tool, &buffer, outcome, .{ .reason = call.reason });
+        try std.testing.expect(std.mem.startsWith(u8, encoded, "{\"status\":\""));
+        try std.testing.expectEqual(case.reason != null, std.mem.indexOf(u8, encoded, ",\"reason\":\"") != null);
+    }
+    var buffer: [media_job.result_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"status\":\"outcome_unknown\",\"reason\":\"insufficient_balance\"}", try media_job.result(tool, &buffer, .{ .failed = .outcome_unknown }, .{ .reason = .insufficient_balance }));
+    try std.testing.expectEqualStrings("{\"status\":\"download_failed\"}", try media_job.result(tool, &buffer, .{ .failed = .download_failed }, .{}));
+}
+
+test "a look at a finished video asks for its file 3 s after its status at the earliest, once, and a stop ends the wait" {
+    const Gateway = struct {
+        io: std.Io,
+        asked_ns: ?i96 = null,
+        /// Queries and downloads.
+        requests: [2]usize = .{ 0, 0 },
+        /// Stopped as the status is answered.
+        stop: ?*http.Cancellation = null,
+
+        fn now(self: *const @This()) i96 {
+            return std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        }
+        fn perform(context: ?*anyopaque, request: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (request.method != .get) return error.Unexpected;
+            self.requests[@intFromBool(request.stream != null)] += 1;
+            const early = if (self.asked_ns) |at| self.now() - at < 3 * std.time.ns_per_s else false;
+            self.asked_ns = self.now();
+            if (early) return .{ .status = 429, .body = &.{} };
+            if (request.stream) |stream| {
+                var reader: std.Io.Reader = .fixed("\x00\x00\x00\x18ftypisom rest of the video");
+                stream.receive_fn(stream.context, "video/mp4", null, &reader);
+                return .{ .status = 200, .body = &.{} };
+            }
+            if (self.stop) |cancellation| cancellation.request();
+            const body = "{\"id\":\"vid_1\",\"status\":\"completed\"}";
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = 200, .body = buffer[0..body.len] };
+        }
+        fn read(_: *anyopaque, out: []u8) ?usize {
+            @memcpy(out[0..13], "synthetic-key");
+            return 13;
+        }
+        fn commit(_: *anyopaque, _: *const media_job.Id, _: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
+            return .{ .saved = media_job.Receipt.init("generated-videos/a.mp4", 28) catch unreachable };
+        }
+        fn look(self: *@This(), cancellation: *http.Cancellation) !media_job.Fetched {
+            const transport: http.Transport = .{ .context = self, .perform_fn = perform };
+            return media_job.fetch(.video, std.testing.allocator, self.io, .{
+                .endpoint = "https://videos.example.test/v1/videos",
+                .source = "fixture-source",
+                .credential = .{ .context = self, .read_fn = read },
+                .transport = transport,
+                .output = .{ .context = self, .commit_fn = commit },
+            }, &try media_job.Id.init("vid_1"), cancellation);
+        }
+    };
+    // The waits alone move the time.
+    const io = images.ManualClock.start(true);
+    var cancellation: http.Cancellation = .{};
+    var gateway: Gateway = .{ .io = io };
+    try std.testing.expectEqualDeep(media_job.Fetched{ .saved = try .init("generated-videos/a.mp4", 28) }, try gateway.look(&cancellation));
+    try std.testing.expectEqual([2]usize{ 1, 1 }, gateway.requests);
+    // Asked about a moment ago: refused, and left to the next look.
+    var recent: Gateway = .{ .io = io };
+    recent.asked_ns = recent.now();
+    try std.testing.expectEqualDeep(media_job.Fetched{ .later = .{ .http_status = 429 } }, try recent.look(&cancellation));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, recent.requests);
+    var stopped: Gateway = .{ .io = io, .stop = &cancellation };
+    try std.testing.expectEqualDeep(media_job.Fetched{ .later = null }, try stopped.look(&cancellation));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, stopped.requests);
 }

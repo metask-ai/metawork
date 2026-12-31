@@ -2,7 +2,7 @@
 
 > 状态：Foundation `fs` 族的承诺、不承诺、失败分类、崩溃后状态与平台依据的 source of truth
 
-`fs` 族只补 std 没有、或者不能跨平台保证的文件系统能力。std 已经能完整做到的读写、列目录、取文件信息和一般的打开，不再包一层。Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 owner 见[工程结构与所有权](project-structure.md)。
+`fs` 族只补 std 没有、或者不能跨平台保证的文件系统能力。std 已经能完整做到的读写、列目录、取文件信息和一般的打开，不再包一层。Foundation 的定位与依赖规则见[高层架构](architecture.md#8-源码放在哪里)。
 
 ## 1. 范围与原则
 
@@ -12,14 +12,14 @@
 - **平台或卷不支持时明确失败。** 不退回普通改名、硬链接、复制或普通 `fsync`。
 - **防范对象。** 防崩溃，防目录里的外来条目：链接、同名的目录或文件、别的程序留下的文件。不防同一用户的恶意竞争。
 - **不保证的范围。** 网络文件系统，以及 FAT、exFAT 等非日志文件系统。
-- **政策归调用方。** 文件格式、解码、何时隔离、隔离文件名和界面提示归各存储 owner；本族不生成隔离名，也不认识任何存储的格式。
+- **政策归调用方。** 文件格式、解码、隔离文件名和界面提示归各存储 owner，何时隔离以[数据存储规范](data-storage.md)为准；本族不生成隔离名，也不认识任何存储的格式。
 
 ## 2. Owner 与模块边界
 
 - **合同成员 `metawork_fs_contract`**（`src/foundation/fs/contract.zig`）定义名字与前缀规则、临时文件名、`Error` 与它的数据投影 `Cause`、全为枚举的失败事实 `Diagnostic`，以及 `Files` 端口。它是纯合同，任何 owner 都可消费。`Staged` 等类型带有句柄字段，句柄始终归调用方；合同模块本身不持有任何状态或句柄。
 - **引擎成员 `metawork_fs_engine`**（`src/foundation/fs/engine.zig`）实现 `Files` 端口。平台代码只在同目录的 `windows.zig`、`macos.zig` 中，其他目标在编译期拒绝。只有 Application 组合它。
-- **Application** 创建唯一的引擎实例，为每个使用方分配客户端编号，并把 `files(client)` 返回的端口注入使用方。引擎在 `src/app.zig` 的启动路径上、各存储打开之前建立，退出时先 `close` 再 `deinit`；它由构建单独组合，没有步骤边界的故障点（`build.zig` 的 `app_fs_engine`）。客户端编号表是 `src/app/fs_clients.zig`，编号不复用；使用方依次是用户设置（`settings`）、Composer 草稿（`drafts`）、正式版身份迁移（`identity_migration`，只在正式版构建里使用，见[过渡兼容](transition-compatibility.md#正式版身份迁移)）、内置 Office 资源发布（`office_resources`）和 MCP 配置隔离（`mcp_quarantine`）。后两者各用一次 `move(.exclusive)`：目标已被占用时两边都不动，不退回普通 rename、硬链接或复制。
-- **业务 owner** 只经注入的端口调用，自己决定格式、恢复与隔离政策。
+- **Application** 创建唯一的引擎实例，为每个使用方分配客户端编号，并把 `files(client)` 返回的端口注入使用方。引擎在 `src/app.zig` 的启动路径上、各存储打开之前建立，退出时先 `close` 再 `deinit`；它由构建单独组合，没有步骤边界的故障点（`build.zig` 的 `app_fs_engine`）。客户端编号表是 `src/app/fs_clients.zig`，编号不复用；使用方依次是 Composer 草稿（`drafts`）、正式版身份迁移（`identity_migration`，只在正式版构建里使用，见[过渡兼容](transition-compatibility.md#正式版身份迁移)）、记忆存储（`memory`）、所有用户配置（`config_files`）和消息缓存的目录（`message_cache`）；编号 0、3、4、6、7 原属用户设置、已退役的内置 Office 资源发布、MCP 配置隔离、本地网页的端口登记和 0.3.11 的成果副本，不复用。用户配置都经 `src/product/config_file.zig` 读写：写用 `replace`，坏文件用一次 `move(.exclusive)` 改名另存，目标已被占用时两边都不动，不退回普通 rename、硬链接或复制。
+- **业务 owner** 只经注入的端口调用，按[数据存储规范](data-storage.md)处理自己的格式、恢复与隔离。
 
 ## 3. 名字
 
@@ -64,7 +64,9 @@
 
 「不变」都不含清理不掉的临时文件，它们由清扫收口（§6.8）。
 
-每个操作可以带一个 `?*Diagnostic` 出参，失败时填写操作、停下的步骤、`Cause` 与 `Change`（`unchanged` 或 `unknown`）。四个字段都是枚举，结构上带不了路径、名字或内容。`Error` 与 `Cause` 一一对应。
+每个操作可以带一个 `?*Diagnostic` 出参，失败时填写操作、停下的步骤、那一步自己的 `Cause` 与 `Change`（`unchanged` 或 `unknown`）。四个字段都是枚举，结构上带不了路径、名字或内容。`Error` 与 `Cause` 两个类型一一对应。
+
+改动已经发生之后某一步失败时，返回的错误是 `OutcomeUnknown`，`Change` 是 `unknown`，`Cause` 仍是那一步的原因，例如刷新父目录时目录被别的句柄占着是 `in_use`。调用方由此知道改动之后为什么没能落盘。改动调用本身说不清结果时，`Cause` 也是 `outcome_unknown`。
 
 改动命名空间之前收到取消，报 `Cancelled` 并清理；改动之后不再接受取消，落盘那一步一定走完。
 
@@ -76,6 +78,8 @@
 | macOS（APFS） | `fcntl(F_FULLFSYNC)` | 完成后对涉及的父目录 `F_FULLFSYNC` | 完成后对父目录 `F_FULLFSYNC` |
 
 刷新父目录时，Windows 以空名字相对原句柄重开同一个目录，取得 `FILE_ADD_FILE` 与 `FILE_ADD_SUBDIRECTORY` 权限后调用 `NtFlushBuffersFile`。
+
+调用方长期持有的目录句柄，不拿来列这个目录；要列目录时另开一个句柄，用完立即关闭。在 Windows 上见过这样的情况：通过长期持有的句柄列过的目录，在这个句柄关闭之前，拒绝一切带添加条目或删除权限的打开，刷新父目录因此报 `InUse`。原因没有查明，在普通进程里也复现不出来。
 
 依据：
 
@@ -103,6 +107,7 @@
 - 读者只会看到完整的旧内容或完整的新内容；成功返回时内容与目录项都已按 §5 落盘。
 - 崩溃后：目标是完整的旧内容或完整的新内容，不会缺失或只有一半；可能多出一个临时文件。
 - Windows 用 `FileRenameInformationEx`（`REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`），不支持时退回 `FileRenameInformation`，两者都保留原子与写穿。改名缓冲区的长度不短于 C 结构体对齐后的大小，否则 NTFS 报 `INFO_LENGTH_MISMATCH`。
+- Windows 上源与目标在同一个目录句柄下时，改名不带 `RootDirectory`，这是 `FILE_RENAME_INFORMATION` 写明的同目录改名写法。带 `RootDirectory` 时，系统先以添加条目的权限另开目标目录，只共享读写；目录上另有句柄带删除权限，或不共享写，改名都会报 `SHARING_VIOLATION`（`InUse`）。不带它就不另开目录，前一种句柄不再挡改名；后一种句柄仍会让之后刷新父目录失败：改名已生效，报 `OutcomeUnknown`，`Cause` 是 `in_use`。
 
 ### 6.2 `create` 与 `move(.exclusive)`：独占
 
@@ -164,7 +169,7 @@
 - `init(io)` 不分配内存、不起线程、不做 I/O；`io` 只给引擎自己的等待用，各操作用调用方传入的 `Io`。
 - 各操作在调用方线程上同步执行，可以并发调用。
 - `close(deadline)` 之后新调用报 `Closed`，并在截止时间内等在途调用离开；没排空时返回 false，引擎留到进程退出。之后才 `deinit`：它对仍持有的锁先显式解锁，再关闭锁文件。
-- `stats()` 按客户端编号给出每种操作的调用次数、每种操作 × 每种 `Cause` 的失败次数、清扫计数与最近一次失败事实，另给引擎级的 Windows 改名退回次数和当前持有的锁数；Application 在 `deinit` 前记下锁数，就知道有多少把锁是由引擎回收的。编号由 Application 分配，Foundation 不出现业务名字。
+- `stats()` 按客户端编号给出每种操作的调用次数、每种操作 × 每种 `Cause` 的失败次数（按 `Diagnostic` 的 `Cause` 计）、清扫计数与最近一次失败事实，另给引擎级的 Windows 改名退回次数和当前持有的锁数；Application 在 `deinit` 前记下锁数，就知道有多少把锁是由引擎回收的。编号由 Application 分配，Foundation 不出现业务名字。
 - 平台能力不缓存：同一进程里不同卷可以不同，每次当场判断。
 
 ## 8. 平台范围
@@ -181,11 +186,13 @@
 
 `zig build test-foundation-fs` 在 Windows 与 macOS 上运行：
 
-- 在每个步骤边界注入失败，核对错误类别、`Change` 与清理；在每个边界拍下目录快照作为断电时的磁盘，清扫后核对目标是完整的旧内容或新内容；
+- 在每个步骤边界注入失败，核对错误类别、`Cause`、`Change` 与清理；在每个边界拍下目录快照作为断电时的磁盘，清扫后核对目标是完整的旧内容或新内容；
 - 独占发布与独占改名在目标为文件、空目录、非空目录、链接时都报 `AlreadyExists` 且两边不动；两个线程同时独占改名到同一名字恰有一个成功；
 - 清扫只删除完全符合格式的普通文件；
 - 打开不跟随链接，句柄类型核对；
 - 名字校验的各条边界；
+- Windows 上目录另有一个带删除权限的句柄时，同目录的 `create`、`replace`、`move` 与 `remove` 照常完成，独占仍报 `AlreadyExists`；
+- Windows 上目录另有一个不共享写的句柄时，`replace` 与 `remove` 的改动照常生效，刷新父目录失败，报 `OutcomeUnknown`，`Diagnostic` 的 `Cause` 是 `in_use`；
 - Windows 上改名所用句柄的模式含 `FILE_WRITE_THROUGH`，目录句柄可以刷新；macOS 上 `F_FULLFSYNC` 接受文件与目录描述符；
 - 同一引擎重复加锁报 `HeldByThisProcess`，同一进程里的另一个引擎报 `Busy`，锁文件是链接或目录时报 `WrongKind`，`deinit` 回收仍持有的锁；
 - 跨进程（`tests/foundation/fs_process_test.zig` 与辅助程序 `tests/support/fs_fixture.zig`）：锁在两个进程之间互斥；持锁进程被强制结束后锁被释放，并测出释放时间（§6.9）；持锁期间启动的子进程不会让锁在父进程解锁后继续有效；辅助程序在 `replace`、`create`、`commit`、`move`、`remove`、`ensureDir` 的每个步骤边界停住并被强制结束，之后磁盘上恰是 §6 写的状态，最多多一个临时文件，清扫后不剩。

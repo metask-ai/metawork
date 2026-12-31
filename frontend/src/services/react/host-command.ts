@@ -8,7 +8,7 @@ import {
 } from "./runtime.ts";
 
 /**
- * The commands other features must see in flight (plan §6, D4): a closed
+ * The commands other features must see in flight: a closed
  * list, so what blocks another feature is named here, where review sees it.
  * Everything else a feature keeps to itself, in `pending`.
  */
@@ -21,7 +21,7 @@ export type HostCommandKey =
 
 /**
  * The feedback store's types, registered by the app layer that wires the
- * command bar port (TanStack's `Register` pattern). services/react imports
+ * feedback port (TanStack's `Register` pattern). services/react imports
  * no store, so app/provider.tsx declares them:
  *
  *     declare module "../services/react/host-command.ts" {
@@ -40,7 +40,7 @@ export type HostFeedbackAudience = Registered<"audience">;
 export type HostFeedbackStatus = Registered<"status">;
 
 /**
- * The command bar, as the app layer hands it to HostProvider. `begin` shows
+ * The feedback port, as the app layer hands it to HostProvider. `begin` shows
  * an operation pending and returns how to show its result; the diagnostic
  * of that result shows only while the security epoch is still the one given.
  */
@@ -93,10 +93,10 @@ export type HostCommandOutcome<T> =
   | { kind: "unavailable" };
 
 export type HostCommandCall<T> = {
-  /** Enters the shared registry while in flight (plan §6). */
+  /** Enters the shared registry while in flight. */
   key?: HostCommandKey;
   /**
-   * Command bar feedback: shown pending from the start, and settled with
+   * Its feedback: shown pending from the start, and settled with
    * what `settle` returns for a result. A stale outcome is not settled: the
    * generation change already reset the feedback. Busy and unavailable never
    * begin.
@@ -187,12 +187,12 @@ async function outcomeOf<T>(
 }
 
 /**
- * Runs Host commands for a UI, owning what every one of them needs
- * (plan §5.3): the continuation after an await belongs to the generation it
+ * Runs Host commands for a UI, owning what every one of them needs: the
+ * continuation after an await belongs to the generation it
  * began in (and, `fence: "securityEpoch"`, its security epoch), and an
  * older one's result never reaches the caller (`stale`); in-flight state is
  * counted by that fence, so a new generation starts with none; the
- * committed view is awaited in the same generation; command bar
+ * committed view is awaited in the same generation; its
  * feedback begins and settles in pairs. It does not retry and passes the
  * Host's rejection on as `failed`.
  *
@@ -283,4 +283,21 @@ export function useHostCommand<T>(
 export function useHostCommandPending(key: HostCommandKey): boolean {
   const { generation, securityEpoch } = useHostSession();
   return isPending(useHostPendingEntries(), generation, key, securityEpoch);
+}
+
+/**
+ * The same observation for a view that asks about keys it chooses as it
+ * renders, many of one kind: a list of Tasks, each `task:<id>` (TanStack's
+ * `useMutationState` filtered by a mutation key). The test answers for a
+ * key what useHostCommandPending answers for it, and a new test comes
+ * whenever what is in flight, the generation or the security epoch
+ * changes, so its observer renders then.
+ */
+export function useHostCommandsPending(): (key: HostCommandKey) => boolean {
+  const { generation, securityEpoch } = useHostSession();
+  const entries = useHostPendingEntries();
+  return useCallback(
+    (key: HostCommandKey) => isPending(entries, generation, key, securityEpoch),
+    [entries, generation, securityEpoch],
+  );
 }

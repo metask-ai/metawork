@@ -67,7 +67,9 @@ pub fn decodeCoreEvent(
 /// Run. Diagnostic `diag_*` observations stay closed.
 pub const callback_flags: u64 = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
 
-/// What the Session does with an extended observation it opened.
+/// What the Session does with an extended observation it opened, or with a
+/// `notification`. That one is behind no flag: Core sends it, for one, when a
+/// compaction inside a Run could not write its summary.
 pub const ExtendedObservation = enum {
     /// Recorded on the Run, never queued for Product.
     environment_fault,
@@ -91,6 +93,15 @@ pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
             .session_lifecycle,
             .agent_lifecycle,
             .tasks_changed,
+            // MetaWork reads a shared session's title from its saved copy.
+            .session_title_updated,
+            // Words for a person beside what other events already say: Core
+            // sends one when it compacts by itself without a summary, which
+            // `auto_compact` reports. No flag closes it.
+            .notification,
+            // Once a Session had a goal, every Run in it reports the goal's
+            // usage as it ends. Product counts rounds, not usage.
+            .goal_updated,
             => .dropped,
             else => null,
         },
@@ -137,7 +148,6 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
     return switch (event) {
         .unknown => |unknown| validUtf8(&.{ unknown.tag, unknown.payload_json }),
         .known => |known| switch (known) {
-            .notification,
             .diag_turn_begin,
             .diag_turn_end,
             .diag_model_request,
@@ -149,9 +159,15 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .diag_cache_break,
             .diag_continuation,
             .diag_run_end,
-            .goal_updated,
+            // Opened only by the teamwork preview, which RuntimeConfigV1.preview
+            // leaves off.
+            .teamwork_snapshot,
+            .teamwork_event,
+            // Names the `request_overrides` a route leaves out, which MetaWork
+            // never sets.
+            .request_overrides_unsent,
             => false,
-            // Opened by `callback_flags` and discarded unread.
+            // Opened by `callback_flags`, or behind no flag, and discarded unread.
             .stream_begin,
             .set_current_tool,
             .clear_current_tool,
@@ -163,6 +179,9 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .session_lifecycle,
             .agent_lifecycle,
             .tasks_changed,
+            .session_title_updated,
+            .notification,
+            .goal_updated,
             => true,
             .environment_fault => |fault| validUtf8(&.{ fault.tool, fault.code, fault.detail }),
             .input_adopted => true,
@@ -261,10 +280,12 @@ fn uiRequestTextValid(request: sdk.UiRequest) bool {
             permission.tool_call_id,
             permission.tool.name,
             permission.tool.binding,
+            permission.tool.server orelse "",
             permission.canonical_arguments_digest,
             permission.arguments_json,
             if (permission.candidate) |candidate| candidate.rule_id else "",
             if (permission.candidate) |candidate| candidate.target orelse "" else "",
+            permission.reason orelse "",
         }),
     };
 }
@@ -360,10 +381,49 @@ test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
     );
 }
 
-test "AgentCore unopened Goal and diagnostic callback events are refused" {
+test "a permission request carries the MCP server and the reason AgentCore names" {
+    const allocator = std.testing.allocator;
+    const Request = struct {
+        fn alloc(tool: []const u8, tail: []const u8) ![]u8 {
+            return std.fmt.allocPrint(
+                allocator,
+                "{{\"type\":\"permission\",\"request_id\":\"{s}\",\"session_id\":\"{s}\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{{{s}}},\"canonical_arguments_digest\":\"{s}\",\"policy_generation\":1,\"arguments_json\":\"{{}}\",\"hard_to_undo\":true,\"responses\":[\"deny_once\",\"allow_once\"],\"candidate\":null{s}}}",
+                .{ "1" ** 64, "0" ** 23 ++ "1", tool, "2" ** 64, tail },
+            );
+        }
+    };
+    const mcp_tool = "\"namespace\":\"mcp\",\"name\":\"echo\",\"binding\":\"" ++ "3" ** 64 ++ "\",\"server\":";
+    const bash_tool = "\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"" ++ "0" ** 64 ++ "\"";
+    const mcp_json = try Request.alloc(mcp_tool ++ "\"docs\"", "");
+    defer allocator.free(mcp_json);
+    var mcp = try decodePermissionRequest(allocator, mcp_json);
+    defer mcp.deinit();
+    try std.testing.expectEqualStrings("docs", mcp.value().tool.server.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), mcp.value().reason);
+
+    const bash_json = try Request.alloc(bash_tool, ",\"reason\":\"credential_to_file\"");
+    defer allocator.free(bash_json);
+    var bash = try decodePermissionRequest(allocator, bash_json);
+    defer bash.deinit();
+    try std.testing.expectEqualStrings("credential_to_file", bash.value().reason.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), bash.value().tool.server);
+
+    for ([_][2][]const u8{
+        .{ mcp_tool ++ "[203]", "" },
+        .{ bash_tool, ",\"reason\":[203]" },
+    }) |parts| {
+        const invalid = try Request.alloc(parts[0], parts[1]);
+        defer allocator.free(invalid);
+        try std.testing.expectError(error.InvalidPayload, decodePermissionRequest(allocator, invalid));
+    }
+}
+
+test "AgentCore unopened teamwork and diagnostic callback events are refused" {
     for ([_][]const u8{
-        "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
         "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
+        "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
+        "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
+        "{\"request_overrides_unsent\":{\"fields\":[\"temperature\"],\"protocol\":\"anthropic_messages\",\"message\":\"left out\"}}",
     }) |encoded| try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(std.testing.allocator, encoded));
 }
 
@@ -381,6 +441,9 @@ test "opened extended observations decode and say how the Session treats them" {
         "{\"ui_request_pending\":{\"tool_use_id\":\"tu_3\",\"request_json\":\"{}\"}}",
         "{\"ui_request_resolved\":null}",
         "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tool-1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"permission_chain\",\"allowed\":true}}",
+        "{\"notification\":{\"message\":\"Older messages were dropped from the model's context without a summary.\"}}",
+        "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Fix it\",\"display_label\":\"Fix it\",\"title_source\":\"auto\"}}",
+        "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
     }) |encoded| {
         var parsed = try decodeCoreEvent(std.testing.allocator, encoded);
         defer parsed.deinit();

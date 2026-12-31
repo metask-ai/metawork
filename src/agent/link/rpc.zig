@@ -25,8 +25,9 @@
 //!   * `response` -- `[u16 status]` then, when the status is zero, the
 //!     method's response. Any other status is the error's registered number.
 //!   * `event`    -- an `Event`, from the execution half.
-//!   * `control`  -- a `Control`: credit and pings from the UI half, pongs and
-//!     cancellations from the execution half.
+//!   * `control`  -- a `Control`: credit and pings from the UI half; pongs,
+//!     cancellations and a last word on a resource failure from the
+//!     execution half.
 
 const std = @import("std");
 const contract = @import("agent_contract");
@@ -38,10 +39,12 @@ const error_code = @import("error_code.zig");
 
 const port = contract.port;
 const surface = contract.surface;
+const shared_access = contract.shared_access;
 const control = contract.control;
 const mcp_catalog = contract.mcp.catalog;
 const mcp_runtime = contract.mcp.runtime;
 const mcp_connector = contract.mcp.connector;
+const saved_change = contract.saved_change;
 
 pub const Method = enum(u16) {
     create_session = 1,
@@ -97,6 +100,35 @@ pub const Method = enum(u16) {
     /// Ends the pending UI request's wait without an answer: AgentCore
     /// then denies the step as one nobody could ask about.
     release_ui_unanswered = 47,
+    /// The Host's result for a Run's ManageScheduledTasks call, which waits
+    /// in the execution half until it comes. Since revision 19.
+    answer_scheduled_tasks = 48,
+    /// The Host's result for a Run's ManageMemory call, which waits in the
+    /// execution half until it comes. Since revision 21.
+    answer_memory = 49,
+    /// Ends the pending UI request's wait as cancelled while the Run goes
+    /// on: AgentCore then reports the step as not run and not declined.
+    /// Since revision 25.
+    cancel_ui_request = 50,
+    /// Opens a saved Session for changes once what is on disk was shown.
+    confirm_synced = 85,
+    /// Where the turns of a saved Session's Conversation begin.
+    saved_turns = 86,
+    /// Changes to a saved Session, which name it by where it is saved: it
+    /// need not be open here.
+    shared_rename = 110,
+    shared_set_archived = 111,
+    shared_delete = 112,
+    /// Whether somebody waits for each of these idle shared Sessions.
+    shared_poll_handoff = 95,
+    /// Declines a request for a shared Session, prepares to let go of it, or
+    /// takes that back.
+    shared_answer_handoff = 96,
+    /// Who has saved Sessions this process may not hold, what one of them
+    /// says, and asking its holder to let go. The Runtime's.
+    shared_occupancy = 100,
+    shared_read_messages = 101,
+    shared_request_handoff = 102,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -105,12 +137,19 @@ pub const Method = enum(u16) {
             .restore_session,
             .request_run_termination,
             .restore_admission,
+            .shared_poll_handoff,
             .activate_mcp,
             .create_mcp_admission_selection,
             .apply_mcp_configuration,
             .probe_mcp,
             .query_skill_catalog,
             .release_skill_catalog,
+            .shared_rename,
+            .shared_set_archived,
+            .shared_delete,
+            .shared_occupancy,
+            .shared_read_messages,
+            .shared_request_handoff,
             => false,
             else => true,
         };
@@ -135,26 +174,49 @@ pub const Callback = enum(u16) {
     /// The execution half no longer reaches the server through this
     /// transport. Names the transport.
     mcp_release = 5,
-    /// A Run's MCP installation request, for the Host to carry out. Names
-    /// the Session whose Run made it.
-    mcp_install_put = 6,
-    mcp_install_wake = 7,
-    /// A Run's file delivery, image and video effects, which stay with the
+    /// A Run's ManageMcp call: an add or a remove for the Host to carry
+    /// out, or a list for it to answer. Names the Session whose Run made it.
+    /// Named mcp_install_put, and carried only an installation, until
+    /// revision 17.
+    mcp_manage = 6,
+    /// Named mcp_install_wake until revision 17.
+    mcp_manage_wake = 7,
+    /// A Run's file delivery and media generation effects, which stay with the
     /// Host. Each names the Session and carries the Run.
     delivery_inspect = 8,
     media_credential_read = 9,
     media_perform = 10,
     image_commit = 11,
-    video_commit = 12,
+    /// The file a gateway job made, or no file once the job ended without
+    /// one. Named video_commit, and carried only a video, until revision 24;
+    /// names the job since revision 31.
+    media_job_commit = 12,
     vision_read = 13,
     office_read = 14,
     /// AgentCore retired a connection on this transport after a FATAL
     /// exchange; only a catalog refresh opens a replacement. Names the
     /// transport.
     mcp_connection_lost = 15,
+    /// A Run's LoadPythonRuntime: the managed Python's state the Run
+    /// started with. Names the Session and carries the Run.
+    python_runtime = 16,
+    /// A Run's ManageScheduledTasks call, for the Host's main thread to
+    /// answer with `answer_scheduled_tasks`. Names the Session and carries
+    /// the Run. Since revision 19.
+    scheduled_tasks = 17,
+    /// A Run's ManageMemory call, for the Host's main thread to answer with
+    /// `answer_memory`. Names the Session and carries the Run. Since
+    /// revision 21.
+    memory = 18,
+    /// A picture a Run's GenerateImage call names, as `vision_read` answers
+    /// one. Since revision 30.
+    image_read = 19,
 };
 
-pub const MediaTool = enum { image, video, vision };
+pub const MediaTool = enum { image, video, audio, vision };
+
+/// The tools whose generation the gateway runs as a job.
+pub const MediaJobTool = contract.MediaJobKind;
 
 /// A Run's image generation binding, but its effects: the transport, the
 /// credential reader and the output stay with the Host and are called back.
@@ -172,10 +234,14 @@ pub const VisionRun = struct {
     can_disable_reasoning: bool,
 };
 
-pub const VideoRun = struct {
+/// A Run's binding of one such tool, but its effects, as an `ImageRun`'s.
+/// The Host reads its credential for each request.
+pub const MediaJobRun = struct {
     endpoint: []const u8,
     source: []const u8,
     model: []const u8,
+    /// Since revision 33.
+    lengths: contract.media_job.Lengths,
 };
 
 pub const HttpRequest = struct {
@@ -225,10 +291,55 @@ pub const HttpOutcome = struct {
     },
 };
 
-/// That a Run may ask the Host to install an MCP server, for this Task. The
-/// capability itself stays with the UI half.
-pub const McpInstallation = struct {
+/// That a Run may ask the Host to add, list or remove MCP servers, for this
+/// Task. The capability itself stays with the UI half.
+pub const McpManage = struct {
     task_id: u64,
+};
+
+/// That a Run may ask the Host about scheduled tasks, for this Task. Only
+/// Runs someone is there to answer carry it. The capability itself stays
+/// with the UI half.
+pub const ScheduledTasks = struct {
+    task_id: u64,
+};
+
+/// That a Run may use memory, for this Task: an interactive Run with memory
+/// on. The capability itself stays with the UI half.
+pub const Memory = struct {
+    task_id: u64,
+};
+
+/// One ManageMemory call as it crosses to the UI half.
+pub const MemoryCall = struct {
+    task_id: u64,
+    run_id: u64,
+    generation: u64,
+    request_id: u64,
+    arguments: []const u8,
+};
+
+/// One ManageScheduledTasks call as it crosses to the UI half.
+pub const ScheduledTasksCall = struct {
+    task_id: u64,
+    run_id: u64,
+    generation: u64,
+    request_id: u64,
+    arguments: []const u8,
+};
+
+/// One ManageMcp call as it crosses to the UI half.
+pub const McpManageCall = union(enum) {
+    add: struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
+    remove: struct { task_id: u64, run_id: u64, generation: u64, name: []const u8 },
+    list: Empty,
+};
+
+/// The UI half's answer: whether it took an add or a remove on, or its
+/// current list (null when it has none).
+pub const McpManageReply = union(enum) {
+    answer: contract.McpManageAnswer,
+    list: ?[]const u8,
 };
 
 /// One MCP member as the execution half stands in for it: the transport the
@@ -298,6 +409,33 @@ pub const Control = union(enum) {
     /// Execution half to UI half: the callback under this correlation is no
     /// longer wanted. Its answer still comes.
     cancel: u64,
+    /// Execution half to UI half, as the last frame it sends: it is ending
+    /// because memory or a thread could not be had. Encoded and sent without
+    /// allocating, and lost if it does not leave before the process ends.
+    /// Since revision 22.
+    resource_failure: ResourceFailure,
+    /// Execution half to UI half, as the last frame it sends: it will not run
+    /// as it was started, and the next one started the same way would not
+    /// either. Since revision 24.
+    start_refused: StartRefusal,
+};
+
+/// Why an execution process will not run as it was started.
+pub const StartRefusal = enum(u8) {
+    /// The arguments for the shared sessions do not belong together.
+    shared_sessions_arguments,
+    /// The shared sessions directory no longer leads where the window saw it
+    /// lead, so what closes it to the model would close another place.
+    shared_sessions_moved,
+    /// AgentCore would not get every rule that closes the directory.
+    shared_sessions_unprotected,
+};
+
+/// The machine's commit headroom when the execution half failed, in bytes;
+/// both null where it had no reading.
+pub const ResourceFailure = struct {
+    available_bytes: ?u64,
+    limit_bytes: ?u64,
 };
 
 pub const SessionRoute = struct {
@@ -311,6 +449,8 @@ pub const SessionRestoreRoute = struct {
     report: checkpoint_restore.Report,
 };
 
+const Expected = @FieldType(surface.SessionRestoreOptions, "expectation");
+
 pub const RestoreExpectation = struct {
     revoke_session_grants: bool = false,
     logical_session_id: []const u8,
@@ -318,6 +458,21 @@ pub const RestoreExpectation = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    told: ?checkpoint.OperationIds,
+    message_count: ?u64,
+
+    /// Every field, named by nobody: one more is one the compiler asks for.
+    pub fn from(value: Expected) RestoreExpectation {
+        var wire: RestoreExpectation = undefined;
+        inline for (@typeInfo(Expected).@"struct".fields) |field| @field(wire, field.name) = @field(value, field.name);
+        return wire;
+    }
+
+    pub fn into(self: RestoreExpectation) Expected {
+        var value: Expected = undefined;
+        inline for (@typeInfo(RestoreExpectation).@"struct".fields) |field| @field(value, field.name) = @field(self, field.name);
+        return value;
+    }
 };
 
 /// What a restore reads from, carried whole.
@@ -365,11 +520,9 @@ pub const Event = struct {
     run_id: u64,
     encoded_bytes: u64,
     json: []const u8,
-    /// What a media tool wrote or a delivery verified, which the Agent
+    /// What a file tool's call made outputs of the Run, which the Agent
     /// attaches to the event, never read from the event's JSON.
-    generated_image_path: ?[]const u8,
-    generated_video_path: ?[]const u8,
-    delivered_file: ?contract.FileDeliveryReceipt,
+    output_receipts: []const contract.OutputReceipt,
 };
 
 /// How much the caller has ever made room for, as running totals.
@@ -412,14 +565,17 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_open => struct { purpose: mcp_connector.Purpose, era: mcp_connector.Era, timeout_ms: u32 },
         .mcp_request => struct { bytes: []const u8, timeout_ms: u32, tool: bool },
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
-        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => Empty,
-        .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
+        .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => Empty,
+        .mcp_manage => McpManageCall,
+        .scheduled_tasks => ScheduledTasksCall,
+        .memory => MemoryCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
-        .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
+        .python_runtime => struct { run_id: u64 },
+        .vision_read, .image_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
         .image_commit => struct { run_id: u64, bytes: []const u8, format: contract.image_generation.Format },
-        .video_commit => struct { run_id: u64, bytes: []const u8, length: ?u64 },
+        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64 },
     };
 }
 
@@ -428,15 +584,18 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_open => McpOpened,
         .mcp_request => McpExchanged,
         .mcp_notify => ?mcp_connector.Failure,
-        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => void,
-        .mcp_install_put => contract.McpInstallationResult,
+        .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => void,
+        .mcp_manage => McpManageReply,
+        .scheduled_tasks => contract.scheduled_tasks.Submitted,
+        .memory => contract.manage_memory.Submitted,
         .office_read => contract.read_office.Outcome,
-        .vision_read => contract.view_image.Read,
+        .python_runtime => ?contract.load_python_runtime.Outcome,
+        .vision_read, .image_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
         .media_perform => HttpOutcome,
         .image_commit => contract.image_generation.OutputResult,
-        .video_commit => contract.generate_video.Outcome,
+        .media_job_commit => contract.MediaJobOutcome,
     };
 }
 
@@ -455,19 +614,28 @@ fn MethodRequest(comptime method: Method) type {
         => Empty,
         .request_run_termination => struct { session_id: u64, run_id: u64, signal: control.TerminationSignal },
         .restore_admission => struct { releasing_route_id: ?u64 },
+        .shared_poll_handoff => struct { route_ids: []const u64 },
+        .shared_answer_handoff => struct { answer: contract.handoff.Answer },
         .close => struct { interruption: control.ExternalInterruption },
         .set_model => struct { model: []const u8 },
         .set_reasoning_effort => struct { effort: ?surface.ReasoningEffort },
         .update_permission_mode => struct { expected: control.PermissionMode, target: control.PermissionMode },
-        .rewind_to_user_message => struct { position: u64 },
+        // The Run that is prepared and begins next, or zero for an idle Session.
+        .rewind_to_user_message => struct { position: u64, prepared_run_id: u64 },
+        .confirm_synced => struct { content_id: []const u8 },
+        .saved_turns => struct { session_id: []const u8, from: u64 },
         .set_instructions => surface.Instructions,
         .update_credential => struct { credential: []const u8 },
         .request_termination => struct { run_id: u64, signal: control.TerminationSignal },
         .prepare_run => struct {
             input: surface.RunInput,
-            mcp_installation: ?McpInstallation,
+            mcp_manage: ?McpManage,
+            scheduled_tasks: ?ScheduledTasks = null,
+            memory: ?Memory = null,
             image: ?ImageRun,
-            video: ?VideoRun,
+            video: ?MediaJobRun,
+            /// Since revision 24.
+            audio: ?MediaJobRun = null,
             delivery: bool,
             vision: ?VisionRun = null,
             office: bool = false,
@@ -476,7 +644,8 @@ fn MethodRequest(comptime method: Method) type {
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },
         .request_compact_cancellation => struct { operation_id: u64, interruption: control.ExternalInterruption },
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
-        .release_ui_unanswered => struct { run_id: u64, request_id: u64 },
+        .release_ui_unanswered, .cancel_ui_request => struct { run_id: u64, request_id: u64 },
+        .answer_scheduled_tasks, .answer_memory => struct { run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8 },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
         .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
@@ -490,8 +659,14 @@ fn MethodRequest(comptime method: Method) type {
         .apply_mcp_configuration, .probe_mcp => McpMembership,
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
+        .shared_occupancy => shared_access.LookRequest,
+        .shared_read_messages => shared_access.ReadRequest,
+        .shared_request_handoff => shared_access.HandoffRequest,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
         .update_mcp_selection => struct { selection: ?mcp_catalog.SelectionWire },
+        .shared_rename => struct { target: saved_change.Target, rename: saved_change.Rename },
+        .shared_set_archived => struct { target: saved_change.Target, archived: bool },
+        .shared_delete => struct { target: saved_change.Target, expected: saved_change.Version },
     };
 }
 
@@ -512,14 +687,21 @@ fn MethodResponse(comptime method: Method) type {
         .request_compact_cancellation,
         .respond_permission,
         .release_ui_unanswered,
+        .cancel_ui_request,
+        .answer_scheduled_tasks,
+        .answer_memory,
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,
+        .shared_poll_handoff => []const contract.handoff.Polled,
+        .shared_answer_handoff => contract.handoff.Result,
         .close => shapes.CloseOutcome,
         .snapshot => surface.SessionSnapshot,
         .update_permission_mode => surface.PermissionModeUpdate,
         .conversation_bounds => surface.ConversationBounds,
         .rewind_to_user_message => surface.RewindOutcome,
+        .confirm_synced => surface.SyncConfirmation,
+        .saved_turns => ?surface.SavedTurns,
         .set_instructions => surface.InstructionsApplied,
         .prepare_run, .prepare_compact => u64,
         .begin_run => BeginRun,
@@ -539,6 +721,10 @@ fn MethodResponse(comptime method: Method) type {
         .query_skill_catalog => SkillAcquisition,
         .release_skill_catalog, .refresh_skill_catalog, .update_mcp_selection => void,
         .skill_policy_matches => bool,
+        .shared_rename, .shared_set_archived, .shared_delete => saved_change.Outcome,
+        .shared_occupancy => shared_access.LookAnswer,
+        .shared_read_messages => shared_access.ReadAnswer,
+        .shared_request_handoff => shared_access.HandoffAnswer,
     };
 }
 
@@ -703,6 +889,9 @@ pub fn openOptionsToWire(
             null,
         .durable_budget = value.durable_budget,
         .operation_id_floor = value.operation_id_floor,
+        .saved_session = value.saved_session,
+        .sync_gate = value.sync_gate,
+        .shared_directory_used = value.shared_directory_used,
     };
 }
 
@@ -744,6 +933,9 @@ pub fn openOptionsFromWire(
             .mcp_selection = selection,
             .durable_budget = value.durable_budget,
             .operation_id_floor = value.operation_id_floor,
+            .saved_session = value.saved_session,
+            .sync_gate = value.sync_gate,
+            .shared_directory_used = value.shared_directory_used,
         },
         .selection = selection,
     };
@@ -789,6 +981,7 @@ pub fn outcomeToWire(value: *const checkpoint.Outcome) shapes.CheckpointOutcome 
             .checkpoint = success.checkpoint,
             .placement = success.placement,
             .description = descriptionToWire(&success.description),
+            .copy_is_large = success.copy_is_large,
         } },
         .failure => |failure| .{ .failure = failure },
     };
@@ -831,6 +1024,39 @@ test "a reasoning effort crosses to the execution half, and so does asking for t
     _ = (try decodeResponse(.set_reasoning_effort, arena.allocator(), accepted)).ok;
 }
 
+test "looking at a shared Session crosses both ways" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const id = "0123456789abcdef01234567";
+    const asked = try encodeRequest(.shared_occupancy, arena.allocator(), 0, .{ .workspace = "/work", .session_ids = &.{ id, id } });
+    const received = try decodeRequestHeader(asked);
+    try testing.expect(!received.method.namesSession());
+    try testing.expectEqual(2, (try decodeRequest(.shared_occupancy, arena.allocator(), received.body)).session_ids.len);
+    const looked: shared_access.LookAnswer = &.{ .{ .absent = .{ .deleted = true } }, .{ .present = .{
+        .holder = .{ .self = false, .product = .metacodes, .pid = 7, .phase = .idle, .phase_since_ms = null, .wakeups = 0, .can_hand_over = true },
+        .request = .{ .id = "0123456789abcdef".*, .product = .metawork, .mine = true },
+        .reply = null,
+        .messages = 4,
+        .modified_ns = 9,
+        .bytes = 400,
+        .compact_boundary = 0,
+        .format_supported = true,
+        .archived = false,
+        .title = "t",
+        .writer = null,
+        .title_by_user = true,
+    } } };
+    const told = try encodeOk(.shared_occupancy, arena.allocator(), looked);
+    try testing.expectEqualDeep(looked, (try decodeResponse(.shared_occupancy, arena.allocator(), told)).ok);
+    const page: shared_access.ReadAnswer = .{ .page = .{ .content_id = "9:a:b", .total = 1, .next_offset = null, .compact_boundary = 0, .messages = &.{
+        .{ .index = 0, .role = .user, .digest = @splat(7), .starts_turn = true, .parts = &.{ .{ .text = "hi" }, .image }, .truncated = false },
+    } } };
+    const read = try encodeOk(.shared_read_messages, arena.allocator(), page);
+    try testing.expectEqualDeep(page, (try decodeResponse(.shared_read_messages, arena.allocator(), read)).ok);
+    const handoff = try encodeOk(.shared_request_handoff, arena.allocator(), .{ .refused = .awaiting_user });
+    try testing.expectEqualDeep(shared_access.HandoffAnswer{ .refused = .awaiting_user }, (try decodeResponse(.shared_request_handoff, arena.allocator(), handoff)).ok);
+}
+
 test "a Run's selected Skill crosses with its parts" {
     const skill_id = "0123456789abcdef" ** 4;
     const parts = [_]contract.InputPart{
@@ -842,7 +1068,7 @@ test "a Run's selected Skill crosses with its parts" {
     for ([_]?surface.SelectedSkill{ .{ .skill_id = skill_id, .invocation_name = "xlsx" }, null }) |selected| {
         const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
             .input = .{ .multimodal = .{ .parts = &parts, .selected_skill = selected } },
-            .mcp_installation = null,
+            .mcp_manage = null,
             .image = null,
             .video = null,
             .delivery = false,
@@ -859,6 +1085,55 @@ test "a Run's selected Skill crosses with its parts" {
             try testing.expectEqualStrings(expected.invocation_name, input.selected_skill.?.invocation_name);
         } else try testing.expect(input.selected_skill == null);
     }
+}
+
+test "a recovery Run's message and note cross together" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
+        .input = .{ .recovery = .{ .text = "Continue", .note = "The previous turn ended before it finished." } },
+        .mcp_manage = null,
+        .image = null,
+        .video = null,
+        .delivery = false,
+    });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    const value = try decodeRequest(.prepare_run, arena.allocator(), received.body);
+    try testing.expectEqualStrings("Continue", value.input.recovery.text);
+    try testing.expectEqualStrings("The previous turn ended before it finished.", value.input.recovery.note);
+}
+
+test "a goal Run crosses with its objective" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
+        .input = .{ .goal = "Summarize every contract" },
+        .mcp_manage = null,
+        .image = null,
+        .video = null,
+        .delivery = false,
+    });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    const value = try decodeRequest(.prepare_run, arena.allocator(), received.body);
+    try testing.expectEqualStrings("Summarize every contract", value.input.goal);
+}
+
+test "a Run that continues from history crosses with nothing but its kind" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
+        .input = .continue_history,
+        .mcp_manage = null,
+        .image = null,
+        .video = null,
+        .delivery = false,
+    });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    const value = try decodeRequest(.prepare_run, arena.allocator(), received.body);
+    try testing.expect(value.input == .continue_history);
 }
 
 test "user instruction documents cross whole, both at their limit, and the answer says what Core took" {
@@ -916,7 +1191,8 @@ test "an MCP selection replacement crosses with its owner, generation and select
         .{ .server_id = "fixture", .name = "echo" },
         .{ .server_id = "second", .name = "search" },
     };
-    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published };
+    const bound = [_]mcp_catalog.PermissionTool{.{ .binding_identity = @splat(9), .name = "search", .permission_binding = "ab" ** 32 }};
+    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published, .permission_tools = &bound };
     for ([_]?mcp_catalog.SelectionWire{ sent, null }) |selection| {
         const bytes = try encodeRequest(.update_mcp_selection, testing.allocator, 4, .{ .selection = selection });
         defer testing.allocator.free(bytes);
@@ -932,6 +1208,11 @@ test "an MCP selection replacement crosses with its owner, generation and select
             try testing.expectEqualSlices(u8, &expected.selectors[1].binding_identity, &actual.selectors[1].binding_identity);
             try testing.expectEqualStrings("search", actual.selectors[1].tool_name);
             try testing.expectEqualStrings("second", actual.published_tools[1].server_id);
+            // AgentCore's permission binding of the selected tool crosses too.
+            try testing.expectEqual(@as(usize, 1), actual.permission_tools.len);
+            try testing.expectEqualSlices(u8, &expected.permission_tools[0].binding_identity, &actual.permission_tools[0].binding_identity);
+            try testing.expectEqualStrings("search", actual.permission_tools[0].name);
+            try testing.expectEqualStrings("ab" ** 32, actual.permission_tools[0].permission_binding);
         } else try testing.expect(value.selection == null);
     }
     // A refusal keeps its own cause, so Product can tell a refresh window
@@ -943,23 +1224,25 @@ test "an MCP selection replacement crosses with its owner, generation and select
     }
 }
 
-test "an unanswered release names the Run and the request it ends" {
-    const bytes = try encodeRequest(.release_ui_unanswered, testing.allocator, 3, .{ .run_id = 11, .request_id = 4 });
-    defer testing.allocator.free(bytes);
-    const received = try decodeRequestHeader(bytes);
-    try testing.expectEqual(Method.release_ui_unanswered, received.method);
-    try testing.expect(received.method.namesSession());
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const value = try decodeRequest(.release_ui_unanswered, arena.allocator(), received.body);
-    try testing.expectEqual(@as(u64, 11), value.run_id);
-    try testing.expectEqual(@as(u64, 4), value.request_id);
-    const stale = try encodeError(testing.allocator, error.StaleUiResponse);
-    defer testing.allocator.free(stale);
-    try testing.expectEqual(
-        @as(error_code.LinkError, error.StaleUiResponse),
-        (try decodeResponse(.release_ui_unanswered, arena.allocator(), stale)).err,
-    );
+test "an unanswered release and a cancelled request each name the Run and the request they end" {
+    inline for (.{ Method.release_ui_unanswered, Method.cancel_ui_request }) |method| {
+        const bytes = try encodeRequest(method, testing.allocator, 3, .{ .run_id = 11, .request_id = 4 });
+        defer testing.allocator.free(bytes);
+        const received = try decodeRequestHeader(bytes);
+        try testing.expectEqual(method, received.method);
+        try testing.expect(received.method.namesSession());
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const value = try decodeRequest(method, arena.allocator(), received.body);
+        try testing.expectEqual(@as(u64, 11), value.run_id);
+        try testing.expectEqual(@as(u64, 4), value.request_id);
+        const stale = try encodeError(testing.allocator, error.StaleUiResponse);
+        defer testing.allocator.free(stale);
+        try testing.expectEqual(
+            @as(error_code.LinkError, error.StaleUiResponse),
+            (try decodeResponse(method, arena.allocator(), stale)).err,
+        );
+    }
 }
 
 test "a method number this build does not declare is refused, not guessed" {
@@ -1008,7 +1291,7 @@ test "a Run's terminal survives the trip with its interruption and lost events" 
         .termination_signal = .{ .interrupted = .session_close },
         .file_changes_lost = false,
         .event_delivery_lost = true,
-        .receipts = .{},
+        .receipts = .{ .vision_usage = null, .unsent = &.{}, .shown = &.{} },
         .failure = null,
         .session_disposition_at_completion = .poisoned,
         .durable_budget = null,
@@ -1017,12 +1300,16 @@ test "a Run's terminal survives the trip with its interruption and lost events" 
         .first_host_failure = null,
         .controlled_callback_close = null,
         .model_error = null,
+        .refused_before_admission = true,
+        .background_commands = .earlier,
     };
     const bytes = try encodeOk(.run_execute, testing.allocator, sent);
     defer testing.allocator.free(bytes);
     const back = (try decodeResponse(.run_execute, arena.allocator(), bytes)).ok;
     try testing.expectEqualStrings("cut", back.diagnostic);
     try testing.expect(back.event_delivery_lost);
+    try testing.expect(back.refused_before_admission);
+    try testing.expectEqual(.earlier, back.background_commands);
     try testing.expectEqual(control.ExternalInterruption.session_close, back.termination_signal.?.interrupted);
     try testing.expectEqual(@as(?control.TerminalFailure, null), back.failure);
 }
@@ -1031,7 +1318,8 @@ test "an export's bytes and a restore's source cross whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const blob = "checkpoint-bytes";
-    const failure: checkpoint.Failure = .{ .stage = .checkpoint_export, .reason = .io_failed, .disposition = .reusable };
+    const version = checkpoint.SavedVersion.of("120:ab:cd", 4_204).?;
+    const failure: checkpoint.Failure = .{ .stage = .checkpoint_export, .reason = .io_failed, .disposition = .reusable, .saved_version = version };
     const bytes = try encodeOk(.export_checkpoint, testing.allocator, .{ .outcome = .{ .failure = failure }, .bytes = blob });
     defer testing.allocator.free(bytes);
     const back = (try decodeResponse(.export_checkpoint, arena.allocator(), bytes)).ok;
@@ -1055,9 +1343,7 @@ test "events and credit round-trip" {
         .run_id = 3,
         .encoded_bytes = 5,
         .json = "{}",
-        .generated_image_path = "images/one.png",
-        .generated_video_path = null,
-        .delivered_file = null,
+        .output_receipts = &.{try contract.OutputReceipt.init(@splat(1), "images/one.png", .{ .size_bytes = 3, .sha256 = @splat(2), .kind = .image, .modified_ns = -5 })},
     };
     const bytes = try payload.encodeAlloc(Event, testing.allocator, event);
     defer testing.allocator.free(bytes);
@@ -1065,12 +1351,46 @@ test "events and credit round-trip" {
     try testing.expectEqual(event.sequence, back.sequence);
     try testing.expectEqual(event.session_id, back.session_id);
     try testing.expectEqualStrings("{}", back.json);
-    try testing.expectEqualStrings("images/one.png", back.generated_image_path.?);
+    try testing.expectEqual(@as(usize, 1), back.output_receipts.len);
+    try testing.expectEqualDeep(event.output_receipts[0], back.output_receipts[0]);
 
     const credit: Credit = .{ .count = 448, .bytes = 30 << 20 };
     const credit_bytes = try payload.encodeAlloc(Credit, testing.allocator, credit);
     defer testing.allocator.free(credit_bytes);
     try testing.expectEqual(credit, try payload.decodeExact(Credit, arena.allocator(), credit_bytes));
+}
+
+test "handing over crosses the link with its request, its version and its reasons" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const id = "0123456789abcdef".*;
+
+    const ask = try encodeRequest(.shared_poll_handoff, testing.allocator, 0, .{ .route_ids = &.{ 7, 9, 11 } });
+    defer testing.allocator.free(ask);
+    const asked = try decodeHeader(Method, ask);
+    try testing.expect(!asked.method.namesSession());
+    try testing.expectEqualSlices(u64, &.{ 7, 9, 11 }, (try decodeRequest(.shared_poll_handoff, arena.allocator(), asked.body)).route_ids);
+    const polled = [_]contract.handoff.Polled{
+        .{ .route_id = 7, .poll = .none },
+        .{ .route_id = 9, .poll = .{ .request = .{ .id = id, .product = .metacodes } } },
+        .{ .route_id = 11, .poll = .{ .failed = .in_use } },
+    };
+    const told = try encodeOk(.shared_poll_handoff, testing.allocator, &polled);
+    defer testing.allocator.free(told);
+    try testing.expectEqualDeep(@as([]const contract.handoff.Polled, &polled), (try decodeResponse(.shared_poll_handoff, arena.allocator(), told)).ok);
+
+    for ([_]contract.handoff.Answer{ .{ .decline = .{ .id = id, .reason = .host_busy } }, .{ .prepare_yield = id }, .{ .prepare_yield = null }, .abort_yield }) |answer| {
+        const bytes = try encodeRequest(.shared_answer_handoff, testing.allocator, 5, .{ .answer = answer });
+        defer testing.allocator.free(bytes);
+        const received = try decodeHeader(Method, bytes);
+        try testing.expect(received.method.namesSession());
+        try testing.expectEqualDeep(answer, (try decodeRequest(.shared_answer_handoff, arena.allocator(), received.body)).answer);
+    }
+    for ([_]contract.handoff.Result{ .done, .{ .ready = .{ .content_id = contract.handoff.ContentId.of("12:ab:cd").?, .wakeups = 1 } }, .{ .not_ready = .share_copy_unsaved }, .{ .failed = .handing_over } }) |result| {
+        const bytes = try encodeOk(.shared_answer_handoff, testing.allocator, result);
+        defer testing.allocator.free(bytes);
+        try testing.expectEqualDeep(result, (try decodeResponse(.shared_answer_handoff, arena.allocator(), bytes)).ok);
+    }
 }
 
 test "a callback is read with the callback set, and a control frame says which it is" {
@@ -1103,9 +1423,78 @@ test "a callback is read with the callback set, and a control frame says which i
     defer testing.allocator.free(lost_answer);
     try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
 
-    for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
+    // A Run asks for the Office Python's state it started with.
+    const office = try encodeRequest(Callback.python_runtime, testing.allocator, 5, .{ .run_id = 31 });
+    defer testing.allocator.free(office);
+    const office_header = try decodeHeader(Callback, office);
+    try testing.expectEqual(Callback.python_runtime, office_header.method);
+    try testing.expectEqual(@as(u64, 31), (try decodeRequest(Callback.python_runtime, arena.allocator(), office_header.body)).run_id);
+    const ready = try encodeOk(Callback.python_runtime, testing.allocator, .{ .status = .ready, .python = "/data/components/python/bin/python3.14", .version = "2026.12.12" });
+    defer testing.allocator.free(ready);
+    const decoded = (try decodeResponse(Callback.python_runtime, arena.allocator(), ready)).ok.?;
+    try testing.expectEqual(contract.load_python_runtime.Status.ready, decoded.status);
+    try testing.expectEqualStrings("/data/components/python/bin/python3.14", decoded.python.?);
+    const none = try encodeOk(Callback.python_runtime, testing.allocator, null);
+    defer testing.allocator.free(none);
+    try testing.expect((try decodeResponse(Callback.python_runtime, arena.allocator(), none)).ok == null);
+
+    for ([_]Control{
+        .{ .ping = 3 },
+        .{ .pong = 3 },
+        .{ .cancel = 77 },
+        .{ .credit = .{ .count = 1, .bytes = 2 } },
+        .{ .resource_failure = .{ .available_bytes = 110 << 20, .limit_bytes = 74 << 30 } },
+        .{ .resource_failure = .{ .available_bytes = null, .limit_bytes = null } },
+        .{ .start_refused = .shared_sessions_arguments },
+        .{ .start_refused = .shared_sessions_unprotected },
+    }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);
         defer testing.allocator.free(encoded);
         try testing.expectEqualDeep(sent, try payload.decodeExact(Control, arena.allocator(), encoded));
     }
+}
+
+test "a change to a saved Session names it by its place, and its answer comes back whole" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const target: saved_change.Target = .{
+        .place = .{ .cwd = "/work", .id = "0123456789abcdef01234567".* },
+        .root = "/shared",
+    };
+    const bytes = try encodeRequest(.shared_delete, testing.allocator, 0, .{ .target = target, .expected = saved_change.Version.of("9:a:b").? });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    try testing.expectEqual(Method.shared_delete, received.method);
+    try testing.expect(!received.method.namesSession());
+    const request = try decodeRequest(.shared_delete, arena.allocator(), received.body);
+    try testing.expectEqualDeep(target, request.target);
+    try testing.expectEqualStrings("9:a:b", request.expected.slice());
+    for ([_]saved_change.Outcome{
+        .done,
+        .{ .missing = .{ .deleted = true } },
+        .{ .missing = .{ .deleted = false } },
+        .{ .content_changed = saved_change.Version.of("9:c:d").? },
+        .{ .content_changed = null },
+        .{ .titled = saved_change.Title.of("Their name", true).? },
+        .workspace_missing,
+        .unknown,
+    }) |outcome| {
+        const answer = try encodeOk(.shared_delete, testing.allocator, outcome);
+        defer testing.allocator.free(answer);
+        try testing.expectEqualDeep(outcome, (try decodeResponse(.shared_delete, arena.allocator(), answer)).ok);
+    }
+}
+
+test "what a restore expects crosses the link whole" {
+    const expected: Expected = .{
+        .revoke_session_grants = true,
+        .logical_session_id = "0123456789abcdef01234567",
+        .checkpoint_generation = 7,
+        .last_run_id = 5,
+        .last_compact_id = 2,
+        .model = "fixture-model",
+        .told = .{ .last_run_id = 5, .last_compact_id = 0 },
+        .message_count = 12,
+    };
+    try std.testing.expectEqualDeep(expected, RestoreExpectation.from(expected).into());
 }

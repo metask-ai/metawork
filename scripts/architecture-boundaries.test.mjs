@@ -10,6 +10,194 @@ const read = (path) => readFileSync(new URL(path, root), "utf8");
 import { enUS } from "../frontend/src/i18n/messages/en-US.ts";
 import { zhCN } from "../frontend/src/i18n/messages/zh-CN.ts";
 
+// A worker may publish into a Run or Compact while Product reads it. Do not
+// copy a live durable record, even when this particular reader uses plain
+// fields; an address of a local copy is also suspect at a terminal reader.
+const terminalReaders =
+  "runPhase|terminalPayload|productTerminalPayload|productTerminalFacts|runProjectionFacts|currentActivity|turnTakenIn|compactTerminalPayload|compactProjectionFacts|activeCompactPhase";
+
+function closingDelimiter(source, opening, open = "{", close = "}") {
+  let depth = 0;
+  for (let at = opening; at < source.length; at++) {
+    // Zig multiline string lines start with \\. Their braces are text.
+    if (
+      source.startsWith("\\\\", at) &&
+      /^[ \t]*$/.test(source.slice(source.lastIndexOf("\n", at - 1) + 1, at))
+    ) {
+      at = source.indexOf("\n", at);
+      if (at < 0) return source.length;
+      continue;
+    }
+    if (source.startsWith("//", at)) {
+      at = source.indexOf("\n", at);
+      if (at < 0) return source.length;
+      continue;
+    }
+    if (source.startsWith("/*", at)) {
+      let comments = 1;
+      at += 2;
+      while (comments && at < source.length) {
+        if (source.startsWith("/*", at)) {
+          comments++;
+          at += 2;
+        } else if (source.startsWith("*/", at)) {
+          comments--;
+          at += 2;
+        } else at++;
+      }
+      at--;
+      continue;
+    }
+    if (source[at] === '"' || source[at] === "'") {
+      const quote = source[at];
+      for (at++; at < source.length && source[at] !== quote; at++)
+        if (source[at] === "\\") at++;
+      continue;
+    }
+    if (source[at] === open && ++depth) continue;
+    if (source[at] === close && --depth === 0) return at + 1;
+  }
+  throw new Error("unclosed Zig block in source guard");
+}
+
+function withoutZigTests(source) {
+  const testStart = /^[ \t]*test(?:[ \t]+"(?:\\.|[^"\n])*")?[ \t]*\{/gm;
+  const masked = source.split("");
+  for (const match of source.matchAll(testStart)) {
+    const end = closingDelimiter(source, source.indexOf("{", match.index));
+    for (let at = match.index; at < end; at++)
+      if (masked[at] !== "\n") masked[at] = " ";
+  }
+  return masked.join("");
+}
+
+function copiedTerminalReads(path, raw) {
+  const source = withoutZigTests(raw);
+  const violations = [];
+  const lineAt = (offset) => source.slice(0, offset).split("\n").length;
+  const valueLoop =
+    /\bfor\s*\([^\n)]*\bdurable\.(?:runs|compacts)\b[^\n)]*\)\s*\|([^|]*)\|/g;
+  for (const match of source.matchAll(valueLoop))
+    if (!match[1].trimStart().startsWith("*"))
+      violations.push(
+        `${path}:${lineAt(match.index)}: durable Run/Compact entry captured by value`,
+      );
+
+  const optionalCopy =
+    /\bfor\s*\([^\n)]*\bdurable\.(?:runs|compacts)\b[^\n)]*\)\s*\|\*([A-Za-z_]\w*)(?:,\s*[A-Za-z_]\w*)?\|\s*if\s*\(\s*\1\.\*\s*\)\s*\|(?!\*)[A-Za-z_]\w*\|/g;
+  for (const match of source.matchAll(optionalCopy))
+    violations.push(
+      `${path}:${lineAt(match.index)}: durable optional record captured by value`,
+    );
+
+  const slotCopy =
+    /\b(?:const|var)\s+(?:run|compact)\s*=\s*(?:entry|slot|run_entry|compact_entry)\.\*(?:\.\?)?(?=\s*(?:;|orelse))/g;
+  for (const match of source.matchAll(slotCopy))
+    violations.push(
+      `${path}:${lineAt(match.index)}: Run/Compact copied from a slot`,
+    );
+
+  const fnStart =
+    /^[ \t]*(?:(?:pub|inline|noinline|extern)\s+)*fn\s+[A-Za-z_]\w*\s*\(/gm;
+  for (const match of source.matchAll(fnStart)) {
+    const opening = match.index + match[0].lastIndexOf("(");
+    const parameters = source.slice(
+      opening + 1,
+      closingDelimiter(source, opening, "(", ")") - 1,
+    );
+    if (
+      /(?:^|,)\s*(?:comptime\s+)?[A-Za-z_]\w*\s*:\s*\??\s*(?:[A-Za-z_]\w*\.)*(?:RunRecord|CompactRecord)\b/.test(
+        parameters,
+      )
+    )
+      violations.push(
+        `${path}:${lineAt(match.index)}: RunRecord/CompactRecord parameter passed by value`,
+      );
+  }
+
+  const addressRead = new RegExp(
+    `\\b(?:${terminalReaders})\\s*\\(\\s*&[A-Za-z_]\\w*\\s*[,)]`,
+    "g",
+  );
+  for (const match of source.matchAll(addressRead))
+    violations.push(
+      `${path}:${lineAt(match.index)}: terminal reader receives a local record address`,
+    );
+  return violations;
+}
+
+test("Product terminal readers use original Run and Compact records", () => {
+  const violations = zigFiles("src/product/").flatMap((path) =>
+    copiedTerminalReads(path, read(path)),
+  );
+  assert.deepEqual(violations, [], violations.join("\n"));
+
+  // These are the three expressions from the main revision before the fix.
+  for (const [path, bad] of [
+    [
+      "src/product/task/runtime.zig",
+      "for (task.durable.runs) |entry| if (entry) |run| { const phase = task_state.runPhase(&run); };",
+    ],
+    [
+      "src/product/task/input_queue.zig",
+      "for (task.durable.runs) |entry| if (entry) |run| { if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue; };",
+    ],
+    [
+      "src/product/task/view.zig",
+      "for (task.durable.compacts) |entry| if (entry) |*compact| { last_phase = task_state.compactProjectionFacts(compact).phase; };",
+    ],
+  ]) {
+    const found = copiedTerminalReads(path, bad);
+    assert.ok(found.length > 0, path);
+    assert.ok(
+      found.every((hit) => hit.startsWith(`${path}:1:`)),
+      found.join("\n"),
+    );
+  }
+
+  for (const bad of [
+    "for (task.durable.runs) |entry| if (entry) |run| { _ = runPhase(&run); };",
+    "for (task.durable.compacts) |entry| if (entry) |*compact| { _ = compactProjectionFacts(compact); };",
+    "if (slot) |compact| { _ = compactTerminalPayload(&compact); }",
+    "const run = slot.*; _ = terminalPayload(&run);",
+    "fn check(run: RunRecord) void { _ = currentActivity(&run); }",
+    "for (task.durable.runs) |*entry| if (entry.*) |run| { _ = run.id; };",
+    "const run = slot.*; _ = run.id;",
+    "fn check(run: RunRecord) void { _ = run.id; }",
+  ])
+    assert.ok(copiedTerminalReads("example.zig", bad).length > 0, bad);
+  assert.deepEqual(
+    copiedTerminalReads(
+      "example.zig",
+      "for (task.durable.runs) |*entry| if (entry.*) |*run| { _ = run.outputPartCount(); };",
+    ),
+    [],
+  );
+  assert.ok(
+    copiedTerminalReads(
+      "example.zig",
+      "for (task.durable.runs) |entry| if (entry) |run| { _ = run.outputPartCount(); };",
+    ).length > 0,
+  );
+  assert.deepEqual(
+    copiedTerminalReads(
+      "example.zig",
+      'test "fixture" { const run = slot.*; _ = terminalPayload(&run); }',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    copiedTerminalReads(
+      "example.zig",
+      'test "fixture" { const run = slot.*; _ = terminalPayload(&run); }\nfn live() void { const run = slot.*; _ = terminalPayload(&run); }',
+    ),
+    [
+      "example.zig:2: Run/Compact copied from a slot",
+      "example.zig:2: terminal reader receives a local record address",
+    ],
+  );
+});
+
 test("Attachment owns staging operations through completion and shutdown", () => {
   const control = read("src/product/control/runtime.zig");
   const staging = read("src/product/attachment/staging.zig");
@@ -47,58 +235,14 @@ test("Schedule consumes classified admission without external error policy", () 
   assert.doesNotMatch(source, /preflight_fn:[^\n]*anyerror!void/);
 });
 
-test("Task binding comparisons stay behind its runtime boundary", () => {
-  const control = read("src/product/control/runtime.zig");
-  const task = read("src/product/task/runtime.zig");
-  const facts = task.slice(
-    task.indexOf("pub const ModelFacts ="),
-    task.indexOf("pub fn modelFacts("),
-  );
-  assert.doesNotMatch(
-    facts,
-    /intent_revision|base_url|credential_update_failed/,
-  );
-  assert.doesNotMatch(
-    control,
-    /installed\.(?:intent_revision|base_url)|installed\.protocol\s*!=/,
-  );
-});
-
-test("Task owns Skill preparation and Control owns its restore allocation", () => {
-  const task = read("src/product/task/runtime.zig");
-  const control = read("src/product/control/runtime.zig");
-  assert.doesNotMatch(
-    task,
-    /pub fn (?:setSkillPreparation|clearSkillPreparation|skillPreparationGeneration)\(/,
-  );
-  assert.doesNotMatch(
-    control,
-    /task_runtime\.(?:setSkillPreparation|clearSkillPreparation|skillPreparationGeneration)\(|self\.skill\.allocator/,
-  );
-});
-
-test("Task owns deletion start and rejects lifecycle reentry in release builds", () => {
-  const task = read("src/product/task/runtime.zig");
-  const control = read("src/product/control/runtime.zig");
-  assert.doesNotMatch(
-    task,
-    /pub fn (?:requestDeletion|markDeletionStopFailed)\(/,
-  );
-  assert.doesNotMatch(
-    control,
-    /task_runtime\.(?:requestDeletion|markDeletionStopFailed)\(/,
-  );
-  // Task's input advance has no reentry flag of its own: Control's driver is
-  // the one caller of `step` and `settle`, and its entry keeps the tripwire
-  // (docs/plans/product-owner-architecture.md §1.2).
-  for (const file of zigFiles("src/product/task/")) {
-    assert.doesNotMatch(
-      read(file),
-      /\badvancing_inputs\b|isAdvancingInputs/,
-      file,
-    );
-  }
-  assert.doesNotMatch(control, /isAdvancingInputs|advancing_inputs/);
+// What the regex guards here once checked of Task and Control (binding
+// comparisons, Skill preparation and deletion entry points, the input
+// advance's reentry flag) is now the syntax-tree guards' in
+// scripts/product-ownership.test.mjs: Control calls only the Task Port it
+// registers (G1), and its reads of fields nested in a Task answer are
+// counted and cannot grow (G5). What they do not check is that the
+// driver's entries keep their tripwire.
+test("Control's Task driver keeps its reentry tripwire", () => {
   const driver = read("src/product/control/task_driver.zig");
   for (const entry of ["drive", "driveCommand"]) {
     assert.match(
@@ -149,9 +293,11 @@ test("nonblocking file flags come from matching open handles", () => {
       {
         assignment:
           "return .{ .handle = fd, .flags = .{ .nonblocking = true } };",
+        // Raw openat preserves the errno needed to distinguish a disconnected
+        // volume from ambiguous I/O. The same flags still open this exact fd.
         opened:
-          /\n    flags\.NONBLOCK = true;\s*const fd = posix\.openat\(posix\.AT\.FDCWD, path, flags, 0\) catch \|err\| return switch \(err\) \{[^{}]*\};\s*$/,
-        requirement: "fd requires openat to receive O_NONBLOCK",
+          /\n    flags\.NONBLOCK = true;\s*const path_z = posix\.toPosixPath\(path\) catch return error\.InputOutput;\s*const fd: posix\.fd_t = while \(true\) \{\s*const rc = posix\.system\.openat\(posix\.AT\.FDCWD, &path_z, flags, @as\(std\.c\.mode_t, 0\)\);\s*switch \(posix\.errno\(rc\)\) \{\s*\.SUCCESS => break @intCast\(rc\),\s*\.INTR => continue,[^}]*\}\s*\};\s*$/,
+        requirement: "fd requires raw openat to receive O_NONBLOCK",
       },
     ],
     [
@@ -329,6 +475,7 @@ const foundationContracts = [
   // The fs family is built twice: for its own tests, with fault points, and
   // as the instance Application composes, without (build.zig).
   "app_fs_contract",
+  "metawork_audio_format",
   "metawork_fs_contract",
   "metawork_log_contract",
   "metawork_http_contract",
@@ -349,6 +496,9 @@ const foundationEngines = [
   "metawork_oauth_loopback_transport",
   "metawork_select_start",
   "metawork_storage_sqlite",
+  "metawork_commit_headroom",
+  "metawork_thread",
+  "metawork_loopback_listen",
 ];
 
 /**
@@ -490,6 +640,32 @@ const foundationSystemSymbols = new Map([
     },
   ],
   ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+  [
+    "src/foundation/commit_headroom.zig",
+    { kernel32: ["K32GetPerformanceInfo"] },
+  ],
+  [
+    "src/foundation/thread.zig",
+    {
+      kernel32: ["GetCurrentThreadStackLimits"],
+      ntdll: ["NtTerminateThread"],
+    },
+  ],
+  [
+    "src/foundation/loopback_listen.zig",
+    {
+      ws2_32: [
+        "WSACleanup",
+        "WSAGetLastError",
+        "WSASocketW",
+        "WSAStartup",
+        "bind",
+        "closesocket",
+        "listen",
+        "setsockopt",
+      ],
+    },
+  ],
 ]);
 
 /** `extern "<library>" fn <name>` declarations, grouped and sorted. */
@@ -887,43 +1063,41 @@ test("release version has a dated changelog section", () => {
   );
 });
 
-test("official update checks require distribution opt-in and stay outside Agent and Renderer networking", () => {
+test("official update checks belong to the distribution alone and stay outside Agent and Renderer networking", () => {
   const build = read("build.zig");
+  // The release artifact is the distribution; no second switch turns its
+  // update checks on or off.
+  assert.doesNotMatch(build, /automatic-update-check|automatic_update_checks/);
+  // Every runner but the distribution's reads app.zon without `.updates`, so
+  // it never configures the SDK updater.
   assert.match(
     build,
-    /b\.option\(bool, "automatic-update-check"[\s\S]*?orelse false/,
+    /if \(!distribution\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/,
   );
-  assert.match(build, /artifact == \.automation and automatic_update_checks/);
+  // Both packagers build the distribution through build.mjs.
+  assert.match(read("scripts/package-macos.mjs"), /"--distribution"/);
+  assert.match(read("scripts/package-windows.mjs"), /distribution: true,/);
+  // The Application only watches the SDK updater. The engine calls the
+  // observer under its posting lock, so the observer never sends a request.
+  const app = read("src/app.zig");
   assert.match(
-    read("src/app.zig"),
-    /\.start\(app_identity\.automatic_update_checks\)/,
+    app,
+    /if \(app_identity\.sdk_updates\) if \(self\.control_configuration\.log_sink\) \|sink\| update_log\.attach\(sink\);/,
   );
-  assert.match(read("scripts/package-macos.mjs"), /"--automatic-update-check"/);
-  assert.match(
-    read("scripts/package-windows.mjs"),
-    /"-Dautomatic-update-check=true"/,
-  );
-  assertNoImports(
-    ["src/product/update.zig"],
-    [
-      "native_sdk",
-      "metawork_app",
-      "metawork_agent",
-      "metask_transport",
-      // Update publishes the engine's returned facts, so it consumes the
-      // Foundation contract and never the engine that performs requests.
-      "metawork_http_transport",
-      "metawork_http_memory",
-    ],
-  );
-  assert.match(
-    read("src/product/update.zig"),
-    /@import\("metawork_http_contract"\)/,
-  );
+  assert.match(app, /if \(app_identity\.sdk_updates\) update_log\.detach\(\);/);
+  const observer = read("src/app/update_log.zig");
+  const observerCode = observer.slice(0, observer.indexOf("\ntest "));
   assert.doesNotMatch(
-    read("src/product/update.zig"),
-    /std\.http\.Client|std\.Thread\.spawn/,
+    observerCode,
+    /handleRequest|engine\.configure|engine\.finish|engine\.join|std\.http|std\.Thread\.spawn/,
   );
+  assert.deepEqual(
+    [...observerCode.matchAll(/\bengine\.(\w+)\(/gu)].map((m) => m[1]).sort(),
+    ["attach", "detach"],
+  );
+  for (const file of zigFiles("src/"))
+    if (file !== "src/app/update_log.zig")
+      assert.doesNotMatch(read(file), /updater\.engine/u, file);
   assert.doesNotMatch(
     read("frontend/src/features/account/AboutMetaWorkDialog.tsx"),
     /\bfetch\(|window\.zero|https:\/\//,
@@ -1014,7 +1188,7 @@ test("artifact identities preserve development and isolate automation namespaces
     /comptime accountCredentialServiceFor\(tag\) \+\+ "\.custom-providers"/,
   );
   assert.match(app, /\.bundle_id = app_identity\.runnerBundleId\(\)/);
-  assert.match(paths, /app_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(paths, /app_identity\.dataDirectoryName\(\)/);
   assert.match(paths, /app_identity\.dataRootSubdirectory\(builtin\.os\.tag\)/);
   assert.doesNotMatch(paths, /@import\("build_options"\)/);
   assert.match(
@@ -1026,8 +1200,29 @@ test("artifact identities preserve development and isolate automation namespaces
     build,
     /const ArtifactOption = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
-  // -Dartifact=release compiles; nothing packages it before the switch.
-  assert.doesNotMatch(build, /release identity is not configured/);
+  // app.zon names the release identity, and nothing can name another one.
+  assert.match(read("app.zon"), /^ {4}\.id = "com\.metask\.metawork",$/mu);
+  assert.match(
+    identity,
+    /if \(!std\.mem\.eql\(u8, bundle_id, release_bundle_id\)\)\s*@compileError\("app\.zon \.id must be the release Bundle ID"\);/,
+  );
+  // The release build is the installed distribution: no separate switch
+  // can make a distribution of another identity.
+  assert.match(build, /const distribution = artifact == \.release;/);
+  for (const file of [
+    "build.zig",
+    "scripts/build.mjs",
+    "scripts/package-windows.mjs",
+    "scripts/run-tests.mjs",
+  ])
+    assert.doesNotMatch(
+      read(file),
+      /-Ddistribution|"distribution", "Build/,
+      file,
+    );
+  assert.match(read("scripts/package-windows.mjs"), /distribution: true,/);
+  assert.match(read("scripts/build.mjs"), /distribution\s*\?\s*"release"/);
+  assert.match(read("scripts/run-tests.mjs"), /"-Dartifact=release",/);
 });
 
 test("the root test entry discovers Node tests and reaches the Native graph", () => {
@@ -1111,9 +1306,10 @@ test("Product maps admitted protocols to Agent at one exhaustive boundary", () =
   const adapter = read(adapterPath);
   const consumers = [
     "src/app/models_coordinator.zig",
-    "src/product/task/execution.zig",
+    // The routes of auxiliary calls: permission reviews and titles.
+    "src/product/control/runtime.zig",
     "src/product/task/recovery_job.zig",
-    "src/product/task/runtime.zig",
+    "src/product/task/create.zig",
   ];
 
   assert.match(build, /src\/product\/agent_protocol_adapter\.zig/);
@@ -1175,7 +1371,7 @@ test("Product Models owns custom providers independently of Account", () => {
   const control = read("src/product/control/runtime.zig");
   const app = read("src/app.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  // The Renderer's custom provider requests (D13: out of client.ts).
+  // The Renderer's custom provider requests, out of client.ts.
   const modelRequests = read("frontend/src/services/requests/models.ts");
   const modelSettings = read(
     "frontend/src/features/models/CustomModelsSettings.tsx",
@@ -1224,7 +1420,10 @@ test("Product Models owns custom providers independently of Account", () => {
     modelsRuntime,
     /\bexecution_generation\b|resolve(?:Default|Probe)Execution|prepareExecution/,
   );
-  assert.match(modelsRegistry, /store_file_name = "models\.json"/);
+  assert.match(
+    read("src/product/config_file.zig"),
+    /\.custom_models => "models\.json"/,
+  );
   assert.doesNotMatch(
     modelsRegistry,
     /legacy_(?:connection|preference)_store_file_name|decodeLegacy|migrateLegacyStores|archiveLegacy/,
@@ -1653,7 +1852,7 @@ test("Foundation members depend only on std, Foundation members and registered t
     "metawork_agent",
     "metawork_bridge",
     "metawork_product_control",
-    "metawork_product_update",
+    "metawork_product_inbox",
   ])
     assert.ok(
       foundationForbiddenModules.has(name),
@@ -1950,12 +2149,12 @@ test("the Foundation import rule rejects owner modules and escaping relative imp
   const member = "src/foundation/http/transport.zig";
   for (const source of [
     'const a = @import("metawork_product_control");',
-    'const a = @import("metawork_product_update");',
+    'const a = @import("metawork_product_inbox");',
     'const a = @import("metawork_agent");',
     'const a = @import("metawork_bridge");',
     'const a = @import("metawork_app");',
     'const a = @import("metask_agentcore");',
-    'const a = @import("../../product/update.zig");',
+    'const a = @import("../../product/inbox.zig");',
     'const a = @import("../../app/mcp_oauth.zig");',
   ])
     assert.equal(
@@ -2303,6 +2502,7 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   const build = read("build.zig");
   const control = read("src/product/control.zig");
   const runtime = read("src/product/control/runtime.zig");
+  const lifecycle = read("src/product/control/lifecycle.zig");
   const executionState = read("src/product/control/execution_state.zig");
   const scheduleRoot = read("src/product/schedule.zig");
   const scheduleRuntime = read("src/product/schedule/runtime.zig");
@@ -2329,18 +2529,7 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   assert.match(scheduleRuntime, /@import\("product_schedule_view"\)/);
   assert.match(scheduleView, /@import\("product_schedule_state"\)/);
   assert.match(persistence, /@import\("product_schedule_state"\)/);
-  assert.match(persistence, /\.scheduled-tasks\.recovery\.\{s\}\.pending/);
-  assert.match(persistence, /\.scheduled-tasks\.recovery\.\{s\}\.quarantine/);
-  assert.match(persistence, /hasIncompleteRecoveryArtifact/);
-  assert.match(persistence, /settleIncompleteRecoveries/);
-  assert.match(
-    persistence,
-    /recoveryTransactionId\(entry\.name, "\.pending"\)/,
-  );
-  assert.match(
-    persistence,
-    /rename\(\s*file_name,\s*self\.dir,\s*quarantine_name,/,
-  );
+  assert.match(persistence, /@import\("config_file"\)/);
   assert.doesNotMatch(persistence, /deleteFile\(\s*self\.io,\s*file_name\s*\)/);
   assert.match(stores, /@import\("product_schedule_persistence"\)/);
   assert.doesNotMatch(
@@ -2377,8 +2566,8 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   );
   assert.match(runtime, /schedule\.prepareCredentialRedaction/);
   assert.match(runtime, /schedule\.runNow/);
-  assert.match(runtime, /schedule\.onTimer/);
-  assert.match(runtime, /schedule\.reconcileNoFail/);
+  assert.match(lifecycle, /schedule\.onTimer/);
+  assert.match(lifecycle, /schedule\.reconcileNoFail/);
   assert.match(runtime, /product_schedule\.TaskEffects/);
   assert.match(runtime, /schedule\.writeProjection/);
   assert.match(runtime, /prepareTaskCredential/);
@@ -2513,8 +2702,30 @@ test("Product Workspace owns the bounded registry without owning the shared comm
   assert.match(control, /workspace\.taskCreateAuthority/);
   assert.match(control, /workspace\.taskRunAuthority/);
   assert.match(control, /workspace\.recoveryAuthority/);
-  assert.match(control, /workspace\.filePreviewAuthorized/);
-  assert.match(control, /workspace\.facts\(project\.workspace_id\)/);
+  // File identity moved into control/files.zig (PR 6, S12).
+  assert.match(
+    control + read("src/product/control/files.zig"),
+    /workspace\.filePreviewAuthorized/,
+  );
+  // Workspace says which directory the user manages here and which
+  // Workspace a Task can be filed under (PR 6, S13); Control keeps no
+  // copy of either rule.
+  assert.match(
+    workspaceRuntime,
+    /pub fn directoryManageable\(fact: Facts\) bool/,
+  );
+  assert.match(
+    workspaceRuntime,
+    /pub fn projectAvailable\(self: \*const Runtime, id: u64\) bool/,
+  );
+  assert.match(control, /\.directoryManageable\(\)/);
+  assert.match(control, /workspace\.projectAvailable\(/);
+  assert.doesNotMatch(
+    control +
+      read("src/product/control/files.zig") +
+      read("src/product/control/task_driver.zig"),
+    /\.kind (?:==|!=) \.manual (?:and|or) !?\w+\.visible/,
+  );
   assert.match(control, /product_workspace\.copyProjections/);
   assert.match(control, /product_workspace\.writeProjectionList/);
   assert.doesNotMatch(
@@ -2980,22 +3191,41 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   );
 });
 
-test("Control review jobs own their data without holding Task lifecycle leases", () => {
-  const job = read("src/product/control/permission_job.zig");
-  assert.doesNotMatch(
-    job,
-    /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
+test("Control review and title jobs own their data without holding Task lifecycle leases", () => {
+  // Both run on the auxiliary call lane, which joins a job's thread before
+  // it releases what the job owns.
+  const lane = read("src/agent/completion/auxiliary.zig");
+  assert.match(
+    lane,
+    /pub fn destroy\(job: \*Job\) void \{[\s\S]*?thread\.join\(\);[\s\S]*?job\.work\.deinit\(\);/,
   );
-  assert.match(job, /thread\.join\(\)/);
-  const task = read("src/product/task/runtime.zig");
-  const preparation = task
-    .split("pub const PreparedPermissionReview = struct {")[1]
-    ?.split("pub fn deinit")[0];
-  assert.ok(preparation);
-  assert.doesNotMatch(
-    preparation,
-    /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
-  );
+  for (const path of [
+    "src/product/control/permission_job.zig",
+    "src/product/control/title_job.zig",
+    "src/product/control/shared_change_job.zig",
+  ]) {
+    const job = read(path);
+    assert.doesNotMatch(
+      job,
+      /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
+    );
+    assert.match(job, /agent\.auxiliary\.Jobs\(Work, capacity\)/);
+  }
+  for (const [path, marker] of [
+    [
+      "src/product/task/permission.zig",
+      "pub const PreparedPermissionReview = struct {",
+    ],
+    ["src/product/task/automatic_title.zig", "pub const Prepared = struct {"],
+    ["src/product/task/shared_changes.zig", "pub const Prepared = struct {"],
+  ]) {
+    const preparation = read(path).split(marker)[1]?.split("pub fn deinit")[0];
+    assert.ok(preparation);
+    assert.doesNotMatch(
+      preparation,
+      /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
+    );
+  }
 });
 
 test("Product Task kernels have one physical home without taking the executor", () => {
@@ -3171,13 +3401,11 @@ test("Product Task kernels have one physical home without taking the executor", 
   assert.match(taskExecution, /pub fn cancelRun\(/);
   assert.match(taskExecution, /pub fn executeCompact\(/);
   assert.match(taskExecution, /pub fn cancelCompact\(/);
-  assert.match(
+  // The automatic title is not the Run worker's: Product Control requests
+  // it as an auxiliary call of its own, from data Task prepared for it.
+  assert.doesNotMatch(
     taskExecution,
-    /title_execution: \?execution_binding\.OwnedTaskExecution/,
-  );
-  assert.match(
-    taskExecution,
-    /if \(self\.title_execution\) \|\*execution\| execution\.deinit\(\)/,
+    /title_execution|title_credential|generateAutomaticTitle|CompletionFactory/,
   );
   const automaticTitle = taskState.match(
     /pub const AutomaticTitle = struct \{[\s\S]*?\n\};/,
@@ -3643,12 +3871,16 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
     controlRuntime,
     /fn validMcpAuthorizationTransition|fn mcpServerMutationBusy|fn mcpPendingReauthorization|fn mcpScopeSetAddsRequirement|fn prepareMcpPendingReauthorization|fn installMcpPendingReauthorization|fn mcpServerToolsForAdmission|fn buildMcpOauthRefreshBinding|fn buildMcpRefreshAllowlists|fn mcpExpectedGenerationMatches|fn replaceMcpAdmission|fn blockMcpAdmissionForCurrentState|fn recoveryMcpGeneration/,
   );
-  for (const name of [
-    "rearmMcpRefreshTimerNoFail",
-    "commitMcpRefreshJobNoFail",
-  ]) {
-    assert.match(controlRuntime, new RegExp(`fn ${name}\\b`));
+  // The refresh job's outcome, the catalog's freshness and the refresh
+  // timer are MCP's: Control only forwards a wake to them (PR 5, S11). It
+  // used to pin Control's own forwarders by name.
+  for (const name of ["syncRefreshJob", "syncFreshness", "rearmRefreshTimer"]) {
+    assert.match(runtime, new RegExp(`pub fn ${name}\\b`));
   }
+  assert.doesNotMatch(
+    controlRuntime,
+    /fn (?:armRefreshRetry|armRefreshAt|refreshRetryDelay)\b|refresh_timer\.arm/,
+  );
   assert.doesNotMatch(
     controlRuntime,
     /fn commitMcpMutation|fn mcpAdmissionForTarget|\.prepare(?:Create|Update|Remove|Approve|Capture|Oauth|Begin|Complete|Clear|Require)[A-Z]|\.commitPrepared(?:Mutation|OauthOperationState)/,
@@ -3735,7 +3967,7 @@ test("Account owns platform ports while Application binds Native SDK effects", (
   assert.match(binding, /\.get_refresh_token_fn = getRefreshToken/);
   assert.match(binding, /\.delete_refresh_token_fn = deleteRefreshToken/);
   assert.match(app, /account_platform_binding\.Adapter\.init/);
-  assert.match(app, /models_management\.start\(\s*self\.account_path,/);
+  assert.match(app, /models_management\.start\(\s*self\.modelsFiles\(\),/);
   assert.match(
     app,
     /coordinator\.shutdown\(\);[\s\S]*coordinator\.drain\(\);[\s\S]*binding\.deinit\(\)/,
@@ -3839,7 +4071,11 @@ test("Product history schema consumes only the Foundation SQL contract", () => {
         /\b([A-Za-z_]\w*)\.addImport\("product_control_history_schema",/g,
       ),
     ].map((match) => match[1]),
-    ["history_schema_tests_module", "product_control"],
+    [
+      "history_schema_fixture_module",
+      "history_schema_tests_module",
+      "product_control",
+    ],
   );
   assert.match(build, /"test-product-history-schema"/);
   assert.match(
@@ -3915,26 +4151,79 @@ test("the locked AgentCore bindings assemble the module build.zig replicates", (
     join(packageRoot, "bindings/zig/build.zig"),
     "utf8",
   );
-  const sources = [
-    ...source.matchAll(/\.root_source_file = b\.path\("([^"]+)"\)/g),
-  ]
-    .map((match) => match[1])
-    .sort();
+  // The binding's module graph: the module it exports as `metask_agentcore`,
+  // its root source and the source of every module it imports, by import
+  // name. A source is named relative to the binding's own directory, either
+  // as `b.path("src/x.zig")` or from the package root as
+  // `root.path(b, x_file)`, where `root` is the package root and
+  // `const x_file = "bindings/zig/src/x.zig"`. Any other spelling stays
+  // unresolved and fails the comparison below.
+  const packageRoots = new Set(
+    [
+      ...source.matchAll(
+        /\bconst (\w+): std\.Build\.LazyPath = \.\{ \.cwd_relative = package_root \};/g,
+      ),
+    ].map((match) => match[1]),
+  );
+  const constants = new Map(
+    [...source.matchAll(/\bconst (\w+) = "([^"]+)";/g)].map((match) => [
+      match[1],
+      match[2],
+    ]),
+  );
+  const bindingSource = (expression) => {
+    const own = /^b\.path\("([^"]+)"\)$/.exec(expression);
+    if (own) return own[1];
+    const named = /^(\w+)\.path\(b, (\w+)\)$/.exec(expression);
+    const path = named && packageRoots.has(named[1]) && constants.get(named[2]);
+    return path && path.startsWith("bindings/zig/")
+      ? path.slice("bindings/zig/".length)
+      : `unresolved ${expression}`;
+  };
+  const sdkModules = new Map(
+    [
+      ...source.matchAll(
+        /\bconst (\w+) = b\.(?:createModule\(|addModule\("[^"]+", )\.\{\s*\.root_source_file = ([^\n]+?),\n/g,
+      ),
+    ].map((match) => [match[1], bindingSource(match[2])]),
+  );
+  const exported =
+    /\bconst (\w+) = b\.addModule\("metask_agentcore", \.\{/.exec(source)?.[1];
+  assert.ok(exported, `${target}: ${drift}`);
+  const sdkGraph = {
+    root: sdkModules.get(exported),
+    imports: Object.fromEntries(
+      [
+        ...source.matchAll(
+          new RegExp(`\\b${exported}\\.addImport\\("([^"]+)", (\\w+)\\)`, "g"),
+        ),
+      ]
+        .map((match) => [match[1], sdkModules.get(match[2])])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ),
+  };
   assert.deepEqual(
-    sources,
+    [sdkGraph.root, ...Object.values(sdkGraph.imports)].sort(),
     ["src/protocol.zig", "src/root.zig", "src/types.zig"],
     `${target}: ${drift}`,
   );
-  const imports = [...source.matchAll(/\bmodule\.addImport\("([^"]+)"/g)]
-    .map((match) => match[1])
-    .sort();
   assert.deepEqual(
-    imports,
-    ["metask_agentcore_protocol", "metask_agentcore_types"],
+    sdkGraph,
+    {
+      root: "src/root.zig",
+      imports: {
+        metask_agentcore_protocol: "src/protocol.zig",
+        metask_agentcore_types: "src/types.zig",
+      },
+    },
     `${target}: ${drift}`,
   );
-  assert.match(source, /b\.addModule\("metask_agentcore", \.\{/, drift);
-  assert.match(source, /\bmodule\.addObjectFile\(/, drift); // And our side names the same three sources and two import names.
+  assert.match(
+    source,
+    new RegExp(`\\b${exported}\\.addObjectFile\\(`),
+    `${target}: ${drift}`,
+  );
+  // And our side composes the same graph from the same three sources.
   const build = read("build.zig");
   const opens = build.indexOf("const sdk_types = b.createModule(");
   const closes = build.indexOf("sdk.link_libc = bundle.link_libc;");
@@ -3943,22 +4232,22 @@ test("the locked AgentCore bindings assemble the module build.zig replicates", (
     "build.zig no longer composes the AgentCore module between sdk_types and sdk.link_libc",
   );
   const replication = build.slice(opens, closes);
-  for (const file of ["types.zig", "protocol.zig", "root.zig"]) {
-    assert.match(
-      replication,
-      new RegExp(
-        `bundle\\.bindings_source_root, "${file.replace(".", "\\.")}"`,
+  const ourModules = new Map(
+    [
+      ...replication.matchAll(
+        /\bconst (\w+) = b\.createModule\(\.\{\s*\.root_source_file = \.\{ \.cwd_relative = b\.pathJoin\(&\.\{ bundle\.bindings_source_root, "([^"]+)" \}\) \},/g,
       ),
-      `build.zig stopped composing ${file} from the bundle: ${drift}`,
-    );
-  }
-  for (const name of ["metask_agentcore_types", "metask_agentcore_protocol"]) {
-    assert.match(
-      replication,
-      new RegExp(`sdk\\.addImport\\("${name}",`),
-      `build.zig stopped wiring ${name}: ${drift}`,
-    );
-  }
+    ].map((match) => [match[1], `src/${match[2]}`]),
+  );
+  const ours = {
+    root: ourModules.get("sdk"),
+    imports: Object.fromEntries(
+      [...replication.matchAll(/\bsdk\.addImport\("([^"]+)", (\w+)\)/g)]
+        .map((match) => [match[1], ourModules.get(match[2])])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ),
+  };
+  assert.deepEqual(ours, sdkGraph, `build.zig: ${drift}`);
 });
 
 test("MetaWork Agent capability shaping stays private to Agent", () => {
@@ -4089,6 +4378,127 @@ function usesStandardLog(source) {
   return members.some(([, receiver]) => standard.has(receiver));
 }
 
+/**
+ * Comparisons of the folder a shared Task was saved in, letter by letter. The
+ * folder may have been moved since, with a link left in its place: whether it
+ * is the one in use, only `saved_change.sameDirectory` tells. Finds a `.root`
+ * given to a comparison in a file that knows shared Tasks, also by the name of
+ * a constant it was put in, or of a parameter it is passed as in that file.
+ */
+function storedFolderComparisons(file, source) {
+  if (file === "src/agent/session/saved_change.zig") return [];
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  if (
+    !/\b(?:shared_session|saved_change|[sS]haredTarget|UnmadeSession)\b|\bdurable\.shared\b/u.test(
+      code,
+    )
+  )
+    return [];
+  // From the bracket at `open` to the one that closes it.
+  const bracketed = (open) => {
+    const [start, stop] = code[open] === "(" ? "()" : "{}";
+    let end = open + 1;
+    for (let depth = 1; end < code.length && depth > 0; end += 1)
+      depth += code[end] === start ? 1 : code[end] === stop ? -1 : 0;
+    return code.slice(open, end);
+  };
+  const names = [
+    ...code.matchAll(
+      /\b(?:const|var)\s+(\w+)\s*(?::[^=;]+)?=\s*[^;{]*\.root\b\s*(?:orelse[^;]*)?;/gu,
+    ),
+  ].map(([, name]) => name);
+  const scopes = [{ text: code, names }];
+  for (const [declared, name] of code.matchAll(/\bfn\s+(\w+)\(/gu)) {
+    const at = code.indexOf(declared) + declared.length - 1;
+    const parameters = bracketed(at);
+    const calls = [
+      ...code.matchAll(new RegExp(`(?<!fn\\s)\\b${name}\\(`, "gu")),
+    ].map((call) => bracketed(call.index + call[0].length - 1));
+    const passed = [...parameters.matchAll(/(\w+)\s*:/gu)]
+      .map(([, parameter]) => parameter)
+      .filter((_, index) =>
+        calls.some((call) =>
+          /\.root$/u.test(call.slice(1, -1).split(",")[index]?.trim() ?? ""),
+        ),
+      );
+    if (passed.length > 0)
+      scopes.push({
+        text: bracketed(code.indexOf("{", at + parameters.length)),
+        names: passed,
+      });
+  }
+  const found = new Set();
+  for (const scope of scopes) {
+    const stored = new RegExp(
+      `\\.root\\b${scope.names.map((name) => `|(?<![.\\w])${name}\\b`).join("")}`,
+      "u",
+    );
+    for (const call of scope.text.matchAll(
+      /\b(?:mem\.(?:eql|order|startsWith|endsWith|indexOf)|ascii\.\w*IgnoreCase|spelledAlike)(?=\()/gu,
+    )) {
+      let end = call.index + call[0].length + 1;
+      for (let depth = 1; end < scope.text.length && depth > 0; end += 1)
+        depth += scope.text[end] === "(" ? 1 : scope.text[end] === ")" ? -1 : 0;
+      const text = scope.text.slice(call.index, end);
+      if (stored.test(text)) found.add(`${file}: ${text}`);
+    }
+  }
+  return [...found];
+}
+
+/**
+ * Where the same spelling saves asking the disk, and another decides nothing:
+ * an opening then waits for a look, and folders are listed once more.
+ */
+const spelledAlikeUses = new Set([
+  "src/product/control/shared_watch.zig: spelledAlike(root, target.root)",
+  "src/product/control/shared_watch.zig: spelledAlike(known.root, root)",
+  "src/product/task/sharing_runtime.zig: spelledAlike(known, saved.root)",
+]);
+
+test("only one function tells whether a shared Task's folder is the one in use", () => {
+  const found = zigFiles("src/").flatMap((file) =>
+    storedFolderComparisons(file, read(file)),
+  );
+  assert.deepEqual(new Set(found), spelledAlikeUses);
+});
+
+test("the shared folder rule rejects comparisons letter by letter", () => {
+  const knows = 'const saved_change = @import("x");\n';
+  for (const source of [
+    "if (std.mem.eql(u8, session.root, directory)) {}",
+    "const same = std.mem.eql(u8, folder orelse return, (binding.root));",
+    "if (std.ascii.eqlIgnoreCase(task.durable.shared.binding().?.root, root)) {}",
+    "const kept = target.root;\nif (!mem.eql(u8, root, kept)) {}",
+    "if (saved_change.spelledAlike(binding.root, root)) return .same;",
+    "fn elsewhere(root: []const u8, saved: []const u8) bool {\n  return !std.mem.eql(u8, saved, root);\n}\nconst moved = elsewhere(root, target.root);",
+  ])
+    assert.equal(
+      storedFolderComparisons("src/product/x.zig", knows + source).length,
+      1,
+      source,
+    );
+  for (const source of [
+    "const same = try saved_change.sameDirectory(arena, io, root, binding.root);",
+    "if (std.mem.eql(u8, id, &binding.session_id)) use(binding.root);",
+    "// std.mem.eql(u8, binding.root, root)",
+    'test "a" { try expect(std.mem.eql(u8, binding.root, root)); }',
+  ])
+    assert.deepEqual(
+      storedFolderComparisons("src/product/x.zig", knows + source),
+      [],
+      source,
+    );
+  // Folders of something else, in a file that knows nothing of shared Tasks.
+  assert.deepEqual(
+    storedFolderComparisons(
+      "src/product/x.zig",
+      "std.mem.eql(u8, info.root, root)",
+    ),
+    [],
+  );
+});
+
 test("product logging uses registered events", () => {
   for (const file of zigFiles("src/"))
     assert.equal(usesStandardLog(read(file)), false, file);
@@ -4137,36 +4547,38 @@ test("only the typed logging contract submits fields to the sink", () => {
   );
 });
 
-test("Native compatibility seams have exact owners and symbol allowlists", () => {
-  const compatFiles = zigFiles("src/native_sdk_compat/");
-  const compatSource = compatFiles.map(read).join("\n");
-  assert.doesNotMatch(
-    compatSource + read("src/app/window.zig"),
-    /system_webview_drag_region|startWindowDrag/,
-  );
+test("Native SDK use needs no compatibility seam", () => {
+  // Every former seam became a Native SDK path or moved to the owner that
+  // needs it: the compatibility directory and its build wiring are gone.
+  assert.ok(!existsSync(new URL("src/native_sdk_compat/", root)));
+  assert.doesNotMatch(read("build.zig"), /native_sdk_compat|_compat"/);
   const window = read("src/app/window.zig");
-  for (const path of [
-    "src/native_sdk_compat/system_webview_resize.zig",
-    "src/native_sdk_compat/system_webview_resize/windows.zig",
-    "src/native_sdk_compat/system_webview_startup_window.zig",
-    "src/native_sdk_compat/system_webview_startup_window/windows.zig",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired window seam: ${path}`);
+  assert.doesNotMatch(window, /system_webview_drag_region|startWindowDrag/);
   assert.doesNotMatch(
-    compatSource + window + read("src/app/platform.zig"),
+    window + read("src/app/platform.zig"),
     /system_webview_resize|system_webview_startup_window|SetWindowsHookEx|SetWindowSubclass/,
   );
-  const instancePath = "src/native_sdk_compat/app_single_instance.zig";
-  const instanceWindowsPath =
-    "src/native_sdk_compat/app_single_instance/windows.zig";
-  const instanceMacosPath =
-    "src/native_sdk_compat/app_single_instance/macos.zig";
-  // HTML outputs go to the default browser through Runtime.defaultApp and
-  // Runtime.openPath; the platform code that did it is gone.
-  assert.ok(
-    !existsSync(
-      new URL("src/native_sdk_compat/output_browser_handoff.zig", root),
-    ),
+  // Single instance is the Native SDK's ownership, scoped to the data root,
+  // with Application's own lease and texts; MetaWork's own launch protocol is
+  // gone.
+  for (const path of [
+    "src/app/single_instance.zig",
+    "src/app/single_instance_coordinator.zig",
+  ])
+    assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
+  assert.doesNotMatch(read("build.zig"), /test-installed-host/);
+  // An HTML file opened in the default browser goes as its local web site,
+  // through the system opener and only with the URL the site owner built:
+  // http://127.0.0.1:<port>/<name>. Only from the root of a directory the
+  // user chose does it go as a file, through Runtime.defaultApp and
+  // Runtime.openPath.
+  const asSite = read("src/app/platform.zig").match(
+    /\n {4}fn opensAsSite\([\s\S]*?\n {4}\}\n/,
+  )?.[0];
+  assert.ok(asSite);
+  assert.match(
+    asSite,
+    /return root == \.own or std\.mem\.indexOfScalar\(u8, relative, '\/'\) != null;/,
   );
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
@@ -4174,7 +4586,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
   );
   const browserOpen = platformAdapter.match(
-    /\.browser => \{[\s\S]*?\n {16}\},/,
+    /\.browser => if \(opensAsSite\(self\.root_kind, self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
   )?.[0];
   assert.ok(browserOpen);
   assert.match(
@@ -4182,81 +4594,170 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
   );
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
-  const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
-  assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
-    "CoTaskMemFree",
-    "FreeLibrary",
-    "GetProcAddress",
-    "GetUserPreferredUILanguages",
-    "LoadLibraryExW",
-  ]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("windows_logging")'),
-    ),
-    ["src/app/logging.zig"],
-  );
-  const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
-  assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
-    "AssignProcessToJobObject",
-    "CreateJobObjectW",
-    "ResumeThread",
-    "SetInformationJobObject",
-  ]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_mcp_process_compat")'),
-    ),
-    ["src/app/mcp_platform.zig"],
+  const siteOpen = platformAdapter.match(
+    /\n {8}fn openSite\(self: \*FileEffect\) !void \{[\s\S]*?\n {8}\}\n/,
+  )?.[0];
+  assert.ok(siteOpen);
+  assert.match(
+    siteOpen,
+    /const url = sites\.activate\(site\) catch[\s\S]*services_value\.openExternalUrl\(url\) catch/,
   );
   assert.doesNotMatch(
-    read(mcpProcess),
-    /CreateProcess|CreatePipe|ReadFile|WriteFile/,
+    siteOpen,
+    /openPath|defaultApp|directoryFileUrl|absolutePath|nativePath|"http/,
   );
-  // Office resource publication and MCP quarantine are exclusive renames
-  // through Application's Foundation fs engine, not compatibility seams.
-  for (const path of [
-    "src/native_sdk_compat/office_resource_publish.zig",
-    "src/native_sdk_compat/mcp_quarantine.zig",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
-  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
-    assert.doesNotMatch(
-      read(file),
-      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
-      file,
-    );
+  // The Task panel's web pages take it from the same site, and are the only
+  // other place one goes: the adapter hands them the site and no URL.
+  const sitePage = platformAdapter.match(
+    /\n {8}fn showIn\(self: \*FileEffect, [\s\S]*?\n {8}\}\n/,
+  )?.[0];
+  assert.ok(sitePage);
+  assert.match(
+    sitePage,
+    /output_file\.revalidateName\([\s\S]*sites\.activate\(site\);\s*pages\.openFile\(page\.id, page\.bounds, site, self\.relative\)/,
+  );
+  assert.doesNotMatch(
+    sitePage,
+    /openExternalUrl|openPath|absolutePath|\.url\(\)|"http/,
+  );
+  // The adapter activates a site in those two places, with what its worker
+  // prepared; the URL is built only from the site owner's port and the name
+  // the request rules accept.
+  assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 2);
+  // A file that is no web page is a site of that one file.
+  assert.match(
+    platformAdapter,
+    /self\.site = if \(output_file\.openKind\(self\.relative\) == \.browser\)\s*try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)\s*else\s*try sites\.prepareAlone\(self\.root, self\.relative, cancelled\);/,
+  );
+  // What a Workspace's root is, and so how an HTML file in it opens and how
+  // much of it a site serves, is Product's to say from the Workspace's kind.
+  // The Renderer names none.
+  assert.match(
+    read("src/product/control/files.zig"),
+    /fn rootKindOf\(kind: product_workspace\.Kind\) control_ports\.RootKind \{\s*return switch \(kind\) \{\s*\.automatic => \.own,\s*\.manual => \.chosen,/,
+  );
+  assert.doesNotMatch(
+    read("src/bridge/dispatcher.zig").split(/\ntest "/u, 1)[0] +
+      read("src/bridge/handlers.zig"),
+    /RootKind|root_kind|own_root/,
+  );
+  // What the files run, before their tests.
+  const production = (file) =>
+    read(file).split("\nconst testing = std.testing;")[0];
+  const siteOwner = production("src/app/web_site.zig");
+  const siteRules = production("src/app/web_site_request.zig");
+  assert.match(siteRules, /pub const loopback_host = "127\.0\.0\.1";/);
+  assert.equal([...siteRules.matchAll(/"http:\/\//g)].length, 1);
+  assert.doesNotMatch(siteOwner.replace('"http://".len', ""), /"http:\/\//);
+  assert.match(
+    siteRules,
+    /writer\.print\("http:\/\/" \+\+ loopback_host \+\+ ":\{d\}\/", \.\{port\}\)/,
+  );
+  // A site listens on the loopback address only, through the exclusive
+  // listener, never answers with CORS, and hands nothing to the system
+  // itself.
+  assert.match(siteOwner, /return loopback_listen\.listen\(port, 16\);/);
+  assert.doesNotMatch(siteOwner, /\.listen\(io|reuse_address/);
+  const listener = read("src/foundation/loopback_listen.zig").replace(
+    /^\s*\/\/.*$/gm,
+    "",
+  );
+  assert.match(listener, /const loopback_address: u32 = 0x7f00_0001;/);
+  assert.match(listener, /\.address = \.\{ \.ip4 = \.loopback\(port\) \}/);
+  assert.doesNotMatch(listener, /REUSEPORT|INADDR_ANY|\.unspecified/);
+  assert.doesNotMatch(
+    siteOwner + siteRules,
+    /openExternalUrl|openPath|Access-Control-Allow|\.unspecified|0\.0\.0\.0|INADDR_ANY/,
+  );
+  // The Bridge and the Renderer never name a site, its port or its URL.
+  assert.doesNotMatch(
+    read("src/bridge/dispatcher.zig") +
+      read("src/bridge/web_page.zig") +
+      read("src/bridge.zig"),
+    /web_site|WebSite|web-sites/,
+  );
+  // Of a page on its own site Application reports the file alone.
+  assert.match(
+    read("src/app/web_pages.zig"),
+    /\.address = if \(shown == null\) address else null,\s*\.file = shown,/,
+  );
+  // The WebView engine comes from the SDK, no process reads the system
+  // language, and ⌘Q is an ordinary shutdown.
+  assert.doesNotMatch(
+    zigFiles("src/").map(read).join("\n"),
+    /windows_logging|GetUserPreferredUILanguages|preferredLanguages|WebView2Loader|MenuQuit|menu_quit/,
+  );
+  assert.match(read("src/app.zig"), /native_runtime\.webEngine\(&buffer\)/);
+  // The MCP process tree's Windows Job is part of Application's MCP
+  // platform, beside the POSIX process group. Job lifecycle and its fallback
+  // termination stay here; spawn and pipes stay with std.
+  const mcpPlatform = read("src/app/mcp_platform.zig");
+  const windowsJob = mcpPlatform.match(
+    /\nconst WindowsJob = struct \{[\s\S]*?\n\};\n/,
+  )?.[0];
+  assert.ok(windowsJob, "the MCP Windows Job lives in mcp_platform.zig");
+  assert.deepEqual(externSymbols(windowsJob, ["kernel32"]), [
+    "AssignProcessToJobObject",
+    "CreateJobObjectW",
+    "QueryInformationJobObject",
+    "ResumeThread",
+    "SetInformationJobObject",
+    "TerminateJobObject",
+    "TerminateProcess",
+  ]);
+  // The reaper owns process waits and their errors, plus its OS wakeup.
+  assert.deepEqual(
+    externSymbols(read("src/app/mcp_child_reaper.zig"), ["kernel32"]),
+    [
+      "AcquireSRWLockExclusive",
+      "CreateEventW",
+      "DuplicateHandle",
+      "GetTickCount64",
+      "ReleaseSRWLockExclusive",
+      "SetEvent",
+      "Sleep",
+      "WaitForSingleObject",
+    ],
+  );
+  assert.doesNotMatch(
+    mcpPlatform,
+    /extern "kernel32" fn (?:CreateProcess|CreatePipe|ReadFile|WriteFile)/,
+  );
+  // Office resource publication is gone: the built-in Office Skill ships
+  // with the application.
+  assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
+  assert.doesNotMatch(
+    mcpPlatform,
+    /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+  );
   assert.doesNotMatch(
     read("src/product/mcp/configuration.zig"),
     /renameatx_np|renamePreserve\(/,
   );
+  // Every damaged configuration file is set aside in one place, by a rename
+  // that replaces nothing, through Application's Foundation fs engine.
+  const configFile = read("src/product/config_file.zig");
   assert.match(
-    read("src/app/office_skills.zig"),
-    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
+    configFile,
+    /files\.move\(self\.io, dir, self\.name, dir, name, \.exclusive, null\)/,
   );
-  assert.match(
-    read("src/app/mcp_platform.zig"),
-    /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
-  );
-  assert.match(
-    read("src/app/stores.zig"),
-    /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
-  );
+  const configOwners = [
+    "src/product/schedule/persistence.zig",
+    "src/product/models/providers.zig",
+    "src/product/mcp/configuration.zig",
+    "src/product/skill/enablement.zig",
+    "src/product/skill/management.zig",
+    "src/product/workspace/configuration.zig",
+    "src/product/memory/store.zig",
+    "src/app/settings.zig",
+    "src/app/web_site_registry.zig",
+  ];
+  for (const path of configOwners) {
+    assert.match(read(path), /config_file\.File\b/, path);
+  }
 
-  assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);
-  assert.ok(
-    !existsSync(
-      new URL("src/native_sdk_compat/system_webview_window_controls.zig", root),
-    ),
-  );
-  assert.ok(
-    !existsSync(
-      new URL(
-        "src/native_sdk_compat/system_webview_window_controls/windows.zig",
-        root,
-      ),
-    ),
-  );
+  // Window controls are Runtime calls.
+  assert.doesNotMatch(window, /system_webview_window_controls/);
   assert.doesNotMatch(window, /\b(?:ShowWindow|IsZoomed|PostMessageW)\b/);
   for (const method of [
     "maximizeWindow",
@@ -4265,31 +4766,9 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
   ]) {
     assert.match(window, new RegExp(`runtime\\.${method}\\(window_id\\)`));
   }
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_app_single_instance_compat")'),
-    ),
-    ["src/app/single_instance_coordinator.zig"],
-  );
-  assert.match(
-    read("build.zig"),
-    new RegExp(instancePath.replaceAll("/", "\\/")),
-  );
-  assert.doesNotMatch(
-    compatSource,
-    /@import\("(?:bridge|workbench|account|agent)(?:\.zig|\/)|\.context\b/,
-  );
   assert.doesNotMatch(
     zigFiles("src/").map(read).join("\n"),
     /(?:services|platform_services)\.context\b|native_sdk\.platform\.windows/,
-  );
-  assert.deepEqual(
-    compatFiles
-      .filter((file) =>
-        read(file).includes("native_sdk.platform.PlatformServices"),
-      )
-      .sort(),
-    [],
   );
 
   assert.doesNotMatch(
@@ -4297,67 +4776,6 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /window-chrome-probe|window_chrome_probe/,
   );
   assert.doesNotMatch(read("src/app.zig"), /runWindowChromeProbe/);
-  assert.deepEqual(
-    externSymbols(read(instanceWindowsPath), [
-      "advapi32",
-      "kernel32",
-      "user32",
-    ]),
-    [
-      "AllowSetForegroundWindow",
-      "CancelSynchronousIo",
-      "CloseHandle",
-      "ConnectNamedPipe",
-      "ConvertSidToStringSidW",
-      "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-      "CreateFileW",
-      "CreateNamedPipeW",
-      "DisconnectNamedPipe",
-      "FlushFileBuffers",
-      "GetCurrentProcess",
-      "GetLastError",
-      "GetLengthSid",
-      "GetNamedPipeServerProcessId",
-      "GetTokenInformation",
-      "LocalFree",
-      "MessageBoxW",
-      "OpenProcess",
-      "OpenProcessToken",
-      "RegGetValueW",
-      "WaitForSingleObject",
-      "ReadFile",
-      "SetNamedPipeHandleState",
-      "Sleep",
-      "WriteFile",
-    ].sort(),
-  );
-  assert.deepEqual(
-    externSymbols(read(instanceMacosPath), ["c", "CoreFoundation"]),
-    [
-      "CFRelease",
-      "CFStringCreateWithCString",
-      "CFUserNotificationDisplayNotice",
-      "CFURLCreateFromFileSystemRepresentation",
-      "CFBundleCopyInfoDictionaryForURL",
-      "CFDictionaryGetValue",
-      "CFEqual",
-      "accept",
-      "bind",
-      "chmod",
-      "close",
-      "confstr",
-      "connect",
-      "getpeereid",
-      "getuid",
-      "listen",
-      "read",
-      "setsockopt",
-      "shutdown",
-      "socket",
-      "unlink",
-      "write",
-    ].sort(),
-  );
 });
 
 test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
@@ -4367,17 +4785,22 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
     /options\.time_context_code = wire\.TIME_CONTEXT_SYSTEM/,
   );
   assert.doesNotMatch(session, /run_time_source|metawork-time-context/);
-  // #201 adds one exception to "no Host context blocks": the Skill the user
-  // selected for a multimodal message travels as a single block labelled
-  // `Selected Skill`, because Core accepts no Skill alongside parts. It holds
-  // two catalog facts and never a date, time zone or clock reading, so Run
-  // dates stay AgentCore's. Any other block, or a second label, is refused.
+  // Two exceptions to "no Host context blocks", one block per Run, neither
+  // holding a date, time zone or clock reading, so Run dates stay
+  // AgentCore's. #201: the Skill the user selected for a multimodal message
+  // travels as a block labelled `Selected Skill`, because Core accepts no
+  // Skill alongside parts; it holds two catalog facts. #701: a recovery Run
+  // carries Product's account of a turn the Conversation lost as a block
+  // labelled `MetaWork recovery`, written from the Task's own records. Any
+  // other block, or another label, is refused.
   assert.deepEqual(
     [...session.matchAll(/options\.context_block(?:s|_count)\s*=\s*([^;]+);/g)]
       .map((match) => match[0].replace(/\s+/g, " "))
       .sort(),
     [
       "options.context_block_count = 1;",
+      "options.context_block_count = 1;",
+      "options.context_blocks = @ptrCast(&input.recovery.block);",
       "options.context_blocks = @ptrCast(selected_skill_block);",
     ],
   );
@@ -4385,10 +4808,24 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
     session,
     /if \(input\.multimodal\.selected_skill_block\) \|\*selected_skill_block\| \{/,
   );
+  assert.match(session, /if \(input\.\* == \.recovery\) \{/);
   const blockOwners = zigFiles("src/").filter((path) =>
     /ContextBlockV1/.test(read(path)),
   );
-  assert.deepEqual(blockOwners.sort(), ["src/agent/session/multimodal.zig"]);
+  assert.deepEqual(blockOwners.sort(), [
+    "src/agent/session.zig",
+    "src/agent/session/multimodal.zig",
+  ]);
+  assert.deepEqual(
+    [...session.matchAll(/\bblock\.label = ([^;]+);/g)].map(
+      (match) => match[1],
+    ),
+    ["sdk.bytesView(surface.recovery_note_label)"],
+  );
+  assert.match(
+    read("src/agent/session/surface.zig"),
+    /pub const recovery_note_label = "MetaWork recovery";/,
+  );
   const multimodal = read("src/agent/session/multimodal.zig");
   assert.deepEqual(
     [...multimodal.matchAll(/\.label = ([^;]+);/g)].map((match) => match[1]),
@@ -4415,48 +4852,232 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
   );
 });
 
+// docs/data-storage.md, "放哪里": each owner of a user configuration file is
+// handed that one file (src/product/config_file.zig, `File`). It never looks
+// at where the file is, and writes it in no other way.
+const configFileOwners = [
+  "src/product/schedule/persistence.zig",
+  "src/product/models/providers.zig",
+  "src/product/models/runtime.zig",
+  "src/product/models/ports.zig",
+  "src/product/mcp/configuration.zig",
+  "src/product/skill/enablement.zig",
+  "src/product/workspace/configuration.zig",
+  "src/app/settings.zig",
+  "src/app/web_site_registry.zig",
+  "src/app/mcp_startup.zig",
+  "src/app/stores.zig",
+];
+
+function configFileOwnerViolations(file, source) {
+  const code = zigWithoutTests(source);
+  // An owner's store, where it has one: beside it are its test helpers.
+  const store =
+    code.match(
+      /\npub const (?:FileStore|Store) = struct \{[\s\S]*?\n\};/u,
+    )?.[0] ?? code;
+  // These two only pass their files on.
+  const passesOn = [
+    "src/app/stores.zig",
+    "src/product/models/runtime.zig",
+  ].includes(file);
+  return [
+    ...store.matchAll(
+      /\b(?:file|registry|transaction)\.(?:directory|name|files)\b/gu,
+    ),
+    ...(passesOn
+      ? []
+      : store.matchAll(
+          /\b(?:createDirPathOpen|openDirAbsolute|createFile|deleteFile)\(|\.rename\(/gu,
+        )),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+/** Only Application's composition says where a configuration file is. */
+function configDirectoryViolations(file, source) {
+  if (["src/app/config_files.zig", "src/app/earlier_places.zig"].includes(file))
+    return [];
+  return [
+    ...zigWithoutTests(source).matchAll(
+      /\b(?:directory|get|path)\((?:[^()]*,\s*)?\.(?:settings|account|mcp)\)/gu,
+    ),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("a configuration file's owner is handed that one file, and no path", () => {
+  for (const file of configFileOwners)
+    assert.deepEqual(configFileOwnerViolations(file, read(file)), [], file);
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(configDirectoryViolations(file, read(file)), [], file);
+  for (const source of [
+    "const dir = try std.Io.Dir.openDirAbsolute(io, self.file.directory, .{});",
+    "try dir.rename(temp_name, dir, target, io);",
+    "const file = try dir.createFile(io, temp_name, .{});",
+    "const beside = self.registry.name;",
+  ])
+    assert.notDeepEqual(
+      configFileOwnerViolations(configFileOwners[0], source),
+      [],
+      source,
+    );
+  for (const source of [
+    "const settings = paths_state.directory(.settings);",
+    "const mcp = directories.get(.mcp);",
+    "const path = try data_directories.path(allocator, root, .account);",
+  ])
+    assert.notDeepEqual(
+      configDirectoryViolations("src/app.zig", source),
+      [],
+      source,
+    );
+});
+
+// docs/data-storage.md, "放哪里": a module is handed its own registered
+// directory (src/app/data_directories.zig), never the data directory.
+const wholeDataDirectoryUses = (source) =>
+  source
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith("//") && /\bdataDir\(\)/u.test(line))
+    .sort();
+
+test("only the owners of the whole data directory are handed it", () => {
+  const uses = Object.fromEntries(
+    zigFiles("src/")
+      // The accessor's own file, and tests whose fixture has one of its own.
+      .filter(
+        (file) =>
+          file !== "src/app/paths.zig" &&
+          file !== "src/app/identity_migration/tests.zig",
+      )
+      .map((file) => [file, wholeDataDirectoryUses(read(file))])
+      .filter(([, lines]) => lines.length !== 0),
+  );
+  const lease =
+    "var lease = (try instance_lease.tryAcquire(init.io, paths.dataDir())) orelse";
+  assert.deepEqual(uses, {
+    "src/app.zig": [
+      // The sensitive places, and Product's check over the whole directory.
+      ".data = paths_state.dataDir(),",
+      ".product_data_root = paths_state.dataDir(),",
+      // Ownership of the directory itself.
+      "const claim = instance.claim(init.io, init.gpa, init.minimal.args, paths_state.dataDir());",
+      "var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {",
+      // The execution process, which closes it to the Agent.
+      ".data_root = paths_state.dataDir(),",
+      // The check that sessions shared with MetaCodes stay out of it.
+      ".data_root = paths_state.dataDir(),",
+      // The identity migration, before and after history, and on request.
+      ".data_dir = paths_state.dataDir(),",
+      ".data_dir = paths_state.dataDir(),",
+      "app.migration_data_dir = paths_state.dataDir();",
+      // The message cache earlier releases kept in it (transition T7).
+      "config_files.earlier_places.removeMessageCache(init.io, cache_files, paths_state.dataDir());",
+    ].sort(),
+    // The evaluations take the lease; memory's also protects the directory.
+    "src/app/memory_account_eval.zig": [
+      ".data = paths.dataDir(),",
+      `${lease} {`,
+    ],
+    "src/app/permission_review_account_eval.zig": [
+      `${lease} return error.DataRootLeaseHeld;`,
+    ],
+    "src/app/title_account_eval.zig": [`${lease} {`],
+  });
+  // A module given the root under a name already listed still shows.
+  const app = read("src/app.zig");
+  assert.notDeepEqual(
+    wholeDataDirectoryUses(`${app}\n    .data_root = paths_state.dataDir(),`),
+    uses["src/app.zig"],
+  );
+});
+
 test("Application arbitrates single-instance ownership before business owners", () => {
   const app = read("src/app.zig");
   const platform = read("src/app/platform.zig");
-  const arbitration = app.indexOf("single_instance_state.init(");
+  const claim = app.indexOf("instance.claim(init.io");
+  const lease = app.indexOf("instance_lease.acquireWithin(");
+  const launches = app.indexOf("instance.Launches.open(");
   const frontend = app.indexOf("frontend.resolveAssetRoot(");
   const stores = app.indexOf("stores_state.initRelocating(");
-  assert.ok(arbitration >= 0);
-  assert.ok(frontend > arbitration);
-  assert.ok(stores > arbitration);
+  // A startup migration that moves the data root (the macOS identity
+  // migration) finishes before Paths creates it and the SDK claims it.
+  const moveRoot = app.indexOf("migration.before_data_root");
+  const pathsInit = app.indexOf("paths_state.init(");
+  assert.ok(moveRoot >= 0 && pathsInit > moveRoot && claim > pathsInit);
+  assert.ok(claim >= 0 && lease > claim && launches > lease);
+  assert.ok(frontend > launches);
+  assert.ok(stores > launches);
+  // A secondary leaves before the lease, the stores and the Runtime.
+  const secondary = app.slice(claim, lease);
+  assert.match(secondary, /\.secondary => \|result\| \{/u);
   assert.match(
-    app.slice(arbitration, frontend),
-    /if \(disposition == \.secondary\) return;/u,
+    secondary,
+    /if \(result == \.delivered\) \{[\s\S]*?return;\s*\}/u,
   );
-  assert.doesNotMatch(app.slice(arbitration, frontend), /notify_fn/u);
+  assert.match(secondary, /std\.process\.exit\(result\.exitCode\(\)\);/u);
+  // The claim's scope is the canonical data root, never the bundle id: a
+  // test's temporary data root must never reach a person's running MetaWork.
+  const instance = read("src/app/instance.zig");
+  assert.match(
+    instance,
+    /native_sdk\.single_instance\.claim\(io, gpa, args, \.\{ \.root = canonical_data_root \}\)/u,
+  );
+  // The startup boxes are Application's own: one file beside instance.zig
+  // with the four system calls they need, imported by instance.zig alone.
+  assert.ok(!existsSync(new URL("src/foundation/system_alert.zig", root)));
+  assert.deepEqual(
+    externSymbols(read("src/app/instance_alert.zig"), [
+      "user32",
+      "CoreFoundation",
+    ]),
+    [
+      "CFRelease",
+      "CFStringCreateWithBytes",
+      "CFUserNotificationDisplayNotice",
+      "MessageBoxW",
+    ],
+  );
+  assert.deepEqual(
+    zigFiles("src/").filter((file) =>
+      read(file).includes('@import("instance_alert.zig")'),
+    ),
+    ["src/app/instance.zig"],
+  );
+  assert.doesNotMatch(instance, /\.app = /u);
+  // The runner never claims a second, bundle-scoped ownership.
+  assert.doesNotMatch(read("app.zon"), /\.single_instance\s*=/u);
+
   const start = app.match(/fn start\([\s\S]*?fn stop\(/u)?.[0];
   assert.ok(start, "Application startup must remain explicit");
-  assert.ok(start.indexOf("platform.start(native_runtime)") >= 0);
-  assert.ok(start.indexOf("coordinator.bindWakeAndDrain(") >= 0);
-  assert.ok(
-    start.indexOf("platform.start(native_runtime)") <
-      start.indexOf("coordinator.bindWakeAndDrain("),
+  const bind = start.indexOf(
+    "launches.bind(&native_runtime.options.platform.services);",
   );
+  assert.ok(bind > start.indexOf("platform.start(native_runtime)"));
+  assert.ok(start.indexOf("self.drainLaunches();") > bind);
 
   const stop = app.match(/fn stop\([\s\S]*?fn event\(/u)?.[0];
   assert.ok(stop, "Application stop lifecycle must remain explicit");
-  assert.ok(stop.indexOf("coordinator.stopIngress();") >= 0);
-  assert.ok(
-    stop.indexOf("coordinator.stopIngress();") <
-      stop.indexOf("dispatcher.stopIngress();"),
+  const close = stop.indexOf("launches.close();");
+  assert.ok(close >= 0);
+  assert.ok(close < stop.indexOf("platform.stop(native_runtime);"));
+  assert.match(app, /\.effects_wake => \{[\s\S]*?self\.drainLaunches\(\);/u);
+  assert.match(
+    app,
+    /fn drainLaunches\([\s\S]*?launches\.drain\(null\)[\s\S]*?self\.instanceHandoff\(\)/u,
   );
-  assert.ok(stop.indexOf("platform.stop(native_runtime);") >= 0);
-  assert.ok(
-    stop.indexOf("coordinator.stopIngress();") <
-      stop.indexOf("platform.stop(native_runtime);"),
+  // Ownership of a write is the lease's, and the exit marker rides on it.
+  assert.match(
+    app,
+    /fault\.adoptInstanceMarker\(lease\.file, fault_options\)/u,
   );
   assert.match(
     app,
-    /\.effects_wake => \{[\s\S]*?coordinator\.drain\(\)[\s\S]*?platform\.activateMainWindow\(\)/u,
+    /if \(self\.instance_lease\) \|lease\| fault\.markShutdownComplete\(lease\.file\);/u,
   );
   assert.match(
-    platform,
-    /pub fn activateMainWindow\([\s\S]*?window\.showMainWindow\(runtime_value\);/u,
+    read("src/app/instance_lease.zig"),
+    /pub const lock_file_name = "\.metawork-instance\.lock";/u,
   );
 
   assert.match(
@@ -4465,12 +5086,7 @@ test("Application arbitrates single-instance ownership before business owners", 
   );
   const explicitQuit = app.match(/fn quitFromWindow\([\s\S]*?\n    \}/u)?.[0];
   assert.ok(explicitQuit, "explicit quit lifecycle must remain explicit");
-  assert.ok(explicitQuit.indexOf("coordinator.stopIngress();") >= 0);
   assert.ok(explicitQuit.indexOf("platform.requestExplicitQuit();") >= 0);
-  assert.ok(
-    explicitQuit.indexOf("coordinator.stopIngress();") <
-      explicitQuit.indexOf("platform.requestExplicitQuit();"),
-  );
   assert.match(
     platform,
     /app_window\.tray_quit_id => \.quit_requested,[\s\S]*?pub fn requestExplicitQuit/u,
@@ -4625,11 +5241,61 @@ function sdkEffectsUses(source) {
   return uses;
 }
 
+/**
+ * SDK Effects deliver the Native SDK's later launches and nothing else:
+ * only src/app/instance.zig uses them, it opens the one channel source
+ * `native-sdk.app.launches` with no arguments, and every reach into the
+ * Effects value is one of the calls that source needs. Effects requests,
+ * files, processes, network and the file_access binding stay closed.
+ */
+const instanceEffectsFile = "src/app/instance.zig";
+const instanceEffectsMembers = [
+  "bindServices",
+  "channelMsg",
+  "deinit",
+  "drainBoundary",
+  "init",
+  "openChannel",
+  "startChannelSource",
+  "takeMsgWithin",
+];
+
+function instanceEffectsViolations(source) {
+  const code = source.replace(/\/\/[^\n]*/g, "");
+  const violations = [];
+  for (const use of sdkEffectsUses(code))
+    if (
+      ![
+        "native_sdk.Effects",
+        "native_sdk.EffectChannelEvent",
+        ".startChannelSource(",
+      ].includes(use.replace(/\s+/g, ""))
+    )
+      violations.push(use);
+  for (const [, member] of code.matchAll(/\b[Ee]ffects\.(\w+)/g))
+    if (!instanceEffectsMembers.includes(member))
+      violations.push(`effects.${member}`);
+  for (const [alias] of code.matchAll(
+    /(?<!\.effects )=\s*&?(?:self\.)?effects\s*;/g,
+  ))
+    violations.push(alias);
+  const sources = [...code.matchAll(/\.startChannelSource\(([^)]*)\)/g)];
+  if (sources.length !== 1)
+    violations.push(`${sources.length} channel sources`);
+  for (const [call, args] of sources)
+    if (!/,\s*launch_source,\s*""\s*$/.test(args)) violations.push(call);
+  if (!/const launch_source = "native-sdk\.app\.launches";/.test(code))
+    violations.push("launch_source");
+  return violations;
+}
+
 /** The runtime permissions Application passes to the runner, or null. */
 function runnerPermissions(source) {
   const match = source
     .replace(/\/\/[^\n]*/g, "")
-    .match(/\.security\s*=\s*\.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/);
+    .match(
+      /fn securityPolicy\([^)]*\) native_sdk\.SecurityPolicy \{\s*return \.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/,
+    );
   return match
     ? match[1]
         .split(",")
@@ -4638,25 +5304,105 @@ function runnerPermissions(source) {
     : null;
 }
 
-test("the Runtime filesystem grant reaches only openPath", () => {
-  // Runtime.openPath needs the filesystem permission. It also unlocks the
-  // SDK's built-in bridge commands, the JavaScript window API and the
-  // Effects file_access binding; none of them may be in use.
+/** The built-in bridge commands the Renderer policy lists, or null. */
+function builtinBridgeCommands(source) {
+  const match = source.match(
+    /pub const builtin_commands = \[_\]\[\]const u8\{([^}]*)\};/,
+  );
+  return match
+    ? match[1]
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    : null;
+}
+
+const sdkUpdaterRequests = [
+  '"native-sdk.updates.status"',
+  '"native-sdk.updates.check"',
+  '"native-sdk.updates.download"',
+  '"native-sdk.updates.cancel"',
+  '"native-sdk.updates.restart"',
+];
+
+test("the Runtime grants reach only openPath and the five updater requests", () => {
+  // Runtime.openPath needs the filesystem permission, and the SDK updater's
+  // requests need `updates`. Together they could unlock more of the SDK's
+  // built-in bridge, the JavaScript window API and the Effects file_access
+  // binding; the built-in policy lists only the five updater requests, and
+  // the rest stay out of use.
   assert.deepEqual(runnerPermissions(read("src/app.zig")), [
     "native_sdk.security.permission_filesystem",
+    "native_sdk.security.permission_updates",
   ]);
-  assert.match(read("src/app.zig"), /\.js_window_api = false,/);
-  assert.match(
-    read("src/bridge/policy.zig"),
-    /pub fn builtin\(_: Mode\) native_sdk\.BridgePolicy \{\s*return \.\{\s*\.enabled = false,\s*\};\s*\}/,
+  assert.notDeepEqual(
+    runnerPermissions(
+      read("src/app.zig").replace(
+        "native_sdk.security.permission_updates }",
+        "native_sdk.security.permission_updates, native_sdk.security.permission_window }",
+      ),
+    ),
+    runnerPermissions(read("src/app.zig")),
   );
+  assert.match(read("src/app.zig"), /\.js_window_api = false,/);
+  // The runner is given that policy itself.
+  assert.match(
+    read("src/app.zig"),
+    /runner\.runWithOptions\([\s\S]*?\n        \.security = securityPolicy\(app\.automation\.allowedOrigins\(bridge_api\.policy\.origins\(mode\)\)\),\n    \}, init\);/,
+  );
+  const policy = read("src/bridge/policy.zig");
+  assert.deepEqual(builtinBridgeCommands(policy), sdkUpdaterRequests);
+  assert.match(
+    policy,
+    /pub fn builtin\(mode: Mode\) native_sdk\.BridgePolicy \{\s*return \.\{\s*\.enabled = true,\s*\.commands = switch \(mode\) \{\s*\.release => &release_builtin_commands,\s*\.development => &development_builtin_commands,\s*\},\s*\};\s*\}/,
+  );
+  assert.match(
+    policy,
+    /const release_builtin_commands = commandPolicies\(&builtin_commands, &release_origins\);/,
+  );
+  assert.match(
+    policy,
+    /const development_builtin_commands = commandPolicies\(&builtin_commands, &development_origins\);/,
+  );
+  for (const extra of [
+    '"native-sdk.updates.discard"',
+    '"native-sdk.updates.channel"',
+    '"native-sdk.window.create"',
+    '"native-sdk.clipboard.readText"',
+  ])
+    assert.notDeepEqual(
+      builtinBridgeCommands(
+        policy.replace(
+          '"native-sdk.updates.restart",',
+          `"native-sdk.updates.restart",\n    ${extra},`,
+        ),
+      ),
+      sdkUpdaterRequests,
+      extra,
+    );
   // Automation builds widen the built-in commands' origins, never `enabled`.
   assert.match(
     read("src/automation/enabled.zig"),
     /\.enabled = base\.enabled,/,
   );
   for (const file of zigFiles("src/"))
-    assert.deepEqual(sdkEffectsUses(read(file)), [], file);
+    if (file !== instanceEffectsFile)
+      assert.deepEqual(sdkEffectsUses(read(file)), [], file);
+  assert.deepEqual(instanceEffectsViolations(read(instanceEffectsFile)), []);
+  const instanceSource = read(instanceEffectsFile);
+  for (const sample of [
+    instanceSource +
+      '\nfn more(effects: *Effects) void { _ = effects.startChannelSource(2, null, "native-sdk.updates", ""); }',
+    instanceSource.replace('launch_source, "")', 'launch_source, "confirm")'),
+    instanceSource +
+      "\nfn read(effects: *Effects) void { effects.readFile(.{}); }",
+    instanceSource +
+      '\nfn ask(self: *Launches) void { self.effects.hostRequest(.{ .key = 3, .name = "native-sdk.app.launchReply" }); }',
+    instanceSource +
+      "\nfn alias(self: *Launches) void { const fx = self.effects; fx.spawn(.{}); }",
+    instanceSource + "\nconst Handle = native_sdk.ChannelHandle;",
+  ])
+    assert.notDeepEqual(instanceEffectsViolations(sample), [], sample);
   // The checks bite.
   for (const sample of [
     'const sdk = @import("native_sdk");\nconst Effects = sdk.Effects(Msg);',
@@ -4675,10 +5421,82 @@ test("the Runtime filesystem grant reaches only openPath", () => {
   );
   assert.deepEqual(
     runnerPermissions(
-      '.security = .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
+      'fn securityPolicy(main_origins: []const []const u8) native_sdk.SecurityPolicy {\n    return .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
     ),
     ["native_sdk.security.permission_filesystem", '"window"'],
   );
+});
+
+test("only Application's web pages are child WebViews, without a Bridge", () => {
+  const owner = "src/app/web_pages.zig";
+  const production = (file) =>
+    read(file)
+      .split(/\n(?:const Fixture = struct|test ")/u, 1)[0]
+      .replace(/\/\/[^\n]*/g, "");
+  // The SDK's view calls take any label, `main` included, so one owner makes
+  // them, and only for its own fixed labels.
+  const viewCalls =
+    /\.(?:createView|updateView|closeView|focusView|webViewAction|createShellViews)\(/u;
+  for (const file of zigFiles("src/"))
+    if (file !== owner)
+      assert.doesNotMatch(read(file).split(/\ntest "/u, 1)[0], viewCalls, file);
+  const pages = production(owner);
+  for (const [, label] of pages.matchAll(
+    /\.(?:updateView|closeView|webViewAction)\(window_id, ([^,)]+)/gu,
+  ))
+    assert.equal(label, "labels[index]");
+  assert.deepEqual(
+    [...pages.matchAll(/\.label = (\S+),/gu)].map(([, label]) => label),
+    ["label", "labels[index]"],
+  );
+  assert.deepEqual(
+    [...pages.matchAll(/\.bridge_enabled = (\w+)/gu)].map(([, on]) => on),
+    ["false"],
+  );
+  assert.match(
+    pages,
+    /std\.fmt\.comptimePrint\("web-page-\{d\}", \.\{number\}\)/u,
+  );
+  // What a page reports is told to the Renderer and recorded nowhere.
+  assert.doesNotMatch(pages, /log|std\.debug|writeFile/u);
+  assert.match(
+    read("src/app.zig"),
+    /\.navigation = \.\{ \.allowed_origins = main_origins \},[\s\S]*?\.webviews = &web_pages\.policies,/u,
+  );
+  // The SDK also tells the main page itself, naming views: the Renderer
+  // takes Application's event alone.
+  const sdkPageEvents =
+    /webview:(?:navigate|new-window)|\bon(?:<[^>]*>)?\(\s*["'`]download["'`]/u;
+  for (const file of filesWithExtensions("frontend/src/", [".ts", ".tsx"]))
+    assert.doesNotMatch(read(file), sdkPageEvents, file);
+  assert.match('bridge.on<unknown>("download", consume)', sdkPageEvents);
+  // A request names a page, never a view.
+  const requests = [
+    ...read("src/bridge/handlers.zig").matchAll(
+      /pub const WebPage\w+ = struct \{([^}]*)\};/gu,
+    ),
+  ];
+  assert.equal(requests.length, 6);
+  for (const [, fields] of requests)
+    for (const [, field] of fields.matchAll(/(\w+):/gu))
+      assert.ok(
+        [
+          "generation",
+          "operationId",
+          "pageId",
+          "target",
+          "url",
+          "bounds",
+          "action",
+          "x",
+          "y",
+          "width",
+          "height",
+          "scale",
+        ].includes(field),
+        field,
+      );
+  assert.match("runtime.updateView(1, label, patch)", viewCalls);
 });
 
 test("Host URL handoff preserves denied WebView navigation", () => {
@@ -4770,26 +5588,27 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
       "request reason http_status http_request retry_after_s body_bytes client_request_key origin",
     "inbox.event_discarded": "kind reason origin",
     "inbox.cache_failed": "error action origin",
-    "update.check_finished":
-      "outcome error origin http_status http_request elapsed_ms latest_version",
-    "update.download_checked": "result http_status http_request origin",
-    "update.handed_off": "version outcome origin",
-    "update.install_finished": "stage result version origin http_status",
-    "update.receipt_version_mismatch":
-      "from_version to_version running_version",
+    "update.state":
+      "state version installed channel error reason authorization",
+    "update.installed": "from_version to_version",
+    "update.install_failed": "from_version to_version",
     "feedback.upload_finished":
       "http_status http_request body_bytes outcome origin reason",
     "feedback.archive_finished": "outcome origin reason",
     "app.previous_exit_unclean": "fault report_bytes origin",
     "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
+    "app.shared_sessions_resolved": "source reason origin",
+    "app.notification": "kind task_id result origin",
   };
   const seen = new Set();
   for (const path of [
     "src/product/inbox.zig",
     "src/app/inbox_coordinator.zig",
-    "src/app/update_coordinator.zig",
+    "src/app/update_log.zig",
     "src/app/feedback_coordinator.zig",
+    "src/app/shared_sessions.zig",
+    "src/app/window.zig",
     "src/app.zig",
   ]) {
     for (const [, event, args] of read(path).matchAll(
@@ -4806,16 +5625,12 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
           args,
           /\.client_request_key = if \(self\.work == \.send\) self\.work\.send\.log_id else null,/u,
         );
-      const checked = args
-        .replaceAll(
-          /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
-          "",
-        )
-        .replace(
-          ".from_version = log.Version.init(from_version.text.slice())",
-          "",
-        )
-        .replace(".running_version = log.Version.init(running)", "");
+      // update.state's `authorization` is the SDK's required/pending word
+      // for a protected macOS install, an enum, not a credential.
+      const checked = args.replace(
+        ".authorization = status.authorization,",
+        "",
+      );
       assert.doesNotMatch(
         checked,
         /\.slice\(|\b(?:literal|RendererText|Version|RequestId|InboxRequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary|request_key|authorization|url|report_json)\b/u,
@@ -4842,6 +5657,10 @@ test("execution logging owners only emit classified failures, identifiers and me
       "lived_ms",
       "reason",
       "silent_ms",
+      "self_reported",
+      "commit_available_mib",
+      "commit_limit_mib",
+      "cause",
       "origin",
     ],
     "execution.reaped": [
@@ -4851,7 +5670,32 @@ test("execution logging owners only emit classified failures, identifiers and me
       "terminated_by_us",
     ],
     "execution.start_held": ["origin", "quick_losses", "hold_ms"],
-    "execution.exiting": ["origin", "reason"],
+    "execution.start_deferred": ["origin", "cap_ms"],
+    "execution.start_resumed": [
+      "reason",
+      "commit_available_mib",
+      "commit_limit_mib",
+    ],
+    "execution.starts_paused": ["origin", "losses", "window_ms"],
+    "execution.restart_requested": ["previous"],
+    "execution.sessions_abandoned": [
+      "first_process_number",
+      "last_process_number",
+      "cause",
+    ],
+    "execution.resource_failure_reported": [
+      "origin",
+      "process_number",
+      "commit_available_mib",
+      "commit_limit_mib",
+    ],
+    "execution.start_refused": ["origin", "process_number", "reason"],
+    "execution.exiting": [
+      "origin",
+      "reason",
+      "commit_available_mib",
+      "commit_limit_mib",
+    ],
     "execution.serving": [],
     "execution.mcp_replay_failed": ["origin", "process_number", "reason"],
     "execution.catalog_release_failed": ["origin", "process_number", "reason"],
@@ -4864,8 +5708,28 @@ test("execution logging owners only emit classified failures, identifiers and me
       "diagnostic_bytes",
     ],
     "agent.runtime_shutdown_failed": ["origin", "reason"],
+    "agent.write_rules_not_carried": ["origin", "patterns", "not_carried"],
+    "agent.observation_dropped": ["origin", "kind", "recognized"],
     "app.timer_gap": ["observer", "gap_ms"],
-    "host_tool.failed": ["task_id", "run_id", "tool", "reason", "origin"],
+    "host_tool.failed": [
+      "task_id",
+      "run_id",
+      "tool",
+      "reason",
+      "origin",
+      "http_status",
+      "transport_error",
+      "answered_with",
+      "attempts",
+    ],
+    "host_tool.image_saved": ["task_id", "run_id", "answered_with", "attempts"],
+    "run.background_commands_stopped": [
+      "task_id",
+      "run_id",
+      "stopped",
+      "not_stopped",
+      "elapsed_ms",
+    ],
   };
   const seen = new Set();
   for (const file of [
@@ -4996,14 +5860,6 @@ test("Product receives the artifact identity from Application's composition", ()
   const files = zigFiles("src/product/").map((file) => [file, read(file)]);
   assert.deepEqual(productIdentityImportViolations(build, files), []);
   assert.equal(existsSync(new URL("src/product_identity.zig", root)), false);
-  assert.match(
-    read("src/app.zig"),
-    /\.product_version = app_identity\.version,/,
-  );
-  assert.match(
-    read("src/product/control/runtime.zig"),
-    /update\.Runtime\.init\(configuration\.product_version,/,
-  );
   assert.deepEqual(
     productIdentityImportViolations(
       [
@@ -5081,6 +5937,361 @@ test("transition T6 is imported only by the Application composition", () => {
 });
 
 /**
+ * Long-term item 「历史中的旧成果形状」 (src/product/task/legacy_outputs.zig):
+ * only Product Task persistence reads through it, and the Host generation
+ * markers older history carries are named only where history is decoded:
+ * the read-only fields of the file reference wire and the SQL row reader's
+ * one normalization.
+ */
+const legacyOutputsModule = "src/product/task/legacy_outputs.zig";
+const legacyOutputMarkerFiles = new Set([
+  legacyOutputsModule,
+  "src/product/task/persistence.zig",
+  "src/product/control/persistence/codec.zig",
+]);
+
+function legacyOutputViolations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/task/persistence.zig" &&
+    file !== legacyOutputsModule &&
+    /@import\("[^"]*legacy_outputs\.zig"\)/u.test(source)
+  )
+    violations.push(`${file} imports ${legacyOutputsModule}`);
+  if (!legacyOutputMarkerFiles.has(file)) {
+    const code = zigWithoutTests(source);
+    for (const [name] of code.matchAll(
+      /\b(?:generated_image|generated_video|isGeneratedVideo|normalizeLegacyVideo)\b/gu,
+    ))
+      violations.push(`${file} names ${name}`);
+  }
+  return violations;
+}
+
+test("older history's output shapes are read in one module and named only where history is decoded", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(legacyOutputViolations(file, read(file)), [], file);
+  assert.ok(existsSync(new URL(legacyOutputsModule, root)));
+  for (const [file, source] of [
+    [
+      "src/product/task/view.zig",
+      'const legacy = @import("legacy_outputs.zig");',
+    ],
+    ["src/product/task/runtime.zig", "if (reference.generated_image) return;"],
+    ["src/product/control/files.zig", "ref.normalizeLegacyVideo();"],
+  ])
+    assert.equal(
+      legacyOutputViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A name that only contains a marker is not one.
+  assert.deepEqual(
+    legacyOutputViolations(
+      "src/agent/session.zig",
+      "pub const max_generated_video_bytes = 1;",
+    ),
+    [],
+  );
+});
+
+/**
+ * Outputs are shown by their kind and place alone (docs/ui-design.md §12.3).
+ * The Renderer code that places outputs in a reply, lays them out and lists
+ * them never names how one was made, and a reply reaches its pictures,
+ * videos and audio only through RunFiles and a turn's media component, so
+ * each takes one path whatever made it. A generation call only holds the
+ * tile its file then takes.
+ */
+const outputPresentationFiles = [
+  "frontend/src/features/tasks/assistant-output.ts",
+  "frontend/src/features/tasks/TaskContent.tsx",
+  "frontend/src/features/tasks/RunFiles.tsx",
+  "frontend/src/features/tasks/RunMedia.tsx",
+  "frontend/src/features/tasks/media-calls.ts",
+  "frontend/src/features/tasks/MediaStatusTile.tsx",
+  "frontend/src/features/tasks/ReplyImage.tsx",
+  "frontend/src/features/tasks/ReplyVideo.tsx",
+  "frontend/src/features/tasks/ReplyAudio.tsx",
+  "frontend/src/features/tasks/playback.ts",
+  "frontend/src/features/tasks/DescribedFileCard.tsx",
+  "frontend/src/features/tasks/media-grid.ts",
+  "frontend/src/features/tasks/RunOutputs.tsx",
+  "frontend/src/features/task-panel/TaskSidePanel.tsx",
+];
+
+/** TypeScript without its comments: a comment may tell how things came about. */
+function typescriptCode(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//gu, "")
+    .replace(/(^|[^:"'`])\/\/.*$/gmu, "$1");
+}
+
+function outputPresentationViolations(file, source) {
+  const code = typescriptCode(source);
+  const violations = [...code.matchAll(/\w*generated\w*/giu)].map(
+    ([name]) => `${file} names ${name}`,
+  );
+  if (
+    file === "frontend/src/features/tasks/TaskContent.tsx" &&
+    /from\s+["']\.\/Reply(?:Image|Video|Audio)\.tsx["']/u.test(code)
+  )
+    violations.push(`${file} shows media outside RunFiles`);
+  return violations;
+}
+
+test("the Renderer shows an output by its kind and place, never by how it was made", () => {
+  for (const file of outputPresentationFiles)
+    assert.deepEqual(outputPresentationViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    [
+      "frontend/src/features/tasks/ReplyImage.tsx",
+      "const strip = !!generated && items.length > 1;",
+    ],
+    [
+      "frontend/src/features/tasks/RunOutputs.tsx",
+      "const media = output.kind === 'image' || isGeneratedOutput(output);",
+    ],
+    [
+      "frontend/src/features/tasks/TaskContent.tsx",
+      'import { ReplyImageGroup } from "./ReplyImage.tsx";',
+    ],
+    [
+      "frontend/src/features/tasks/TaskContent.tsx",
+      "<ReplyImageGroup generated items={items} />",
+    ],
+  ])
+    assert.equal(
+      outputPresentationViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A comment may say how outputs came about, and a request generation is
+  // not one.
+  assert.deepEqual(
+    outputPresentationViolations(
+      "frontend/src/features/tasks/RunFiles.tsx",
+      "// generated or presented alike\n/** Generated media. */\nconst next = requestGeneration + 1;\n",
+    ),
+    [],
+  );
+});
+
+/**
+ * Long-term item 「历史中的旧工具名 DeliverFile」: the presentation tool's
+ * name before PresentFiles is read in one place, the map that names a
+ * step's kind, where older history shows it as the same kind of step. No
+ * code declares, offers, allows or matches a tool by that name.
+ */
+const legacyDeliveryNameFile = "src/product/task/view.zig";
+const legacyDeliveryNameEntry = '.{ "DeliverFile", .deliver_file }';
+
+function legacyDeliveryNameViolations(file, source) {
+  const code = zigWithoutTests(source).replace(/\/\/.*$/gmu, "");
+  const kept =
+    file === legacyDeliveryNameFile
+      ? code.replace(legacyDeliveryNameEntry, "")
+      : code;
+  return [...kept.matchAll(/\bDeliverFile\b/gu)].map(
+    () => `${file} names DeliverFile`,
+  );
+}
+
+test("the tool's name before PresentFiles is read only where a step's kind is named", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(legacyDeliveryNameViolations(file, read(file)), [], file);
+  assert.ok(read(legacyDeliveryNameFile).includes(legacyDeliveryNameEntry));
+  for (const [file, source] of [
+    [
+      "src/product/permission/decision.zig",
+      'pub const routine_host_tools = [_][]const u8{ "DeliverFile" };',
+    ],
+    ["src/agent/present_files.zig", 'pub const name = "DeliverFile";'],
+    [
+      legacyDeliveryNameFile,
+      `${legacyDeliveryNameEntry},\n    if (std.mem.eql(u8, name, "DeliverFile")) return null;`,
+    ],
+  ])
+    assert.equal(
+      legacyDeliveryNameViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A comment or a test may name it.
+  assert.deepEqual(
+    legacyDeliveryNameViolations(
+      "src/agent/session/guidance.zig",
+      '// was DeliverFile\ntest "x" {\n    _ = "DeliverFile";\n}\n',
+    ),
+    [],
+  );
+});
+
+/**
+ * Transition T7 (docs/transition-compatibility.md): the names configuration
+ * files had in earlier releases are spelled only in its module, which only
+ * Application's configuration files and composition reach.
+ */
+const earlierPlaces = "src/app/earlier_places.zig";
+const earlierConfigNames =
+  /\bregistry\.json\b|\btransaction\.json\b|automatic-workspace-root\.store|\.registry\.lock/gu;
+
+function earlierPlacesViolations(file, source) {
+  // The identity migration's tests seed what 0.3.x left.
+  if (file === earlierPlaces || file.endsWith("/tests.zig")) return [];
+  const names = [...zigLiteralText(source).matchAll(earlierConfigNames)].map(
+    ([name]) => `${file}: ${name}`,
+  );
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  const reached = code.match(
+    file === "src/app/config_files.zig"
+      ? /(?!)/u
+      : file === "src/app.zig"
+        ? /@import\("[^"]*earlier_places\.zig"\)|\bearlier_places\.(?!removeMessageCache\()/u
+        : /\bearlier_places\b/u,
+  );
+  return reached ? [...names, `${file}: ${reached[0]}`] : names;
+}
+
+test("transition T7 knows the earlier places of configuration files in one module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(earlierPlacesViolations(file, read(file)), [], file);
+  const module = read(earlierPlaces);
+  for (const name of [
+    '"registry.json"',
+    '"transaction.json"',
+    '"automatic-workspace-root.store"',
+    '".registry.lock"',
+  ])
+    assert.ok(module.includes(name), name);
+  assert.match(
+    read("src/app/config_files.zig"),
+    /earlier_places\.resolve\(directories, &self\.places\);/u,
+  );
+  for (const [file, source] of [
+    ["src/app/stores.zig", 'const name = "registry.json";'],
+    ["src/product/mcp/configuration.zig", 'const lock = ".registry.lock";'],
+    ["src/app/stores.zig", 'const old = @import("earlier_places.zig");'],
+    ["src/app.zig", "config_files.earlier_places.resolve(&directories);"],
+  ])
+    assert.notDeepEqual(earlierPlacesViolations(file, source), [], source);
+});
+
+/**
+ * Transition T8 (docs/transition-compatibility.md): the directory 0.3.11 kept
+ * copies of delivered files in is named only by its module, which only
+ * Application's composition reaches, and by the directory register, which
+ * keeps it closed to the Agent. Nothing keeps, reads or lists copies again.
+ */
+const earlierCopies = "src/app/earlier_output_copies.zig";
+
+function earlierCopiesViolations(file, source) {
+  if (file === earlierCopies) return [];
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  return [
+    ...code.matchAll(
+      /\b(?:directory|get|path)\((?:[^()]*,\s*)?\.outputs\)|\bdata_directories\.Directory\.outputs\b/gu,
+    ),
+    ...(file === "src/app.zig"
+      ? code.matchAll(/\bearlier_output_copies\.(?!directory\(|zig"\);)/gu)
+      : code.matchAll(/\bearlier_output_copies\b/gu)),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("transition T8 names the output copies of 0.3.11 in one module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(earlierCopiesViolations(file, read(file)), [], file);
+  assert.match(read(earlierCopies), /return paths\.directory\(\.outputs\);/u);
+  // The cleaner alone is handed it, and it stays registered until it is gone.
+  assert.match(
+    read("src/app.zig"),
+    /const retired_directories = [^;]*earlier_output_copies\.directory\(&paths_state\)[^;]*;/u,
+  );
+  assert.match(read("src/app/data_directories.zig"), /^ {4}outputs,$/mu);
+  for (const [file, source] of [
+    ["src/app/stores.zig", "const root = paths.directory(.outputs);"],
+    ["src/app.zig", "const root = paths_state.directory(.outputs);"],
+    [
+      "src/app/stores.zig",
+      "const path = try data_directories.path(allocator, root, .outputs);",
+    ],
+    [
+      "src/app/stores.zig",
+      'const copies = @import("earlier_output_copies.zig");',
+    ],
+    ["src/app.zig", "earlier_output_copies.keep(io);"],
+  ])
+    assert.notDeepEqual(earlierCopiesViolations(file, source), [], source);
+});
+
+/**
+ * Transition T9 (docs/transition-compatibility.md): what gives the Tasks and
+ * plans of earlier versions an effort is one module. Only the two stores that
+ * load them reach it, and nothing else looks for a Task without one.
+ */
+const earlierEfforts = "src/product/control/earlier_reasoning_efforts.zig";
+const earlierEffortsUsers = ["src/app/stores.zig", "src/app/history_store.zig"];
+
+function earlierEffortsViolations(file, source) {
+  if (file === earlierEfforts) return [];
+  let code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  // Product Control's surface passes it on, and does nothing else with it.
+  if (file === "src/product/control.zig")
+    code = code
+      .replace(
+        'const earlier_efforts_impl = @import("control/earlier_reasoning_efforts.zig");',
+        "",
+      )
+      .replace(
+        "pub const EarlierReasoningEfforts = earlier_efforts_impl.EarlierReasoningEfforts;",
+        "",
+      );
+  return [
+    ...code.matchAll(/\breasoning_effort\s+IS\s+(?:NOT\s+)?NULL\b/giu),
+    ...(earlierEffortsUsers.includes(file)
+      ? []
+      : code.matchAll(
+          /\bEarlierReasoningEfforts\b|\bearlier_reasoning_efforts\b/gu,
+        )),
+    ...(["src/product/models.zig", "src/product/models/runtime.zig"].includes(
+      file,
+    )
+      ? []
+      : code.matchAll(/\bdecodeReasoningEfforts\b/gu)),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("transition T9 fills the efforts of old Tasks and plans in one module", () => {
+  for (const file of zigFiles("src/"))
+    if (!file.endsWith("_test.zig"))
+      assert.deepEqual(earlierEffortsViolations(file, read(file)), [], file);
+  assert.match(read(earlierEfforts), /WHERE reasoning_effort IS NULL/u);
+  for (const [file, source] of [
+    [
+      "src/product/task/runtime.zig",
+      "const old = product.EarlierReasoningEfforts{};",
+    ],
+    [
+      "src/app.zig",
+      "const efforts: product_control.EarlierReasoningEfforts = .{};",
+    ],
+    [
+      "src/product/control/persistence/codec.zig",
+      '"UPDATE tasks SET reasoning_effort=?1 WHERE reasoning_effort IS NULL",',
+    ],
+    [
+      "src/product/control.zig",
+      'const earlier = @import("control/earlier_reasoning_efforts.zig");',
+    ],
+    [
+      "src/app/stores.zig",
+      "const entries = try models.decodeReasoningEfforts(allocator, bytes);",
+    ],
+  ])
+    assert.notDeepEqual(earlierEffortsViolations(file, source), [], source);
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition
@@ -5102,9 +6313,6 @@ const legacyIdentityModules = new Set([
   legacyIdentityModule,
   identityRetireModule,
   identityRetireScenario,
-]);
-const legacyIdentityTemporary = new Map([
-  ["app.zon", "the release identity switch"],
 ]);
 // The retired Bundle ID with what is made from it, but not the automation
 // identity derived from today's development one, and the retired macOS data
@@ -5152,8 +6360,7 @@ function zigLiteralText(source) {
 }
 
 function legacyIdentityViolations(file, source) {
-  if (legacyIdentityModules.has(file) || legacyIdentityTemporary.has(file))
-    return [];
+  if (legacyIdentityModules.has(file)) return [];
   const text = file.endsWith(".zig") ? zigLiteralText(source) : source;
   return [...text.matchAll(legacyIdentityValue())].map(
     ([value]) => `${file}: ${value}`,
@@ -5169,13 +6376,6 @@ test("transition T3 spells the retired identity only in its legacy module", () =
   for (const file of legacyIdentityScanFiles())
     assert.deepEqual(legacyIdentityViolations(file, read(file)), [], file);
   assert.match(read(legacyIdentityModule), /"com\.metask\.metawork\.dev"/u);
-  // A temporary entry goes with the change that stops it spelling the value.
-  for (const [file, until] of legacyIdentityTemporary)
-    assert.match(
-      read(file),
-      legacyIdentityValue(),
-      `${file} no longer spells the retired identity: remove its entry (${until})`,
-    );
   for (const [file, source] of [
     [
       "src/product/account/credential_store.zig",
@@ -5208,6 +6408,7 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     ],
     [identityRetireWorker, "$legacyKey = 'Uninstall\\com.metask.metawork.dev'"],
     ["scripts/ci/windows-migration.ps1", "$id = 'com.metask.metawork.dev'"],
+    ["app.zon", '.{\n    .id = "com.metask.metawork.dev",\n}\n'],
   ])
     assert.notDeepEqual(
       legacyIdentityViolations(file, source),
@@ -5231,7 +6432,6 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     [identityRetireModule, '!define MW_LEGACY_ID "com.metask.metawork.dev"'],
     [identityRetireScenario, "$legacyId = 'com.metask.metawork.dev'"],
     ["scripts/dev.mjs", 'const name = "MetaWork Devices";'],
-    ["app.zon", '.id = "com.metask.metawork.dev",'],
     // A join through a name is out of the rule's reach (zigLiteralText).
     [
       "src/app/identity.zig",
@@ -5260,11 +6460,11 @@ test("transition T3 is reached only from one row of Application's startup migrat
   );
   assert.match(
     startup,
-    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind, app_identity\.switched_to_release_identity\);/u,
+    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind\);/u,
   );
   assert.match(
     startup,
-    /return if \(kind == \.release and switched\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
+    /return if \(kind == \.release\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
   );
 
   assert.doesNotMatch(read("build.zig"), /identity_migration\//u);
@@ -5359,8 +6559,8 @@ test("transition T2 is reached only from the installer hooks' four places", () =
           ),
         ].length,
     ),
-    [1, 0],
-    "one CI step runs the T2 scenario",
+    [1, 1],
+    "one step in each workflow runs the T2 scenario",
   );
   for (const [file, source] of [
     [
@@ -5400,7 +6600,8 @@ test("transition T2 is reached only from the installer hooks' four places", () =
  * (src/app/identity_migration/legacy_import.zig): Application's composition
  * imports it once and installs its Bridge host only in a release build of
  * the release identity on macOS; its command is one entry of the command
- * table and one handler.
+ * table, one handler, and one entry among the failures the Bridge does not
+ * record.
  */
 const legacyCredentialsImport = `${identityMigration}legacy_import.zig`;
 const legacyCredentialsCommand = "metawork.identity.legacyCredentials";
@@ -5441,7 +6642,7 @@ test("transition T4's import of what was left for the user has one command and o
   );
   assert.match(
     app,
-    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release and app_identity\.switched_to_release_identity;/u,
+    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release;/u,
   );
   assert.match(
     app,
@@ -5457,7 +6658,7 @@ test("transition T4's import of what was left for the user has one command and o
   assert.equal(
     [...dispatcher.matchAll(/commands\.identity_legacy_credentials\b/gu)]
       .length,
-    1,
+    2,
   );
   assert.equal(
     [...read("app.zon").matchAll(/"metawork\.identity\.legacyCredentials"/gu)]
@@ -5579,7 +6780,7 @@ test("development and automation identities are derived, never spelled", () => {
     ["src/app/identity.zig", 'const name = "MetaWork Dev";'],
     ["src/app/paths.zig", 'const name = "MetaWork Automation";'],
     [
-      "src/native_sdk_compat/app_single_instance/windows.zig",
+      "src/app/instance_lease.zig",
       'const key = literal("Software\\\\Uninstall\\\\com.metask.metawork.dev");',
     ],
     [
@@ -5607,15 +6808,18 @@ test("development and automation identities are derived, never spelled", () => {
 test("an installed distribution runs as the Bundle ID its installer and signature carry", () => {
   const identity = read("src/app/identity.zig");
   const build = read("build.zig");
-  // Runtime: a distribution's runner id must equal app.zon's id.
+  // Runtime: the installed distribution is the release build, whose
+  // runner id is the release id, which app.zon must name.
+  assert.match(identity, /\.release => \.distribution,/);
+  assert.match(identity, /\.release => release_bundle_id,/);
   assert.match(
     identity,
-    /if \(artifact_options\.distribution and !std\.mem\.eql\(u8, runnerBundleIdFor\(artifact_kind\), bundle_id\)\)\s*@compileError\("an installed distribution must run as the Bundle ID app\.zon gives its installer and signature"\)/,
+    /if \(!std\.mem\.eql\(u8, bundle_id, release_bundle_id\)\)\s*@compileError\("app\.zon \.id must be the release Bundle ID"\);/,
   );
-  // That refusal is proven: a release distribution before the switch.
+  // That refusal is proven: a manifest naming another identity.
   assert.match(
     build,
-    /unswitched_release_options\.addOption\(\[\]const u8, "kind", "release"\);[\s\S]*unswitched_release_options\.addOption\(bool, "distribution", true\);[\s\S]*unswitched_release_check\.expect_errors = \.\{ \.contains = "an installed distribution must run as the Bundle ID app\.zon gives its installer and signature" \};/,
+    /other_manifest_identity\.addImport\("app_manifest_zon", b\.createModule\(\.\{ \.root_source_file = other_manifest \}\)\);[\s\S]*other_manifest_check\.expect_errors = \.\{ \.contains = "app\.zon \.id must be the release Bundle ID" \};/,
   );
   // Signature and installer: both carry app.zon's id, checked at packaging.
   assert.match(
@@ -5625,11 +6829,6 @@ test("an installed distribution runs as the Bundle ID its installer and signatur
   assert.match(
     read("scripts/package-windows.mjs"),
     /`\.app_id = "\$\{manifest\.identity\.bundleId\}"`/,
-  );
-  // The installed-Host lookup reads the uninstall key of that same app_id.
-  assert.match(
-    read("src/app/single_instance_coordinator.zig"),
-    /installRoot\(product\.bundle_id, &root_buf\)/,
   );
   // Local development signs as the development identity.
   assert.match(

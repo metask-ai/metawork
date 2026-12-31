@@ -6,6 +6,10 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildAutomationDebugArtifact } from "./build.mjs";
+import {
+  allocateWebViewTestPort,
+  connectTestWebView,
+} from "./window-top-resize-paint.mjs";
 
 if (process.platform !== "win32")
   throw new Error("test-single-instance-windows requires Windows");
@@ -30,7 +34,6 @@ const windowProbe = path.join(
   "probe-windows-window-chrome.ps1",
 );
 const automationDir = path.join(appCwd, ".zig-cache", "native-sdk-automation");
-const bridgeResponsePath = path.join(automationDir, "bridge-response.txt");
 const timeoutMs = 20_000;
 const outputLimit = 1024 * 1024;
 const powershell =
@@ -43,14 +46,33 @@ const fixtureRoot = await mkdtemp(
   path.join(tmpdir(), "metawork-single-instance-"),
 );
 const canonicalFixtureRoot = await realpath(fixtureRoot);
+const isolatedRoot = await realpath(
+  await mkdtemp(path.join(tmpdir(), "metawork-single-instance-isolated-")),
+);
 const children = new Set();
-const environment = {
-  ...process.env,
-  APPDATA: canonicalFixtureRoot,
-  LOCALAPPDATA: canonicalFixtureRoot,
-  METAWORK_AUTOMATION: "1",
-  METAWORK_AUTOMATION_WORKSPACE: canonicalFixtureRoot,
-};
+// Each data root's WebView gets its own debugging port, through which the
+// test reads the Renderer's window chrome state.
+const debugPorts = new Map();
+async function fixtureEnvironment(dataRoot) {
+  if (!debugPorts.has(dataRoot))
+    debugPorts.set(dataRoot, await allocateWebViewTestPort());
+  return {
+    ...process.env,
+    APPDATA: dataRoot,
+    LOCALAPPDATA: dataRoot,
+    METAWORK_AUTOMATION: "1",
+    METAWORK_AUTOMATION_WORKSPACE: dataRoot,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPorts.get(dataRoot)} --remote-debugging-address=127.0.0.1`,
+  };
+}
+const environment = await fixtureEnvironment(canonicalFixtureRoot);
+// MetaWork's own log: SDK traces are off in every MetaWork build.
+const uiLogPath = path.join(
+  canonicalFixtureRoot,
+  "MetaWork Automation",
+  "Logs",
+  "ui.log",
+);
 
 await rm(automationDir, { recursive: true, force: true });
 
@@ -68,13 +90,34 @@ try {
   assertAlive(primary, "concurrent Primary");
   await waitForRendererChromeReady(primary);
 
-  await runWindowProbe(primary.child.pid, "close");
+  await hideThroughRenderer(primary);
   await runSecondary(primary, ["--from-hidden-window"], canonicalFixtureRoot);
   await runWindowProbe(primary.child.pid, "activated");
 
   await runWindowProbe(primary.child.pid, "minimize");
   await runSecondary(primary, ["--from-minimized-window"], fixtureRoot);
   await runWindowProbe(primary.child.pid, "activated");
+
+  // A protocol link opened while MetaWork runs, as the OAuth callback page's
+  // `metawork://open` does: Windows starts a second process with the link,
+  // which hands it to the primary.
+  await hideThroughRenderer(primary);
+  await runSecondary(primary, ["metawork://open"], canonicalFixtureRoot);
+  await runWindowProbe(primary.child.pid, "activated");
+
+  // Another data root is another owner: a launch on a temporary data
+  // directory becomes that directory's own primary and never reaches the
+  // running one.
+  const isolated = startInstance(
+    ["--isolated-data-root"],
+    isolatedRoot,
+    await fixtureEnvironment(isolatedRoot),
+  );
+  await waitForOutput(isolated, /metawork\.smoke\.event_ack sequence=1/u);
+  assertAlive(primary, "Primary beside another data root");
+  if (!isolated.child.kill())
+    throw new Error("failed to terminate the isolated Primary");
+  await withTimeout(isolated.exited, timeoutMs, "isolated Primary termination");
 
   await requestTrayQuit();
   await assertCleanPrimaryShutdown(primary, "graceful Primary shutdown");
@@ -99,9 +142,10 @@ try {
   await assertCleanPrimaryShutdown(primary, "final Primary shutdown");
 
   process.stdout.write(
-    "Windows 20-process arbitration, hidden/minimized activation, argv/cwd handoff, graceful restart, crash recovery, and clean shutdown passed.\n",
+    "Windows 20-process arbitration, hidden/minimized activation, metawork:// handoff, data-root isolation, argv/cwd handoff, graceful restart, crash recovery, and clean shutdown passed.\n",
   );
 } catch (error) {
+  process.stderr.write(`${error?.stack ?? error}\n`);
   for (const child of children)
     if (child.exitState() === null) process.stderr.write(child.output());
   throw error;
@@ -113,15 +157,27 @@ try {
       withTimeout(child.exited, 5_000, "app cleanup").catch(() => {}),
     ),
   );
-  await rm(fixtureRoot, { recursive: true, force: true });
+  // WebView2 helpers may hold their profile lock for a moment after the app
+  // exits; cleanup failure must not hide the test's own result.
+  for (const directory of [fixtureRoot, isolatedRoot])
+    await rm(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 20,
+      retryDelay: 250,
+    }).catch((error) =>
+      process.stderr.write(
+        `cleanup of ${directory} failed: ${error.message}\n`,
+      ),
+    );
 }
 
-function startInstance(args = [], cwd = appCwd) {
+function startInstance(args = [], cwd = appCwd, env = environment) {
   let output = "";
   let exitState = null;
   const child = spawn(binary, args, {
     cwd,
-    env: environment,
+    env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   for (const stream of [child.stdout, child.stderr]) {
@@ -193,8 +249,26 @@ async function assertCleanPrimaryShutdown(primary, label) {
   const state = await withTimeout(primary.exited, timeoutMs, label);
   if (state.code !== 0 || state.signal !== null)
     throw new Error(`${label} exited abnormally: ${JSON.stringify(state)}`);
-  if (!/runtime\.event.*event="stop"/u.test(primary.output()))
-    throw new Error(`${label} did not observe a clean Runtime stop`);
+  const exits = (await readFile(uiLogPath, "utf8"))
+    .trimEnd()
+    .split("\n")
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(
+      (row) =>
+        row?.proc === "ui" &&
+        row.pid === primary.child.pid &&
+        row.event === "app.exited",
+    );
+  if (exits.length !== 1 || exits[0].fields?.reason !== "user_quit")
+    throw new Error(
+      `${label} did not log one user_quit exit: ${JSON.stringify(exits)}`,
+    );
 }
 
 function assertCleanSecondary(state) {
@@ -207,6 +281,54 @@ function assertAlive(instance, label) {
     throw new Error(
       `${label} exited unexpectedly: ${JSON.stringify(instance.exitState())}`,
     );
+}
+
+// The window's close control applies close_policy = hide. It is clicked in
+// the page, not with the real mouse, so the run never moves the pointer.
+async function hideThroughRenderer(instance) {
+  const { handle } = await windowState(instance.child.pid);
+  const webview = await connectTestWebView(
+    debugPorts.get(canonicalFixtureRoot),
+  );
+  try {
+    const clicked = await webview.evaluate(`(() => {
+      const button = [...document.querySelectorAll('[data-metawork-window-control="close"]')]
+        .find((b) => !b.disabled && b.getClientRects().length > 0);
+      if (!button) return false;
+      button.click();
+      return true;
+    })()`);
+    if (!clicked) throw new Error("Renderer close control is not available");
+  } finally {
+    webview.close();
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await windowState(instance.child.pid, handle)).visible) return;
+    assertAlive(instance, "Primary after its window closed");
+    await delay(50);
+  }
+  throw new Error("Renderer close control did not hide the Native window");
+}
+
+async function windowState(processId, handle) {
+  const { stdout } = await execFileAsync(
+    powershell,
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      windowProbe,
+      "-ProcessId",
+      String(processId),
+      "-Mode",
+      "control-state",
+      ...(handle ? ["-WindowHandle", handle] : []),
+    ],
+    { timeout: timeoutMs, maxBuffer: outputLimit },
+  );
+  return JSON.parse(stdout.trim().split("\n").pop());
 }
 
 async function runWindowProbe(processId, mode) {
@@ -241,22 +363,23 @@ async function waitForOutput(instance, pattern) {
 }
 
 async function waitForRendererChromeReady(instance) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const response = JSON.parse(await readFile(bridgeResponsePath, "utf8"));
+  const webview = await connectTestWebView(
+    debugPorts.get(canonicalFixtureRoot),
+  );
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
       if (
-        response?.ok === true &&
-        /^[1-9][0-9]*$/u.test(response.result?.generation) &&
-        Number.isFinite(response.result?.insets?.top)
+        await webview.evaluate(
+          `document.documentElement.dataset.metaworkWindowChrome === "ready"`,
+        )
       )
         return;
-    } catch (error) {
-      if (error?.code !== "ENOENT" && !(error instanceof SyntaxError))
-        throw error;
+      assertAlive(instance, "Primary before Renderer chrome readiness");
+      await delay(20);
     }
-    assertAlive(instance, "Primary before Renderer chrome readiness");
-    await delay(20);
+  } finally {
+    webview.close();
   }
   throw new Error("Renderer window chrome did not reach a synchronized state");
 }

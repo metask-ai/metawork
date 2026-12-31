@@ -1,5 +1,5 @@
 /**
- * The shared pending registry (plan §6): the Host commands in flight that
+ * The shared pending registry: the Host commands in flight that
  * other features must see, counted by key and by the connection generation
  * each began in, and for a call fenced by it, by the security epoch too.
  * Only entries of the current generation (and security epoch) count, so a

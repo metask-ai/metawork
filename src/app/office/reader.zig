@@ -1,5 +1,6 @@
-//! Native, offline OOXML extraction. All input comes from an already-authorized
-//! open file. No document member is extracted to disk.
+//! Native, offline extraction of OOXML documents and delimited text. All input
+//! comes from an already-authorized open file. No document member is
+//! extracted to disk, and no macro a document carries is ever run.
 const std = @import("std");
 const output = @import("app_output_file");
 const tool = @import("metawork_agent_contract").read_office;
@@ -8,21 +9,70 @@ const pages = @import("page.zig");
 const sheets = @import("worksheet.zig");
 const paras = @import("paragraphs.zig");
 const slides = @import("slides.zig");
+const delimited = @import("delimited.zig");
 const Page = pages.Page;
 const Allocator = std.mem.Allocator;
 const Cancel = std.atomic.Value(bool);
 const eq = std.mem.eql;
 
+/// What ReadOffice reads, by the path's extension.
+const Format = enum {
+    docx,
+    docm,
+    xlsx,
+    xlsm,
+    pptx,
+    pptm,
+    csv,
+    tsv,
+
+    const Kind = enum { word, excel, powerpoint, table };
+
+    fn of(path: []const u8) ?Format {
+        const extension = std.fs.path.extension(path);
+        if (extension.len < 2) return null;
+        inline for (std.meta.fields(Format)) |f| if (std.ascii.eqlIgnoreCase(extension[1..], f.name)) return @enumFromInt(f.value);
+        return null;
+    }
+
+    fn kind(f: Format) Kind {
+        return switch (f) {
+            .docx, .docm => .word,
+            .xlsx, .xlsm => .excel,
+            .pptx, .pptm => .powerpoint,
+            .csv, .tsv => .table,
+        };
+    }
+
+    /// The main part's content type. Macro-enabled packages declare their
+    /// own, and Office opens no other under their extensions.
+    fn contentType(f: Format) []const u8 {
+        return switch (f) {
+            .docx => output.OfficeKind.word.contentType(),
+            .xlsx => output.OfficeKind.excel.contentType(),
+            .pptx => output.OfficeKind.powerpoint.contentType(),
+            .docm => "application/vnd.ms-word.document.macroEnabled.main+xml",
+            .xlsm => "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+            .pptm => "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+            .csv, .tsv => unreachable,
+        };
+    }
+};
+
+/// A compound file: how Office stores a password-protected document, under
+/// its usual extension, and how the legacy binary formats are stored.
+const compound_file_signature = [_]u8{ 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+
 pub fn read(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cancel: *const Cancel) tool.Outcome {
     const page = extract(io, allocator, file, args, key, cancel) catch |err| return .{ .failed = switch (err) {
         error.InvalidArguments, error.InvalidRange => .invalid_arguments,
         error.UnsupportedFormat => .unsupported_format,
-        error.ZipEncryptionUnsupported => .encrypted,
+        error.ZipEncryptionUnsupported, error.Encrypted => .encrypted,
         error.SizeLimit => .size_limit,
         error.NotFound => .not_found,
         error.InvalidCursor => .invalid_cursor,
         error.SourceChanged => .source_changed,
-        error.OutOfMemory => .capacity,
+        error.OutOfMemory => .out_of_memory,
         error.Cancelled => .cancelled,
         error.ReadFailed => .read_failed,
         else => .invalid_document,
@@ -59,6 +109,12 @@ const Parts = struct {
     }
     fn has(p: *Parts, name: []const u8) !bool {
         return p.index.contains(try std.ascii.allocLowerString(p.a, name));
+    }
+    /// Whether the package carries a VBA project, wherever it is stored.
+    fn macros(p: *const Parts) bool {
+        var it = p.index.keyIterator();
+        while (it.next()) |name| if (std.mem.endsWith(u8, name.*, "vbaproject.bin")) return true;
+        return false;
     }
     fn open(p: *Parts, name: []const u8) !std.zip.Iterator.Entry {
         if (p.cancel.load(.acquire)) return error.Cancelled;
@@ -209,11 +265,62 @@ const Listing = struct {
     }
 };
 
+/// What a page says it leaves out or how it shows its content, as fixed text.
+const Warning = enum {
+    common,
+    xlsx,
+    shared_formulas,
+    docx,
+    pptx,
+    revisions,
+    macros,
+
+    fn text(w: Warning) []const u8 {
+        return switch (w) {
+            .common => "Text and saved values only. Images and embedded objects are omitted.",
+            .xlsx => "Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.",
+            .shared_formulas => "In each sharedFormulas range, the first cell's formula is filled down; the other cells show saved values only.",
+            .docx => "Empty paragraphs are skipped. Headers, footers, footnotes, endnotes and comments are omitted.",
+            .pptx => "Comments are omitted.",
+            .revisions => "The document has tracked changes; its text is shown with all of them accepted.",
+            .macros => "The file contains macros, which ReadOffice never runs.",
+        };
+    }
+};
+
+/// A page's warnings, in the order they are added.
+const Warnings = struct {
+    items: [std.meta.fields(Warning).len]Warning = undefined,
+    len: usize = 0,
+
+    fn of(list: []const Warning) Warnings {
+        var w: Warnings = .{};
+        for (list) |item| w.add(item);
+        return w;
+    }
+    fn add(w: *Warnings, item: Warning) void {
+        w.items[w.len] = item;
+        w.len += 1;
+    }
+    fn json(w: *const Warnings, a: Allocator) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(a, '[');
+        for (w.items[0..w.len], 0..) |item, i| {
+            if (i != 0) try out.append(a, ',');
+            try pages.writeString(&out, a, item.text());
+        }
+        try out.append(a, ']');
+        return out.items;
+    }
+};
+
 /// The envelope around a page's main array, reserved before entries.
 const Envelope = struct {
     format: []const u8,
     head: []const u8,
     key: []const u8,
+    /// The warnings as JSON. Before the entries it holds the longest set the
+    /// page can end with, so the reservation covers whichever it gets.
     warnings: []const u8,
 
     fn reserved(e: Envelope) usize {
@@ -238,7 +345,10 @@ const Envelope = struct {
 const max_overview_entries = 256;
 const max_overview_bytes = 8192;
 
-fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position) !Result {
+/// What a package's warnings depend on besides its format.
+const Package = struct { format: Format, macros: bool };
+
+fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position, package: Package) !Result {
     const slash = if (std.mem.lastIndexOfScalar(u8, main, '/')) |i| i + 1 else 0;
     var rels: RelationReader = .{ .a = a, .source = main };
     try parts.visit(try std.fmt.allocPrint(a, "{s}_rels/{s}.rels", .{ main[0..slash], main[slash..] }), .package_rel, "Relationships", &rels);
@@ -291,6 +401,8 @@ fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Argume
                 try entry.print(a, ",\"range\":\"{s}\"", .{w.buffered()});
             }
             try entry.print(a, ",\"rows\":{d}", .{scan.summary.rows});
+            if (scan.summary.hidden_rows != 0) try entry.print(a, ",\"hiddenRows\":{d}", .{scan.summary.hidden_rows});
+            if (scan.summary.used) |used| try sheets.writeHiddenColumns(&entry, a, scan.hidden_columns.items, used);
             if (part.hidden) try entry.appendSlice(a, ",\"hidden\":true");
             try entry.append(a, '}');
             if (i >= max_overview_entries or entries.items.len + entry.items.len + 1 > max_overview_bytes) {
@@ -305,7 +417,11 @@ fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Argume
     }
     // Reserve room for the longer warnings; the shorter set replaces them
     // when no block lists shared formulas.
-    var env: Envelope = .{ .format = "xlsx", .head = head.items, .key = "blocks", .warnings = warnings_xlsx_shared };
+    var warnings = Warnings.of(&.{ .common, .xlsx });
+    if (package.macros) warnings.add(.macros);
+    var longest = warnings;
+    longest.add(.shared_formulas);
+    var env: Envelope = .{ .format = @tagName(package.format), .head = head.items, .key = "blocks", .warnings = try longest.json(a) };
     var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
     var shared = false;
     const first: u32 = selected orelse start.part;
@@ -334,7 +450,7 @@ fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Argume
         try sheet.finish();
         shared = shared or sheet.used_shared;
     }
-    if (!shared) env.warnings = warnings_xlsx;
+    if (!shared) env.warnings = try warnings.json(a);
     return .{ .page = page, .env = env };
 }
 
@@ -344,18 +460,16 @@ fn writeAreaText(w: *std.Io.Writer, area: sheets.Area) !void {
     try w.print("{s}{d}:{s}{d}", .{ sheets.columnName(&a, area.c1), area.r1, sheets.columnName(&b, area.c2), area.r2 });
 }
 
-const warning_common = "Text and saved values only. Images and embedded objects are omitted.";
-const warnings_xlsx = "[\"" ++ warning_common ++ "\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\"]";
-/// Added when a page lists shared formulas.
-const warnings_xlsx_shared = "[\"" ++ warning_common ++ "\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\",\"In each sharedFormulas range, the first cell's formula is filled down; the other cells show saved values only.\"]";
-
 const Result = struct { page: Page, env: Envelope };
 
-fn readDocument(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position) !Result {
+fn readDocument(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position, package: Package) !Result {
     var styles: paras.Styles = .{ .a = a };
     if (related(try relations(a, parts, main), "styles")) |path| try parts.visit(path, .word, "styles", &styles);
     const filter: paras.Filter = .{ .span = if (args.range) |range| try paras.parseSpan(range) else .{}, .find = args.find };
     var head: std.ArrayList(u8) = .empty;
+    // Tracked changes anywhere in the document, when a first page reads it
+    // all, or before the end of this page otherwise.
+    var revised = false;
     if (args.cursor == null and args.range == null and args.find == null) {
         // A first page carries the outline, so the body is read once more.
         var outline: paras.Outline = .{ .a = a };
@@ -364,22 +478,33 @@ fn readDocument(a: Allocator, parts: *Parts, main: []const u8, args: tool.Argume
         try head.print(a, "\"outline\":{{\"paragraphs\":{d},\"tables\":{d},\"headings\":[{s}]", .{ scan.ordinal, scan.tables, outline.headings.items });
         if (outline.truncated) try head.appendSlice(a, ",\"truncated\":true");
         try head.appendSlice(a, "},");
+        revised = scan.revised;
     }
-    const env: Envelope = .{ .format = "docx", .head = head.items, .key = "items", .warnings = warnings_docx };
+    var warnings = Warnings.of(&.{ .common, .docx });
+    var longest = warnings;
+    longest.add(.revisions);
+    if (package.macros) {
+        warnings.add(.macros);
+        longest.add(.macros);
+    }
+    var env: Envelope = .{ .format = @tagName(package.format), .head = head.items, .key = "items", .warnings = try longest.json(a) };
     var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
     var body: paras.Document = .{ .a = a, .styles = &styles, .page = &page, .filter = filter };
     try parts.visit(main, .word, "document", &body);
+    env.warnings = try (if (revised or body.revised) longest else warnings).json(a);
     return .{ .page = page, .env = env };
 }
 
-fn readPresentation(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position) !Result {
+fn readPresentation(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position, package: Package) !Result {
     var listing: Listing = .{ .a = a, .slides = true, .rels = try relations(a, parts, main) };
     try parts.visit(main, .presentation, "presentation", &listing);
     const list = listing.parts.items;
     const span: paras.Span = if (args.range) |range| try paras.parseSpan(range) else .{};
     var head: std.ArrayList(u8) = .empty;
     if (args.cursor == null and args.range == null and args.find == null) try head.print(a, "\"slideCount\":{d},", .{list.len});
-    const env: Envelope = .{ .format = "pptx", .head = head.items, .key = "slides", .warnings = warnings_pptx };
+    var warnings = Warnings.of(&.{ .common, .pptx });
+    if (package.macros) warnings.add(.macros);
+    const env: Envelope = .{ .format = @tagName(package.format), .head = head.items, .key = "slides", .warnings = try warnings.json(a) };
     var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
     var i: usize = start.part;
     while (i < list.len and page.next == null) : (i += 1) {
@@ -403,14 +528,99 @@ fn readPresentation(a: Allocator, parts: *Parts, main: []const u8, args: tool.Ar
     return .{ .page = page, .env = env };
 }
 
-const warnings_docx = "[\"" ++ warning_common ++ "\",\"Empty paragraphs are skipped. Headers, footers, footnotes, endnotes and comments are omitted.\"]";
-const warnings_pptx = "[\"" ++ warning_common ++ "\",\"Comments are omitted.\"]";
+/// A delimited text file reads as one sheet without a name: its records are
+/// rows, numbered as Excel numbers them, and its fields are cells. Every page
+/// names the encoding the file was decoded from.
+fn readTable(a: Allocator, reader: *std.Io.File.Reader, cancel: *const Cancel, args: tool.Arguments, start: pages.Position, format: Format) !Result {
+    const encoding = try delimited.detect(a, reader, cancel);
+    const delimiter: u8 = if (format == .tsv) '\t' else ',';
+    var head: std.ArrayList(u8) = .empty;
+    try head.print(a, "\"encoding\":\"{s}\",", .{encoding.label()});
+    if (args.cursor == null and args.range == null and args.find == null) {
+        var survey: Survey = .{};
+        try delimited.records(a, reader, cancel, encoding, delimiter, &survey);
+        try head.appendSlice(a, "\"sheets\":[{");
+        if (survey.used) |used| {
+            var range: [32]u8 = undefined;
+            var w = std.Io.Writer.fixed(&range);
+            try writeAreaText(&w, used);
+            try head.print(a, "\"range\":\"{s}\",", .{w.buffered()});
+        }
+        try head.print(a, "\"rows\":{d}}}],", .{survey.rows});
+    }
+    const filter: sheets.Filter = .{ .area = if (args.range) |range| try sheets.parseArea(range) else .{}, .find = args.find };
+    const env: Envelope = .{ .format = @tagName(format), .head = head.items, .key = "blocks", .warnings = "[]" };
+    var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
+    var strings: sheets.Strings = .{ .a = a };
+    var styles: sheets.Styles = .{ .a = a };
+    var sheet: sheets.Sheet = .{ .a = a, .mode = .content, .strings = &strings, .styles = &styles, .date1904 = false, .page = &page, .filter = filter };
+    try sheet.prepare(&.{});
+    var rows: Rows = .{ .sheet = &sheet };
+    delimited.records(a, reader, cancel, encoding, delimiter, &rows) catch |err| switch (err) {
+        error.PageFull => {},
+        else => return err,
+    };
+    try sheet.finish();
+    return .{ .page = page, .env = env };
+}
+
+/// What a first page reports for a delimited text file, as for a sheet.
+const Survey = struct {
+    rows: u32 = 0,
+    used: ?sheets.Area = null,
+
+    pub fn record(s: *Survey, number: u32, fields: []const []const u8) !void {
+        if (number > sheets.max_rows) return error.SizeLimit;
+        var first: ?u32 = null;
+        var last: u32 = 0;
+        for (fields, 1..) |value, column| if (value.len != 0) {
+            if (first == null) first = @intCast(column);
+            last = @intCast(column);
+        };
+        const c1 = first orelse return;
+        s.rows += 1;
+        if (s.used) |*used| {
+            used.c1 = @min(used.c1, c1);
+            used.c2 = @max(used.c2, last);
+            used.r2 = number;
+        } else s.used = .{ .r1 = number, .r2 = number, .c1 = c1, .c2 = last };
+    }
+};
+
+const Rows = struct {
+    sheet: *sheets.Sheet,
+
+    pub fn record(r: *Rows, number: u32, fields: []const []const u8) !void {
+        if (number > sheets.max_rows) return error.SizeLimit;
+        try r.sheet.addRecord(number, fields);
+    }
+};
+
+fn readPackage(a: Allocator, reader: *std.Io.File.Reader, size: u64, cancel: *const Cancel, args: tool.Arguments, start: pages.Position, format: Format) !Result {
+    var signature: [compound_file_signature.len]u8 = undefined;
+    if (try reader.interface.readSliceShort(&signature) == signature.len and eq(u8, &signature, &compound_file_signature)) return error.Encrypted;
+    var parts: Parts = .{ .a = a, .reader = reader, .cancel = cancel, .directory = try std.zip.Iterator.init(reader) };
+    if (parts.directory.cd_zip_offset > size or parts.directory.cd_size > size - parts.directory.cd_zip_offset) return error.InvalidDocument;
+    try parts.indexDirectory();
+    const main = try output.officeMainPart(try parts.bytes("_rels/.rels"));
+    const content_type = try output.officeContentType(try parts.bytes("[Content_Types].xml"), main);
+    if (!eq(u8, content_type, format.contentType())) return error.UnsupportedFormat;
+    const package: Package = .{ .format = format, .macros = parts.macros() };
+    return switch (format.kind()) {
+        .excel => readWorkbook(a, &parts, main, args, start, package),
+        .word => readDocument(a, &parts, main, args, start, package),
+        .powerpoint => readPresentation(a, &parts, main, args, start, package),
+        .table => unreachable,
+    };
+}
 
 fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cancel: *const Cancel) ![]u8 {
     if (!args.valid()) return error.InvalidArguments;
     if (cancel.load(.acquire)) return error.Cancelled;
-    const kind = output.OfficeKind.fromPath(args.path) orelse return error.UnsupportedFormat;
-    // A sheet belongs to a workbook, and a cell range to a sheet.
+    const format = Format.of(args.path) orelse return error.UnsupportedFormat;
+    const kind = format.kind();
+    // A sheet belongs to a workbook, and a cell range to a sheet. A delimited
+    // text file is one table, so its cells need no sheet.
     if (args.sheet != null and kind != .excel) return error.InvalidArguments;
     if (args.range != null and kind == .excel and args.sheet == null) return error.InvalidArguments;
     const stat = file.stat(io) catch return error.ReadFailed;
@@ -423,17 +633,10 @@ fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Argum
     const start: pages.Position = if (args.cursor) |token| try cursor.decode(token) else .{};
     var storage: [4096]u8 = undefined;
     var reader = file.reader(io, &storage);
-    var parts: Parts = .{ .a = a, .reader = &reader, .cancel = cancel, .directory = try std.zip.Iterator.init(&reader) };
-    if (parts.directory.cd_zip_offset > stat.size or parts.directory.cd_size > stat.size - parts.directory.cd_zip_offset) return error.InvalidDocument;
-    try parts.indexDirectory();
-    const main = try output.officeMainPart(try parts.bytes("_rels/.rels"));
-    const content_type = try output.officeContentType(try parts.bytes("[Content_Types].xml"), main);
-    if (!eq(u8, content_type, kind.contentType())) return error.UnsupportedFormat;
-    const result = switch (kind) {
-        .excel => try readWorkbook(a, &parts, main, args, start),
-        .word => try readDocument(a, &parts, main, args, start),
-        .powerpoint => try readPresentation(a, &parts, main, args, start),
-    };
+    const result = if (kind == .table)
+        try readTable(a, &reader, cancel, args, start, format)
+    else
+        try readPackage(a, &reader, stat.size, cancel, args, start, format);
     try unchanged(io, file, key, args.path, scope, cursor, cancel);
     return result.env.write(allocator, &result.page, if (result.page.next) |pos| cursor.encode(pos) else null);
 }
@@ -449,5 +652,7 @@ test {
     _ = pages;
     _ = sheets;
     _ = paras;
+    _ = delimited;
+    _ = xml;
     _ = @import("reader_test.zig");
 }

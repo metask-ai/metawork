@@ -28,10 +28,37 @@ pub const Error = package.Error || management.Error || error{
     TaskBusy,
 };
 
+/// The step of a Skill operation that met a system error it reports by a
+/// Skill name.
+pub const Stage = enum {
+    open_source,
+    staging,
+    random,
+    open_root,
+    inspect_target,
+    open_target,
+    open_destination,
+    create_output,
+    write_output,
+    /// Writing the user's enable and disable choices.
+    write_selection,
+};
+
+/// The system error behind a Skill name, for the operation's one record.
+pub const Failure = struct { stage: Stage, cause: anyerror };
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     state: *state.State,
+    /// Where a caller that records a refused operation learns the system
+    /// error behind the name the operation returns.
+    failure: ?*?Failure = null,
+
+    fn fail(self: Context, stage: Stage, cause: anyerror, err: Error) Error {
+        if (self.failure) |out| out.* = .{ .stage = stage, .cause = cause };
+        return err;
+    }
 };
 
 pub fn previewDirectory(
@@ -42,7 +69,7 @@ pub fn previewDirectory(
     defer source.close(context.io);
     var preview = try package.previewDirectory(context.io, context.allocator, source, .{});
     errdefer preview.deinit();
-    const canonical = source.realPathFileAlloc(context.io, ".", context.allocator) catch return error.SourceUnavailable;
+    const canonical = source.realPathFileAlloc(context.io, ".", context.allocator) catch |err| return context.fail(.open_source, err, error.SourceUnavailable);
     defer context.allocator.free(canonical);
     preview.source_root = try context.allocator.dupe(u8, canonical);
     return preview;
@@ -56,7 +83,7 @@ fn openDirectorySource(context: Context, absolute_path: []const u8) Error!std.Io
         context.io,
         absolute_path,
         .{ .follow_symlinks = false, .iterate = true },
-    ) catch return error.SourceUnavailable;
+    ) catch |err| return context.fail(.open_source, err, error.SourceUnavailable);
     defer selected.close(context.io);
     return package.openDirectorySource(context.io, context.allocator, selected, .{});
 }
@@ -73,7 +100,7 @@ pub fn previewArchive(
         context.io,
         absolute_path,
         .{ .follow_symlinks = false },
-    ) catch return error.SourceUnavailable;
+    ) catch |err| return context.fail(.open_source, err, error.SourceUnavailable);
     defer archive.close(context.io);
     var inspection = try package.inspectArchive(
         context.io,
@@ -85,25 +112,25 @@ pub fn previewArchive(
     const staging = try openStagingRoot(context);
     defer staging.close(context.io);
     var random: [16]u8 = undefined;
-    std.Io.randomSecure(context.io, &random) catch return error.PersistenceFailed;
+    std.Io.randomSecure(context.io, &random) catch |err| return context.fail(.random, err, error.PersistenceFailed);
     const hex = std.fmt.bytesToHex(random, .lower);
     var scratch_name: [47]u8 = undefined;
     @memcpy(scratch_name[0..15], ".skill-preview-");
     @memcpy(scratch_name[15..], &hex);
-    staging.createDir(context.io, &scratch_name, privateDirectoryPermissions()) catch
-        return error.PersistenceFailed;
+    staging.createDir(context.io, &scratch_name, privateDirectoryPermissions()) catch |err|
+        return context.fail(.staging, err, error.PersistenceFailed);
     defer staging.deleteTree(context.io, &scratch_name) catch {};
     const scratch = staging.openDir(context.io, &scratch_name, .{
         .follow_symlinks = false,
         .iterate = true,
-    }) catch return error.PersistenceFailed;
+    }) catch |err| return context.fail(.staging, err, error.PersistenceFailed);
     defer scratch.close(context.io);
     try inspection.extract(context.io, scratch);
     const source = if (inspection.wrapperName()) |wrapper|
         scratch.openDir(context.io, wrapper, .{
             .follow_symlinks = false,
             .iterate = true,
-        }) catch return error.InvalidAsset
+        }) catch |err| return context.fail(.staging, err, error.InvalidAsset)
     else
         scratch;
     defer if (inspection.wrapperName() != null) source.close(context.io);
@@ -120,17 +147,17 @@ pub fn inspectImportTarget(context: Context, canonical_base: []const u8, scope: 
         if (asset == null or !std.mem.eql(u8, &id, &asset.?.install_id)) return error.TargetChanged;
     }
     if (asset) |current| if (current.state != .ready or current.recovery != null) return error.TaskBusy;
-    const base = std.Io.Dir.openDirAbsolute(context.io, canonical_base, .{ .follow_symlinks = false }) catch return error.RootUnavailable;
+    const base = std.Io.Dir.openDirAbsolute(context.io, canonical_base, .{ .follow_symlinks = false }) catch |err| return context.fail(.open_root, err, error.RootUnavailable);
     defer base.close(context.io);
-    const base_stat = base.stat(context.io) catch return error.RootUnavailable;
+    const base_stat = base.stat(context.io) catch |err| return context.fail(.open_root, err, error.RootUnavailable);
     var absent: state.ImportExpectation = .{ .effect = .create, .base_inode = base_stat.inode };
-    const agents = base.openDir(context.io, ".agents", .{ .follow_symlinks = false }) catch |err| return if (err == error.FileNotFound and asset == null) absent else error.TargetUnavailable;
+    const agents = base.openDir(context.io, ".agents", .{ .follow_symlinks = false }) catch |err| return if (err == error.FileNotFound and asset == null) absent else context.fail(.inspect_target, err, error.TargetUnavailable);
     defer agents.close(context.io);
-    const skills = agents.openDir(context.io, "skills", .{ .follow_symlinks = false }) catch |err| return if (err == error.FileNotFound and asset == null) absent else error.TargetUnavailable;
+    const skills = agents.openDir(context.io, "skills", .{ .follow_symlinks = false }) catch |err| return if (err == error.FileNotFound and asset == null) absent else context.fail(.inspect_target, err, error.TargetUnavailable);
     defer skills.close(context.io);
-    const root_stat = skills.stat(context.io) catch return error.TargetUnavailable;
+    const root_stat = skills.stat(context.io) catch |err| return context.fail(.inspect_target, err, error.TargetUnavailable);
     absent.root_inode = root_stat.inode;
-    const target = skills.openDir(context.io, invocation, .{ .follow_symlinks = false, .iterate = true }) catch |err| return if (err == error.FileNotFound and asset == null) absent else error.TargetUnavailable;
+    const target = skills.openDir(context.io, invocation, .{ .follow_symlinks = false, .iterate = true }) catch |err| return if (err == error.FileNotFound and asset == null) absent else context.fail(.inspect_target, err, error.TargetUnavailable);
     defer target.close(context.io);
     var manifest = try package.inspectResourceTree(context.io, context.allocator, target, .{});
     defer manifest.deinit();
@@ -141,7 +168,7 @@ pub fn inspectImportTarget(context: Context, canonical_base: []const u8, scope: 
         .content_hash = manifest.content_hash,
         .base_inode = base_stat.inode,
         .root_inode = root_stat.inode,
-        .target_inode = (target.stat(context.io) catch return error.TargetUnavailable).inode,
+        .target_inode = (target.stat(context.io) catch |err| return context.fail(.inspect_target, err, error.TargetUnavailable)).inode,
     };
 }
 
@@ -160,7 +187,7 @@ pub fn readDefinition(
         context.io,
         current.target_entry,
         .{ .follow_symlinks = false, .iterate = true },
-    ) catch return error.TargetUnavailable;
+    ) catch |err| return context.fail(.open_target, err, error.TargetUnavailable);
     defer source.close(context.io);
     return package.previewDirectory(context.io, context.allocator, source, .{});
 }
@@ -185,7 +212,7 @@ pub fn exportPackage(
         context.io,
         current.target_entry,
         .{ .follow_symlinks = false, .iterate = true },
-    ) catch return error.TargetUnavailable;
+    ) catch |err| return context.fail(.open_target, err, error.TargetUnavailable);
     defer source.close(context.io);
     var manifest = try package.inspectDirectory(
         context.io,
@@ -198,7 +225,7 @@ pub fn exportPackage(
         context.io,
         absolute_destination,
         .{ .follow_symlinks = false },
-    ) catch return error.DestinationUnavailable;
+    ) catch |err| return context.fail(.open_destination, err, error.DestinationUnavailable);
     defer destination.close(context.io);
     var result: state.ExportResult = .{
         .file_name = undefined,
@@ -212,7 +239,7 @@ pub fn exportPackage(
         .resolve_beneath = true,
     }) catch |err| return switch (err) {
         error.PathAlreadyExists => error.TargetAlreadyExists,
-        else => error.DestinationUnavailable,
+        else => context.fail(.create_output, err, error.DestinationUnavailable),
     };
     var output_open = true;
     var output_exists = true;
@@ -221,7 +248,7 @@ pub fn exportPackage(
         if (output_exists) destination.deleteFile(context.io, result.fileName()) catch {};
     }
     try package.exportArchive(context.io, source, output, &manifest);
-    output.sync(context.io) catch return error.WriteFailed;
+    output.sync(context.io) catch |err| return context.fail(.write_output, err, error.WriteFailed);
     output.close(context.io);
     output_open = false;
     output_exists = false;
@@ -255,7 +282,7 @@ pub fn installArchive(
         return error.InvalidAsset;
     const archive = no_follow_file.openAbsolute(context.io, absolute_path, .{
         .follow_symlinks = false,
-    }) catch return error.InvalidAsset;
+    }) catch |err| return context.fail(.open_source, err, error.InvalidAsset);
     defer archive.close(context.io);
     var inspection = try package.inspectArchive(
         context.io,
@@ -267,25 +294,25 @@ pub fn installArchive(
     const staging = try openStagingRoot(context);
     defer staging.close(context.io);
     var random: [16]u8 = undefined;
-    std.Io.randomSecure(context.io, &random) catch return error.PersistenceFailed;
+    std.Io.randomSecure(context.io, &random) catch |err| return context.fail(.random, err, error.PersistenceFailed);
     const hex = std.fmt.bytesToHex(random, .lower);
     var scratch_name: [46]u8 = undefined;
     @memcpy(scratch_name[0..14], ".skill-import-");
     @memcpy(scratch_name[14..], &hex);
-    staging.createDir(context.io, &scratch_name, privateDirectoryPermissions()) catch
-        return error.PersistenceFailed;
+    staging.createDir(context.io, &scratch_name, privateDirectoryPermissions()) catch |err|
+        return context.fail(.staging, err, error.PersistenceFailed);
     defer staging.deleteTree(context.io, &scratch_name) catch {};
     const scratch = staging.openDir(context.io, &scratch_name, .{
         .follow_symlinks = false,
         .iterate = true,
-    }) catch return error.PersistenceFailed;
+    }) catch |err| return context.fail(.staging, err, error.PersistenceFailed);
     defer scratch.close(context.io);
     try inspection.extract(context.io, scratch);
     const source = if (inspection.wrapperName()) |wrapper|
         scratch.openDir(context.io, wrapper, .{
             .follow_symlinks = false,
             .iterate = true,
-        }) catch return error.InvalidAsset
+        }) catch |err| return context.fail(.staging, err, error.InvalidAsset)
     else
         scratch;
     defer if (inspection.wrapperName() != null) source.close(context.io);
@@ -329,7 +356,7 @@ pub fn reimportArchive(
         return error.InvalidAsset;
     const archive = no_follow_file.openAbsolute(context.io, absolute_path, .{
         .follow_symlinks = false,
-    }) catch return error.InvalidAsset;
+    }) catch |err| return context.fail(.open_source, err, error.InvalidAsset);
     defer archive.close(context.io);
     var inspection = try package.inspectArchive(
         context.io,
@@ -341,25 +368,25 @@ pub fn reimportArchive(
     const staging = try openStagingRoot(context);
     defer staging.close(context.io);
     var random: [16]u8 = undefined;
-    std.Io.randomSecure(context.io, &random) catch return error.PersistenceFailed;
+    std.Io.randomSecure(context.io, &random) catch |err| return context.fail(.random, err, error.PersistenceFailed);
     const hex = std.fmt.bytesToHex(random, .lower);
     var scratch_name: [48]u8 = undefined;
     @memcpy(scratch_name[0..16], ".skill-reimport-");
     @memcpy(scratch_name[16..], &hex);
-    staging.createDir(context.io, &scratch_name, privateDirectoryPermissions()) catch
-        return error.PersistenceFailed;
+    staging.createDir(context.io, &scratch_name, privateDirectoryPermissions()) catch |err|
+        return context.fail(.staging, err, error.PersistenceFailed);
     defer staging.deleteTree(context.io, &scratch_name) catch {};
     const scratch = staging.openDir(context.io, &scratch_name, .{
         .follow_symlinks = false,
         .iterate = true,
-    }) catch return error.PersistenceFailed;
+    }) catch |err| return context.fail(.staging, err, error.PersistenceFailed);
     defer scratch.close(context.io);
     try inspection.extract(context.io, scratch);
     const source = if (inspection.wrapperName()) |wrapper|
         scratch.openDir(context.io, wrapper, .{
             .follow_symlinks = false,
             .iterate = true,
-        }) catch return error.InvalidAsset
+        }) catch |err| return context.fail(.staging, err, error.InvalidAsset)
     else
         scratch;
     defer if (inspection.wrapperName() != null) source.close(context.io);
@@ -430,7 +457,7 @@ pub fn uninstallExternal(
     defer root.deinit();
     const transactions = if (context.state.transactions) |*value| value else return error.PersistenceFailed;
     var install_id: management.InstallId = undefined;
-    std.Io.randomSecure(context.io, &install_id) catch return error.PersistenceFailed;
+    std.Io.randomSecure(context.io, &install_id) catch |err| return context.fail(.random, err, error.PersistenceFailed);
     transactions.uninstallExternal(&root, install_id, target_entry, now) catch |err| {
         recoverAfterFileFailure(context, &root, install_id, now_unix_seconds, err);
         return err;
@@ -636,7 +663,7 @@ fn installSource(
     const now = validTimestamp(now_unix_seconds) orelse return error.PersistenceFailed;
     const install_id = management.generateInstallId(context.io) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.PersistenceFailed,
+        else => context.fail(.random, err, error.PersistenceFailed),
     };
     const transactions = if (context.state.transactions) |*value| value else return error.PersistenceFailed;
     const published = transactions.publish(&root, prepared.dir, &prepared.manifest, .{
@@ -726,14 +753,14 @@ fn prepareManagedSource(context: Context, source: std.Io.Dir, manifest: *const p
     const staging = try openStagingRoot(context);
     errdefer staging.close(context.io);
     var random: [16]u8 = undefined;
-    std.Io.randomSecure(context.io, &random) catch return error.PersistenceFailed;
+    std.Io.randomSecure(context.io, &random) catch |err| return context.fail(.random, err, error.PersistenceFailed);
     const hex = std.fmt.bytesToHex(random, .lower);
     var name: [47]u8 = undefined;
     @memcpy(name[0..15], ".skill-managed-");
     @memcpy(name[15..], &hex);
-    staging.createDir(context.io, &name, privateDirectoryPermissions()) catch return error.PersistenceFailed;
+    staging.createDir(context.io, &name, privateDirectoryPermissions()) catch |err| return context.fail(.staging, err, error.PersistenceFailed);
     errdefer staging.deleteTree(context.io, &name) catch {};
-    const candidate = staging.openDir(context.io, &name, .{ .follow_symlinks = false, .iterate = true }) catch return error.PersistenceFailed;
+    const candidate = staging.openDir(context.io, &name, .{ .follow_symlinks = false, .iterate = true }) catch |err| return context.fail(.staging, err, error.PersistenceFailed);
     errdefer candidate.close(context.io);
     try package.stageDirectory(context.io, source, candidate, manifest);
     var copied = try package.previewDirectory(context.io, context.allocator, candidate, .{});
@@ -741,7 +768,7 @@ fn prepareManagedSource(context: Context, source: std.Io.Dir, manifest: *const p
     if (!std.mem.eql(u8, &copied.content_hash, &manifest.content_hash)) return error.InvalidAsset;
     const definition = try package.managedDefinition(context.allocator, copied.definition);
     defer context.allocator.free(definition);
-    candidate.writeFile(context.io, .{ .sub_path = "SKILL.md", .data = definition }) catch return error.WriteFailed;
+    candidate.writeFile(context.io, .{ .sub_path = "SKILL.md", .data = definition }) catch |err| return context.fail(.staging, err, error.WriteFailed);
     return .{
         .staging = staging,
         .name = name,
@@ -754,7 +781,7 @@ fn openStagingRoot(context: Context) Error!std.Io.Dir {
     const path = context.state.staging_root orelse return error.PersistenceFailed;
     return std.Io.Dir.openDirAbsolute(context.io, path, .{
         .follow_symlinks = false,
-    }) catch error.PersistenceFailed;
+    }) catch |err| context.fail(.staging, err, error.PersistenceFailed);
 }
 
 fn openManagedRoot(
@@ -772,26 +799,27 @@ fn openSkillRoot(
     create: bool,
 ) Error!management.CanonicalRoot {
     const io = context.io;
-    const base = std.Io.Dir.openDirAbsolute(io, canonical_base, .{ .follow_symlinks = false }) catch
-        return error.RootUnavailable;
+    const base = std.Io.Dir.openDirAbsolute(io, canonical_base, .{ .follow_symlinks = false }) catch |err|
+        return context.fail(.open_root, err, error.RootUnavailable);
     defer base.close(io);
-    const agents = try openRootComponent(io, base, ".agents", create);
+    const agents = try openRootComponent(context, base, ".agents", create);
     defer agents.close(io);
-    const skills = try openRootComponent(io, agents, "skills", create);
+    const skills = try openRootComponent(context, agents, "skills", create);
     errdefer skills.close(io);
     return management.CanonicalRoot.fromDirectory(io, context.allocator, scope, skills);
 }
 
-fn openRootComponent(io: std.Io, parent: std.Io.Dir, name: []const u8, create: bool) Error!std.Io.Dir {
+fn openRootComponent(context: Context, parent: std.Io.Dir, name: []const u8, create: bool) Error!std.Io.Dir {
+    const io = context.io;
     if (create) parent.createDir(io, name, privateDirectoryPermissions()) catch |err| switch (err) {
         error.PathAlreadyExists => {},
-        else => return error.RootUnavailable,
+        else => return context.fail(.open_root, err, error.RootUnavailable),
     };
-    const entry = parent.statFile(io, name, .{ .follow_symlinks = false }) catch return error.RootUnavailable;
+    const entry = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return context.fail(.open_root, err, error.RootUnavailable);
     if (entry.kind != .directory) return error.RootUnavailable;
-    const dir = parent.openDir(io, name, .{ .follow_symlinks = false }) catch return error.RootUnavailable;
+    const dir = parent.openDir(io, name, .{ .follow_symlinks = false }) catch |err| return context.fail(.open_root, err, error.RootUnavailable);
     errdefer dir.close(io);
-    const opened = dir.stat(io) catch return error.RootUnavailable;
+    const opened = dir.stat(io) catch |err| return context.fail(.open_root, err, error.RootUnavailable);
     if (entry.inode != opened.inode) return error.RootUnavailable;
     return dir;
 }

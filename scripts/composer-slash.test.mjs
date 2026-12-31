@@ -3,12 +3,15 @@ import test from "node:test";
 
 import {
   composerDraftHasContent,
+  composerDraftUnsent,
+  composerInsertsQueued,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillProblem,
   draftWithAttachments,
   draftWithoutAttachments,
   draftWithoutSkill,
+  draftWithQuotes,
   draftWithSkillCandidate,
   isSkillDraftCurrent,
   parseSlashInput,
@@ -20,6 +23,7 @@ import {
   slashCommandNames,
   skillDraftFromCandidate,
 } from "../frontend/src/features/composer/slash.ts";
+import { parseGoalCommand } from "../frontend/src/contracts/goal-command.ts";
 
 const catalog = {
   availability: "ready",
@@ -76,6 +80,7 @@ test("Slash resolver keeps Commands authoritative over colliding Skill names", (
   })[0];
   assert.deepEqual(skillDraftFromCandidate(review), {
     kind: "skill",
+    quotes: [],
     skillId: "builtin.review",
     skillPolicyKey: "review",
     invocationName: "review",
@@ -100,18 +105,26 @@ test("Slash parsing is limited to one leading identifier token", () => {
 });
 
 test("Run input conversion rejects unresolved Slash outside the UI layer", () => {
-  assert.equal(composerDraftToRunInput({ kind: "text", text: "/new" }), null);
   assert.equal(
-    composerDraftToRunInput({ kind: "text", text: "/not-a-command" }),
+    composerDraftToRunInput({ kind: "text", quotes: [], text: "/new" }),
+    null,
+  );
+  assert.equal(
+    composerDraftToRunInput({
+      kind: "text",
+      quotes: [],
+      text: "/not-a-command",
+    }),
     null,
   );
   assert.deepEqual(
-    composerDraftToRunInput({ kind: "text", text: "/tmp/file" }),
+    composerDraftToRunInput({ kind: "text", quotes: [], text: "/tmp/file" }),
     { kind: "text", text: "/tmp/file" },
   );
   assert.deepEqual(
     composerDraftToRunInput({
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -148,6 +161,7 @@ test("Run input conversion rejects unresolved Slash outside the UI layer", () =>
   assert.deepEqual(
     composerDraftToRunInput({
       kind: "multimodal",
+      quotes: [],
       skill: null,
       text: "Explain these",
       attachments,
@@ -163,6 +177,7 @@ test("Run input conversion rejects unresolved Slash outside the UI layer", () =>
   assert.deepEqual(
     composerDraftToRunInput({
       kind: "multimodal",
+      quotes: [],
       skill: null,
       text: "",
       attachments: [attachments[0]],
@@ -178,6 +193,7 @@ test("Run input conversion rejects unresolved Slash outside the UI layer", () =>
   assert.deepEqual(
     composerDraftToRunInput({
       kind: "multimodal",
+      quotes: [],
       skill: null,
       text: "/review",
       attachments,
@@ -196,6 +212,7 @@ test("a file counts as draft content and preserves the supplied message text", (
   for (const text of ["", " ", "Read this"]) {
     const draft = {
       kind: "multimodal",
+      quotes: [],
       skill: null,
       text,
       attachments: [file],
@@ -208,11 +225,27 @@ test("a file counts as draft content and preserves the supplied message text", (
       attachmentTokens: [file.token],
     });
   }
-  assert.equal(composerDraftHasContent({ kind: "text", text: " " }), false);
+  assert.equal(
+    composerDraftHasContent({ kind: "text", quotes: [], text: " " }),
+    false,
+  );
+  assert.equal(
+    composerDraftUnsent({ kind: "text", quotes: [], text: " " }),
+    false,
+  );
+  // The note that files are to be chosen again cannot be sent, but is kept.
+  const note = {
+    kind: "text",
+    quotes: [],
+    text: "",
+    attachmentsReloadRequired: true,
+  };
+  assert.equal(composerDraftHasContent(note), false);
+  assert.equal(composerDraftUnsent(note), true);
 });
 
 test("desktop Command registry is explicit and excludes CLI session controls", () => {
-  assert.deepEqual(slashCommandNames, ["new", "compact"]);
+  assert.deepEqual(slashCommandNames, ["new", "compact", "goal"]);
   for (const legacy of [
     "model",
     "status",
@@ -221,7 +254,6 @@ test("desktop Command registry is explicit and excludes CLI session controls", (
     "history",
     "retry",
     "clear",
-    "goal",
     "exit",
   ])
     assert.equal(slashCommandNames.includes(legacy), false);
@@ -242,6 +274,7 @@ test("Command availability is derived independently for new task and compact", (
         disabledReason: "already_new_task",
       },
       { name: "compact", enabled: false, disabledReason: "no_history" },
+      { name: "goal", enabled: true, disabledReason: null },
     ],
   );
 
@@ -256,6 +289,7 @@ test("Command availability is derived independently for new task and compact", (
     [
       { name: "new", enabled: true, disabledReason: null },
       { name: "compact", enabled: true, disabledReason: null },
+      { name: "goal", enabled: true, disabledReason: null },
     ],
   );
   assert.equal(
@@ -272,6 +306,7 @@ test("Command availability is derived independently for new task and compact", (
 test("stale Skill drafts retain values but cannot be treated as current", () => {
   const draft = {
     kind: "skill",
+    quotes: [],
     skillId: "builtin.review",
     invocationName: "review",
     displayName: "Review",
@@ -337,13 +372,21 @@ test("a selection without its logical key is never matched by name, even at its 
 test("ordinary text uses a UTF-8 byte budget independent of Skill arguments", () => {
   for (const text of ["x".repeat(256 * 1024), "界".repeat(87381) + "x"]) {
     assert.equal(new TextEncoder().encode(text).byteLength, 256 * 1024);
-    assert.equal(composerDraftWithinLimits({ kind: "text", text }), true);
     assert.equal(
-      composerDraftWithinLimits({ kind: "text", text: text + "x" }),
+      composerDraftWithinLimits({ kind: "text", quotes: [], text }),
+      true,
+    );
+    assert.equal(
+      composerDraftWithinLimits({ kind: "text", quotes: [], text: text + "x" }),
       false,
     );
     assert.equal(
-      composerDraftWithinLimits({ kind: "multimodal", text, attachments: [] }),
+      composerDraftWithinLimits({
+        kind: "multimodal",
+        quotes: [],
+        text,
+        attachments: [],
+      }),
       true,
     );
   }
@@ -392,9 +435,10 @@ test("a Skill and attachments share one draft in either order and send as one me
   });
 
   // Attachments first: the tail becomes the text and the files stay.
-  const imageDraft = draftWithAttachments({ kind: "text", text: "/review" }, [
-    image,
-  ]);
+  const imageDraft = draftWithAttachments(
+    { kind: "text", quotes: [], text: "/review" },
+    [image],
+  );
   assert.equal(imageDraft.skill, null);
   assert.equal(composerDraftToRunInput(imageDraft), null);
   const chosen = draftWithSkillCandidate(imageDraft, {
@@ -435,6 +479,7 @@ test("a Skill and attachments share one draft in either order and send as one me
   );
   assert.deepEqual(draftWithoutAttachments(imageDraft, false), {
     kind: "text",
+    quotes: [],
     text: "/review",
   });
 });
@@ -442,6 +487,7 @@ test("a Skill and attachments share one draft in either order and send as one me
 test("a Skill selected with attachments follows the catalog without checking arguments", () => {
   const draft = {
     kind: "multimodal",
+    quotes: [],
     text: "Summarize",
     attachments: [
       {
@@ -493,4 +539,216 @@ test("a Skill selected with attachments follows the catalog without checking arg
   assert.equal(draftSkillProblem(draft, disabled), "disabled");
   assert.equal(isSkillDraftCurrent(draft, disabled), false);
   assert.equal(draftSkillProblem({ ...draft, skill: null }, disabled), null);
+});
+
+test("quotes stay with a draft through every change of its shape and leave with its message", () => {
+  const quotes = [
+    { source: "assistant", text: "use 8080" },
+    { source: "user", text: "keep 3000" },
+  ];
+  const text = { kind: "text", text: "which one?", quotes };
+  const file = {
+    token: "a".repeat(48),
+    kind: "file",
+    displayName: "a.txt",
+    sizeBytes: "1",
+  };
+  const candidate = resolveSlashCandidates({
+    input: { query: "review", tail: "which one?", explicitSkill: true },
+    commands: [],
+    catalog,
+    skillsOnly: true,
+  })[0];
+  const skill = draftWithSkillCandidate(text, candidate);
+  const shapes = [
+    text,
+    skill,
+    draftWithAttachments(text, [file]),
+    draftWithAttachments(skill, [file]),
+    draftWithoutAttachments(draftWithAttachments(text, [file]), true),
+    draftWithoutAttachments(draftWithAttachments(skill, [file]), true),
+    draftWithoutSkill(skill),
+    draftWithoutSkill(draftWithAttachments(skill, [file])),
+    reconcileSkillDraft(skill, { ...catalog, revision: "18" }),
+    reviewSkillDraft(skill, catalog),
+  ];
+  assert.deepEqual(
+    shapes.map((draft) => draft.kind),
+    [
+      "text",
+      "skill",
+      "multimodal",
+      "multimodal",
+      "text",
+      "skill",
+      "text",
+      "multimodal",
+      "skill",
+      "skill",
+    ],
+  );
+  for (const draft of shapes) {
+    assert.deepEqual(draft.quotes, quotes);
+    assert.deepEqual(composerDraftToRunInput(draft).quotes, quotes);
+  }
+  // Without any the message says nothing of quotes.
+  assert.ok(
+    !("quotes" in composerDraftToRunInput({ ...text, quotes: [] })),
+    "no quotes key",
+  );
+});
+
+test("a draft that only quotes is kept but is no message, and quotes count toward its limits", () => {
+  const quote = { source: "assistant", text: "a" };
+  const only = { kind: "text", text: " ", quotes: [quote] };
+  assert.equal(composerDraftHasContent(only), false);
+  assert.equal(composerDraftUnsent(only), true);
+  assert.equal(composerInsertsQueued(only), false);
+  assert.equal(composerInsertsQueued({ ...only, quotes: [] }), true);
+
+  const within = (draft) => composerDraftWithinLimits(draft);
+  assert.equal(within({ ...only, quotes: Array(8).fill(quote) }), true);
+  assert.equal(within({ ...only, quotes: Array(9).fill(quote) }), false);
+  const long = (bytes) => ({
+    ...only,
+    text: "x",
+    quotes: [{ source: "assistant", text: "a".repeat(bytes) }],
+  });
+  // One text of 256 KiB once the quote is marked and headed.
+  assert.equal(within(long(256 * 1024 - 1 - 256 - 64 - 3)), true);
+  assert.equal(within(long(256 * 1024 - 1 - 256 - 64 - 2)), false);
+  const lines = "a\n".repeat(60 * 1024);
+  assert.equal(within({ ...long(1), text: lines }), true);
+  assert.equal(
+    within({ ...only, quotes: [{ source: "user", text: lines }] }),
+    false,
+  );
+});
+
+test("quotes are added after the draft's own, all of them or none", () => {
+  const quote = (text) => ({ source: "assistant", text });
+  const skill = {
+    kind: "skill",
+    quotes: [quote("a")],
+    skillId: "builtin.review",
+    skillPolicyKey: "review",
+    invocationName: "review",
+    displayName: "Review",
+    catalogRevision: "4",
+    selectionRevision: "1",
+    argumentNames: [],
+    argumentValues: ["src"],
+    maxValues: 1,
+  };
+  assert.deepEqual(draftWithQuotes(skill, [quote("b"), quote("c")]), {
+    draft: { ...skill, quotes: ["a", "b", "c"].map(quote) },
+  });
+  const full = {
+    kind: "text",
+    text: "",
+    quotes: Array.from({ length: 7 }, () => quote("x")),
+  };
+  assert.equal(draftWithQuotes(full, [quote("y")]).draft.quotes.length, 8);
+  assert.deepEqual(draftWithQuotes(full, [quote("y"), quote("z")]), {
+    refused: "too_many",
+  });
+  const typed = { kind: "text", text: "why?", quotes: [] };
+  assert.deepEqual(draftWithQuotes(typed, [quote("x".repeat(256 * 1024))]), {
+    refused: "too_long",
+  });
+  assert.ok(draftWithQuotes(typed, [quote("x".repeat(200 * 1024))]).draft);
+});
+
+test("/goal is read in one place: what sets a goal, what acts on it, and what MetaWork has nothing for", () => {
+  const read = (text) => parseGoalCommand(text);
+  for (const [text, goal] of [
+    ["/goal 把 80 份合同逐份摘成一张表", "把 80 份合同逐份摘成一张表"],
+    ["  /GOAL   Sum up\n every file \n", "Sum up\n every file"],
+    ["/goal set 目标", "目标"],
+    ["/goal SET sum up", "sum up"],
+    // Words that begin like a command are the goal itself.
+    ["/goal 运行报表整理", "运行报表整理"],
+    ["/goal stop the leak", "stop the leak"],
+    ["/goal clear out the inbox", "clear out the inbox"],
+    ["/goal complete the report", "complete the report"],
+    ["/goal run the report every page", "run the report every page"],
+    ["/goal run 5 checks", "run 5 checks"],
+    ["/goal resume writing", "resume writing"],
+    ["/goal status report for May", "status report for May"],
+    ["/goal view and compare both", "view and compare both"],
+    ["/goal help me plan", "help me plan"],
+    ["/goal block out the week", "block out the week"],
+    ["/goal budget for next year", "budget for next year"],
+    ["/goal editorial plan", "editorial plan"],
+    ["/goal settle the accounts", "settle the accounts"],
+    [`/goal ${"字".repeat(4000)}`, "字".repeat(4000)],
+  ])
+    assert.deepEqual(read(text), { kind: "set", text: `/goal ${goal}` });
+  for (const [kind, texts] of [
+    ["end", ["/goal stop", " /Goal  CLEAR ", "/goal complete\n"]],
+    ["resume", ["/goal run", "/goal Resume "]],
+    ["empty", ["/goal", "/goal  ", "/GOAL\n", "/goal set", "/goal set  "]],
+    ["too_long", [`/goal ${"😀".repeat(4001)}`]],
+    [
+      "unsupported",
+      [
+        ...["view", "status", "help", "pause", "blocked", "block"],
+        ...["edit", "edit 新的目标", "budget", "budget 200k", "budget none"],
+        ...["run 5", "RUN 12 "],
+      ].map((command) => `/goal ${command}`),
+    ],
+  ])
+    for (const text of texts) assert.deepEqual(read(text), { kind }, text);
+  for (const text of ["", "goal x", "/goals x", "/goal目标", "see /goal x"])
+    assert.equal(read(text), null, text);
+});
+
+test("only a /goal that sets one is sent, in the one form the Host reads, and with what goes along", () => {
+  const quotes = [{ source: "assistant", text: "use 8080" }];
+  const draft = (text) => ({ kind: "text", quotes, text });
+  assert.deepEqual(composerDraftToRunInput(draft(" /Goal set  sum up ")), {
+    kind: "text",
+    text: "/goal sum up",
+    quotes,
+  });
+  const file = {
+    token: "a".repeat(48),
+    kind: "file",
+    displayName: "a.txt",
+    sizeBytes: "1",
+  };
+  const withFile = draftWithAttachments(draft("/goal set sum up"), [file]);
+  assert.equal(composerDraftToRunInput(withFile).text, "/goal sum up");
+  // With a Skill the words are the Skill's, whatever they are.
+  const chosen = {
+    ...withFile,
+    skill: { skillId: "s", catalogRevision: "1", selectionRevision: "1" },
+  };
+  assert.equal(composerDraftToRunInput(chosen).text, "/goal set sum up");
+  for (const text of ["/goal", "/goal stop", "/goal run", "/goal status"]) {
+    assert.equal(composerDraftToRunInput(draft(text)), null);
+    assert.equal(composerDraftToRunInput({ ...withFile, text }), null);
+  }
+  // The menu names the command until the goal follows, files or not.
+  const menu = (text, skillsOnly) => {
+    const input = parseSlashInput(text);
+    return (
+      input &&
+      resolveSlashCandidates({
+        input,
+        commands: resolveSlashCommandStates({
+          newTaskDraftActive: true,
+          bridgeUnavailable: false,
+          taskMutationDisabled: false,
+          task: null,
+        }),
+        catalog,
+        skillsOnly,
+      }).map((candidate) => candidate.key)
+    );
+  };
+  assert.deepEqual(menu("/go", false), ["command:goal"]);
+  assert.deepEqual(menu("/goal", true), ["command:goal"]);
+  assert.equal(menu("/goal ", false), null);
+  assert.equal(menu("/goal sum up", false), null);
 });

@@ -202,10 +202,7 @@ assert.ok(
   ["win32", "darwin"].includes(process.platform),
   "Office desktop qualification requires a supported native platform",
 );
-const builtinSkillNames = ["docx", "pptx", "xlsx"];
-const officeNamespace = JSON.parse(
-  await readFile(join(root, "build_support/office-environment.json"), "utf8"),
-).namespace.split("/");
+const builtinSkillNames = ["office"];
 const builtinOfficeOnly = process.env.METAWORK_BUILTIN_OFFICE_ONLY === "1";
 const skillAutoRefreshOnly =
   process.env.METAWORK_SKILL_AUTO_REFRESH_ONLY === "1";
@@ -494,7 +491,7 @@ const provider = createProvider(responses, {
   initialDelayMs: visualCaptureDir ? 1_500 : 120,
   frameDelayMs: 80,
   titleInputs: skillAutoRefreshOnly
-    ? ["docx", "first-message-review"]
+    ? ["office", "first-message-review"]
     : ["Review"],
 });
 const baseUrl = await provider.listen();
@@ -957,6 +954,7 @@ desktopVertical: try {
       "inbox",
       "mcp_configuration",
       "models",
+      "outputs",
       "schedules",
       "skills",
       "workbench_config",
@@ -1693,50 +1691,46 @@ desktopVertical: try {
       ?.runs.find((r) => r.id === deliveredOffice.runId);
     assert.deepEqual(restoredOffice?.outputs, [deliveredOffice.output]);
     process.stdout.write(
-      "Actual Office DeliverFile receipt and cold-history projection passed; Renderer output gestures are separately scoped.\n",
+      "Actual Office PresentFiles receipt and cold-history projection passed; Renderer output gestures are separately scoped.\n",
     );
-    await assert.rejects(
-      readdir(
-        process.platform === "win32"
-          ? join(platformHome, ...officeNamespace)
-          : join(
-              platformHome,
-              "Library",
-              "Application Support",
-              ...officeNamespace,
-            ),
-      ),
-      { code: "ENOENT" },
+    // The built-in Skill ships beside the executable; an empty copy leaves
+    // the application without it and every other Skill source intact.
+    await stopApplication("built-in Office resource failure fixture");
+    const installedSkill = join(
+      path.dirname(path.dirname(binary)),
+      process.platform === "darwin" ? "Resources" : "resources",
+      "skills",
+      "office",
+      "SKILL.md",
     );
-    await stopApplication("built-in Office publication failure fixture");
-    const published = await readdir(join(dataRoot, "builtin-office"));
-    assert.equal(published.length, 1);
-    await writeFile(
-      join(dataRoot, "builtin-office", published[0], "docx", "SKILL.md"),
-      "changed fixture",
-    );
-    await rm(automationDir, { recursive: true, force: true });
-    startApplication();
-    await waitForBridge();
-    assert.equal(
-      (
-        await invokeBridge("metawork.workspaces.refreshSkillCatalog", {
-          workspaceId,
-          expectedWorkspaceEpoch,
-        })
-      ).accepted,
-      true,
-    );
-    const unavailable = await readCatalog();
-    for (const name of builtinSkillNames)
-      assert.ok(
-        !unavailable.catalog.skills.some(
-          (item) => item.invocationName === name,
-        ),
+    const shippedSkill = await readFile(installedSkill);
+    await writeFile(installedSkill, "");
+    try {
+      await rm(automationDir, { recursive: true, force: true });
+      startApplication();
+      await waitForBridge();
+      assert.equal(
+        (
+          await invokeBridge("metawork.workspaces.refreshSkillCatalog", {
+            workspaceId,
+            expectedWorkspaceEpoch,
+          })
+        ).accepted,
+        true,
       );
-    await stopApplication("built-in Office catalog verification complete");
+      const unavailable = await readCatalog();
+      for (const name of builtinSkillNames)
+        assert.ok(
+          !unavailable.catalog.skills.some(
+            (item) => item.invocationName === name,
+          ),
+        );
+      await stopApplication("built-in Office catalog verification complete");
+    } finally {
+      await writeFile(installedSkill, shippedSkill);
+    }
     process.stdout.write(
-      "Full Office catalog, explicit refresh, cold restart and nonfatal publication failure passed without preparing private environments.\n",
+      "Office catalog, explicit refresh, cold restart and a nonfatal missing Skill resource passed.\n",
     );
     break desktopVertical;
   }
@@ -4751,6 +4745,12 @@ function createProvider(
   queue,
   { initialDelayMs = 0, frameDelayMs = 0, titleInputs = ["Review"] } = {},
 ) {
+  // The automatic title request (#600): the first message, verbatim inside
+  // <task>, after the instruction to title it.
+  const automaticTitleSystem =
+    "You write short titles for tasks. You never answer or carry out a task.";
+  const automaticTitleRequest = (firstMessage) =>
+    `Write a title for the task below. Return only the title: plain text in the task's language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n${firstMessage}\n</task>`;
   let modelProbeCredential = "metawork-agentcore-vertical-fixture-key";
   let served = 0;
   let titleCompletions = 0;
@@ -4962,12 +4962,14 @@ function createProvider(
             request.headers.authorization !== undefined ||
             request.headers["anthropic-version"] !== "2023-06-01" ||
             payload.model !== "claude-sonnet-4-20250514" ||
-            typeof payload.system !== "string" ||
-            !payload.system.startsWith("Generate a concise title") ||
+            payload.system !== automaticTitleSystem ||
             !Array.isArray(payload.messages) ||
             payload.messages.length !== 1 ||
             payload.messages[0]?.role !== "user" ||
-            !titleInputs.includes(payload.messages[0]?.content)
+            !titleInputs.some(
+              (input) =>
+                payload.messages[0]?.content === automaticTitleRequest(input),
+            )
           )
             throw new Error(
               "automatic title Completion did not preserve its frozen Anthropic request",

@@ -78,8 +78,8 @@ const installation = {
   phase: "connecting",
   failure: null,
   authorizationFailure: null,
-  sourceOrigin: "https://source.example",
   targetOrigin: null,
+  command: "node",
   canCancel: true,
   missingCredentials: [],
 };
@@ -139,16 +139,18 @@ test("MCP credential input clears before awaiting Host and on revision change", 
   view.rerender(installationElement({ ...operation, revision: "3" }, actions));
   await waitFor(() => assert.equal(password.value, ""));
 });
-test("MCP completed installation retains its completed state", () => {
+test("MCP connection without tools never claims tools were authorized", () => {
   render(
-    installationElement({ ...installation, phase: "ready", canCancel: false }),
+    installationElement({
+      ...installation,
+      phase: "no_tools",
+      canCancel: false,
+    }),
   );
-  assert.ok(screen.getByText(/Installation completed/));
-  assert.equal(
-    screen.queryByRole("button", { name: "Cancel installation" }),
-    null,
+  screen.getByText(
+    "Connected. There are currently no tools available to tasks.",
   );
-  assert.equal(screen.queryByText(/Connecting and discovering/), null);
+  assert.equal(screen.queryByText(/were authorized/), null);
 });
 
 const servers = [
@@ -178,8 +180,14 @@ const servers = [
     runtimeStatus: "ready",
     connectionRecovery: null,
     newTaskAccess: "available",
-    safeDiagnostic: "",
-    connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+    diagnostic: null,
+    connectionTest: {
+      status: "untested",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
     authorizationFailure: null,
     tools: [
       {
@@ -222,8 +230,14 @@ const servers = [
     runtimeStatus: "needs_authentication",
     connectionRecovery: null,
     newTaskAccess: "unavailable",
-    safeDiagnostic: "Sign in again to refresh this server's tools.",
-    connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+    diagnostic: "credential_unavailable",
+    connectionTest: {
+      status: "untested",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
     authorizationFailure: null,
     tools: [],
   },
@@ -251,8 +265,14 @@ const servers = [
     runtimeStatus: "disabled",
     connectionRecovery: null,
     newTaskAccess: "not_allowed",
-    safeDiagnostic: "",
-    connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+    diagnostic: null,
+    connectionTest: {
+      status: "untested",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
     authorizationFailure: null,
     tools: [
       {
@@ -268,14 +288,14 @@ const servers = [
 const unchangedMutation = async () => ({ outcome: "unchanged" });
 const refreshStarted = async () => ({ outcome: "started" });
 
-function pageElement(management, query = "", overrides = {}) {
+function pageElement(management, query = "", overrides = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(McpPage, {
@@ -286,6 +306,7 @@ function pageElement(management, query = "", overrides = {}) {
         applyFailureCount: 0,
         runtimeUncertain: false,
         runtimeTimeoutLimitMs: 120000,
+        closeWarning: null,
         ...management,
       },
       capabilities: {
@@ -345,6 +366,34 @@ test("MCP page groups verified server state without presenting a marketplace", (
   assert.equal(screen.queryByText(/marketplace|install/i), null);
   assert.equal(screen.queryByRole("dialog"), null);
   assert.equal(document.querySelector(".mcp-workspace"), null);
+});
+
+test("MCP close timeout uses the existing row, detail and operation notice in both languages", () => {
+  const disabled = { ...servers.find((server) => !server.desiredEnabled) };
+  disabled.diagnostic = "process_close_timed_out";
+  for (const locale of ["en-US", "zh-CN"]) {
+    const management = {
+      availability: "degraded",
+      managementHealth: "ready",
+      operation: "idle",
+      desiredGeneration: "7",
+      runtimeAlignment: "current",
+      redacted: false,
+      closeWarning: { serverId: disabled.id, serial: "1" },
+      servers: [disabled],
+    };
+    const text = translate(locale, "mcp.diagnostic.process_close_timed_out");
+    const view = render(pageElement(management, "", {}, locale));
+    assert.ok(
+      screen.getByRole("region", {
+        name: translate(locale, "mcp.section.disabled"),
+      }),
+    );
+    assert.ok(screen.getAllByText(text).length >= 2);
+    view.rerender(pageElement({ ...management, servers: [] }, "", {}, locale));
+    assert.ok(screen.getByText(text));
+    cleanup();
+  }
 });
 
 test("MCP marks only the current member connecting and preserves healthy rows", () => {
@@ -588,19 +637,130 @@ test("MCP keeps isolated test results in connection details", () => {
       servers: [
         {
           ...servers[0],
-          connectionTest: { status: "failed", toolCount: 0, issueCount: 2 },
+          connectionTest: {
+            status: "failed",
+            toolCount: 0,
+            issueCount: 0,
+            diagnostic: "server_unavailable",
+            httpStatus: 503,
+          },
         },
       ],
     }),
   );
 
+  const failed =
+    "Failed (HTTP 503) · The server is unavailable. Check that it's running and the address is correct, then try again.";
   const row = screen.getByRole("button", { name: /GitHub/ });
-  assert.equal(within(row).queryByText("Available to new tasks"), null);
-  assert.equal(within(row).queryByText("Failed · 2 issues"), null);
+  assert.ok(
+    within(row).queryByText("Available to new tasks") === null,
+    "the row shows its own state",
+  );
+  assert.ok(
+    within(row).queryByText(failed) === null,
+    "a test result is not the row's state",
+  );
   fireEvent.click(row);
   const dialog = screen.getByRole("dialog", { name: "GitHub" });
-  assert.ok(within(dialog).getByText("Failed · 2 issues"));
-  assert.equal(within(dialog).queryByText("Connection test failed"), null);
+  assert.ok(within(dialog).getByText(failed));
+  assert.ok(
+    within(dialog).queryByText("Connection test failed") === null,
+    "the result names its cause",
+  );
+});
+
+test("MCP words each connection test result by its reason code", async () => {
+  const cases = [
+    [
+      {
+        status: "failed",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: "server_unavailable",
+        httpStatus: null,
+      },
+      "Failed · The server is unavailable. Check that it's running and the address is correct, then try again.",
+      "失败 · 服务不可用。请确认服务正在运行、地址正确，然后重试。",
+    ],
+    [
+      {
+        status: "failed",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: "server_access_denied",
+        httpStatus: 401,
+      },
+      "Failed (HTTP 401) · The server denied access. Sign in again or update the credential, then try again.",
+      "失败（HTTP 401）· 服务拒绝了访问。请重新登录或更新凭证后重试。",
+    ],
+    [
+      {
+        status: "failed",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: "process_stdio_closed",
+        httpStatus: null,
+      },
+      "Failed · The process started, then its standard input and output closed. Check its arguments and dependencies.",
+      "失败 · 进程启动后，标准输入输出已关闭。请检查启动参数和依赖。",
+    ],
+    [
+      {
+        status: "connected",
+        toolCount: 2,
+        issueCount: 1,
+        diagnostic: null,
+        httpStatus: null,
+      },
+      "Succeeded · 2 tools available, 1 unusable",
+      "成功 · 2 个工具可用，1 个无法使用",
+    ],
+    [
+      {
+        status: "connected",
+        toolCount: 3,
+        issueCount: 0,
+        diagnostic: null,
+        httpStatus: null,
+      },
+      "Succeeded · 3 tools found",
+      "成功 · 发现 3 个工具",
+    ],
+    [
+      {
+        status: "unavailable",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: null,
+        httpStatus: null,
+      },
+      "Connection testing is temporarily unavailable.",
+      "连接测试暂时不可用。",
+    ],
+  ];
+  for (const [connectionTest, english, chinese] of cases) {
+    for (const [locale, text] of [
+      ["en-US", english],
+      ["zh-CN", chinese],
+    ]) {
+      render(
+        pageElement(
+          {
+            ...emptyManagement,
+            desiredGeneration: "7",
+            servers: [{ ...servers[0], connectionTest }],
+          },
+          "",
+          {},
+          locale,
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+      const dialog = await screen.findByRole("dialog", { name: "GitHub" });
+      assert.ok(within(within(dialog).getByRole("status")).getByText(text));
+      cleanup();
+    }
+  }
 });
 
 test("MCP retest replaces the old result and keeps feedback beside the connection controls", async () => {
@@ -617,7 +777,16 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
         ...emptyManagement,
         desiredGeneration: "7",
         servers: [
-          { ...servers[0], connectionTest: { status, toolCount, issueCount } },
+          {
+            ...servers[0],
+            connectionTest: {
+              status,
+              toolCount,
+              issueCount,
+              diagnostic: null,
+              httpStatus: null,
+            },
+          },
         ],
       },
       "",
@@ -627,12 +796,18 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
   const testButton = dialog.getByRole("button", { name: "Test connection" });
-  assert.match(dialog.getByRole("status").textContent, /Succeeded · 17 found/);
+  assert.match(
+    dialog.getByRole("status").textContent,
+    /Succeeded · 17 tools found/,
+  );
 
   fireEvent.click(testButton);
   assert.equal(testButton.disabled, true);
   assert.match(dialog.getByRole("status").textContent, /Testing…/);
-  assert.equal(dialog.queryByText("Succeeded · 17 found"), null);
+  assert.ok(
+    dialog.queryByText("Succeeded · 17 tools found") === null,
+    "the old result is gone",
+  );
 
   view.rerender(pageWithTest("testing"));
   finishRequest({ outcome: "started" });
@@ -643,7 +818,10 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
 
   view.rerender(pageWithTest("connected", 17));
   await waitFor(() => assert.equal(testButton.disabled, false));
-  assert.match(dialog.getByRole("status").textContent, /Succeeded · 17 found/);
+  assert.match(
+    dialog.getByRole("status").textContent,
+    /Succeeded · 17 tools found/,
+  );
   assert.equal(dialog.queryByText(/Opening an isolated test connection/), null);
   assert.equal(dialog.queryByText("Testing…"), null);
 
@@ -655,7 +833,10 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
       /Another connection test is already running/,
     ),
   );
-  assert.equal(dialog.queryByText("Succeeded · 17 found"), null);
+  assert.ok(
+    dialog.queryByText("Succeeded · 17 tools found") === null,
+    "the old result is gone",
+  );
   assert.equal(testButton.disabled, false);
 });
 
@@ -680,6 +861,8 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
               status: "connected",
               toolCount: 2,
               issueCount: 0,
+              diagnostic: null,
+              httpStatus: null,
             },
           },
         ],
@@ -696,7 +879,7 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
 
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   const dialog = screen.getByRole("dialog", { name: "GitHub" });
-  assert.ok(within(dialog).getByText("Succeeded · 2 found"));
+  assert.ok(within(dialog).getByText("Succeeded · 2 tools found"));
   fireEvent.click(
     within(dialog).getByRole("button", { name: "Retry connection" }),
   );
@@ -704,16 +887,16 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
 });
 
 test("a disconnected server says whether it is reconnecting and reconnects on request", async () => {
-  for (const [recovery, body, detail] of [
+  for (const [recovery, body, diagnostic] of [
     [
       "reconnecting",
       "The connection to this server was lost and is reconnecting automatically.",
-      "",
+      null,
     ],
     [
       "stopped",
       "Several automatic attempts failed, so reconnecting has stopped.",
-      "The process started, then its STDIO closed. Check its arguments and dependencies.",
+      "process_stdio_closed",
     ],
   ]) {
     const refreshes = [];
@@ -731,7 +914,7 @@ test("a disconnected server says whether it is reconnecting and reconnects on re
               ...servers[0],
               runtimeStatus: "disconnected",
               connectionRecovery: recovery,
-              safeDiagnostic: detail,
+              diagnostic,
             },
           ],
         },
@@ -749,7 +932,12 @@ test("a disconnected server says whether it is reconnecting and reconnects on re
     const dialog = screen.getByRole("dialog", { name: "GitHub" });
     assert.ok(within(dialog).getAllByText("Disconnected").length >= 1);
     assert.ok(within(dialog).getByText(new RegExp(body.replace(/[.]/g, "\."))));
-    if (detail) assert.ok(within(dialog).getByText(detail));
+    if (diagnostic)
+      assert.ok(
+        within(dialog).getByText(
+          translate("en-US", `mcp.diagnostic.${diagnostic}`),
+        ),
+      );
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Reconnect now" }),
     );
@@ -1087,6 +1275,24 @@ test("MCP page distinguishes unavailable, empty, filtered, and redacted states",
   );
   assert.ok(screen.getByText("Connectors are unavailable"));
 
+  // The saved list could not be read: nothing to show, and nothing to press.
+  view.rerender(
+    pageElement({
+      availability: "unavailable",
+      managementHealth: "recovery_required",
+      operation: "idle",
+      desiredGeneration: null,
+      runtimeAlignment: "unknown",
+      redacted: false,
+      servers: [],
+    }),
+  );
+  assert.ok(screen.getByText("Connectors are unavailable"));
+  assert.ok(
+    screen.getByText(/^Your saved connectors cannot be read right now/),
+  );
+  assert.equal(screen.queryByRole("button", { name: "Add manually" }), null);
+
   view.rerender(
     pageElement({
       availability: "ready",
@@ -1309,6 +1515,8 @@ test("MCP checks a remote draft before asking the user to add it", async () => {
               status: "untested",
               toolCount: 0,
               issueCount: 0,
+              diagnostic: null,
+              httpStatus: null,
             },
           },
         ],
@@ -1370,7 +1578,7 @@ test("MCP saves a detected OAuth server and offers sign-in in its details", asyn
     authorizationStatus: "client_registration_required",
     runtimeStatus: "not_loaded",
     connectionRecovery: null,
-    safeDiagnostic: "",
+    diagnostic: null,
   };
   const creates = [];
   const authorizations = [];
@@ -2034,6 +2242,40 @@ test("MCP approval and OAuth operation actions stay Host-owned and typed", async
   await waitFor(() => assert.deepEqual(cancellations, [["oauth-op-7"]]));
 });
 
+test("MCP offers neither a retry nor the cancel of a sign-in while disconnected", () => {
+  const management = {
+    availability: "degraded",
+    managementHealth: "ready",
+    operation: "idle",
+    desiredGeneration: "14",
+    runtimeAlignment: "current",
+    redacted: false,
+    servers: [servers[1]],
+  };
+  const view = render(pageElement(management));
+  const offered = (state, name, open = false) => {
+    for (const disabled of [false, true]) {
+      view.rerender(pageElement({ ...management, ...state }, "", { disabled }));
+      if (open && !disabled)
+        fireEvent.click(screen.getByRole("button", { name: /Notion/ }));
+      assert.equal(screen.getByRole("button", { name }).disabled, disabled);
+    }
+  };
+  offered({ configurationApply: "failed" }, "Retry connection");
+  offered({ runtimeAlignment: "restart_required" }, "Retry connection");
+  offered(
+    {
+      authorizationOperation: {
+        kind: "awaiting_browser",
+        serverId: "notion-binding",
+        operationId: "oauth-op-7",
+      },
+    },
+    "Cancel",
+    true,
+  );
+});
+
 test("MCP destructive changes require an explicit confirmation", async () => {
   const calls = [];
   render(
@@ -2125,6 +2367,54 @@ test("MCP freezes unconfirmed desired state and offers in-place apply recovery",
   assert.ok(screen.getByRole("button", { name: "Retry connection" }));
 });
 
+test("every MCP diagnostic Product writes reads in the person's language (shared fixture)", async () => {
+  // The Zig MCP tests check that Product writes exactly the codes of this
+  // fixture; the contract lists the same codes, and each reads as words in
+  // both languages, never as its code.
+  const codes = JSON.parse(
+    await readFile(
+      join(
+        process.cwd(),
+        "frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture",
+      ),
+      "utf8",
+    ),
+  );
+  const { mcpDiagnosticValues } = await vite.ssrLoadModule(
+    "/src/contracts/contracts.ts",
+  );
+  assert.deepEqual([...mcpDiagnosticValues], codes);
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const diagnostic of codes) {
+      const text = translate(locale, `mcp.diagnostic.${diagnostic}`);
+      const view = render(
+        pageElement(
+          {
+            ...emptyManagement,
+            availability: "degraded",
+            servers: [
+              {
+                ...servers[0],
+                runtimeStatus: "unreachable",
+                newTaskAccess: "unavailable",
+                diagnostic,
+              },
+            ],
+          },
+          "",
+          {},
+          locale,
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+      const dialog = screen.getByRole("dialog");
+      assert.ok(within(dialog).getByText(text), `${locale} ${diagnostic}`);
+      assert.equal(within(dialog).queryByText(diagnostic), null);
+      view.unmount();
+    }
+  }
+});
+
 test("MCP distinguishes unapplied connections from a loaded runtime missing its catalog", async () => {
   const calls = [];
   const pending = {
@@ -2132,7 +2422,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
     runtimeStatus: "not_loaded",
     connectionRecovery: null,
     newTaskAccess: "unavailable",
-    safeDiagnostic: "Tool catalog is unavailable.",
+    diagnostic: "catalog_unavailable",
     tools: [],
   };
   const management = {
@@ -2159,7 +2449,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   let dialog = screen.getByRole("dialog");
   assert.equal(within(dialog).queryByText("Cannot connect"), null);
-  assert.ok(within(dialog).getByText(pending.safeDiagnostic));
+  assert.ok(within(dialog).getByText("The tool catalog is unavailable."));
   assert.equal(
     within(dialog).queryByRole("heading", { name: "Tool permissions" }),
     null,
@@ -2179,8 +2469,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
           {
             ...pending,
             applyStatus: "rejected",
-            safeDiagnostic:
-              "Configuration changes were not applied. Retry the connection.",
+            diagnostic: "configuration_not_applied",
           },
         ],
       },
@@ -2909,4 +3198,66 @@ test("MCP acceptance can submit connection test on a disabled saved server", asy
       assert.match(dialog.getByRole("status").textContent, /cannot be tested/i),
     { container: document.body },
   );
+});
+
+test("MCP page disables affected controls and shows reconnecting/refreshing during background auto-retry", () => {
+  render(
+    pageElement({
+      availability: "ready",
+      managementHealth: "ready",
+      operation: "refreshing",
+      authorizationOperation: { kind: "idle" },
+      desiredGeneration: "4",
+      runtimeAlignment: "current",
+      redacted: false,
+      servers: [
+        {
+          ...servers[0],
+          canAuthorize: false,
+          desiredEnabled: true,
+          runtimeStatus: "disconnected",
+          connectionRecovery: "reconnecting",
+          newTaskAccess: "unavailable",
+        },
+        {
+          ...servers[1],
+          canAuthorize: false,
+        },
+      ],
+    }),
+  );
+  const refreshButton = screen.getByRole("button", { name: "Refreshing…" });
+  assert.equal(refreshButton.disabled, true);
+  assert.equal(refreshButton.getAttribute("aria-busy"), "true");
+  assert.equal(
+    screen.getByRole("button", { name: "Add manually" }).disabled,
+    true,
+  );
+  assert.equal(
+    screen
+      .getByRole("switch", { name: /GitHub/ })
+      .getAttribute("aria-disabled"),
+    "true",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
+  dialog.getByText(/reconnecting automatically/i);
+  assert.equal(
+    dialog.getByRole("button", { name: "Reconnect now" }).disabled,
+    true,
+  );
+  assert.equal(
+    dialog.getByRole("button", { name: "Edit connection" }).disabled,
+    true,
+  );
+  assert.equal(
+    dialog.getByRole("button", { name: "Delete connector" }).disabled,
+    true,
+  );
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+
+  fireEvent.click(screen.getByRole("button", { name: /Notion/ }));
+  const oauthDialog = within(screen.getByRole("dialog", { name: "Notion" }));
+  assert.equal(oauthDialog.queryByRole("button", { name: /Sign in/i }), null);
 });

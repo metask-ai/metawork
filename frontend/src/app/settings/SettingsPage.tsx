@@ -10,10 +10,16 @@ import { useI18n } from "../../i18n/context.ts";
 import type { SettingsFocusTarget } from "../../stores/navigation.ts";
 
 export type SettingsSection =
-  "general" | "account" | "models" | "instructions" | "archived" | "about";
+  | "general"
+  | "account"
+  | "models"
+  | "instructions"
+  | "memory"
+  | "archived"
+  | "about";
 
 /**
- * The Settings page of the app layer (plan D8): its layout, its navigation,
+ * The Settings page of the app layer: its layout, its navigation,
  * and where each section goes. The sections are their features': the page
  * holds no rule or state of theirs, only which section shows and the focus
  * and scroll that follow it.
@@ -21,16 +27,20 @@ export type SettingsSection =
 export function SettingsPage({
   focusTarget,
   initialSection = "general",
+  onSectionChange,
   onBack,
   general,
   account,
   models,
   instructions,
+  memory,
   archived,
   about,
 }: {
   focusTarget: SettingsFocusTarget;
   initialSection?: SettingsSection;
+  /** The section shown, as it changes: what the person sees of the page. */
+  onSectionChange?: (section: SettingsSection) => void;
   onBack: () => void;
   /** What the General section shows under its heading. */
   general: ReactNode;
@@ -45,6 +55,11 @@ export function SettingsPage({
   instructions?: (
     headingRef: RefObject<HTMLHeadingElement | null>,
   ) => ReactNode;
+  /**
+   * The Memory section, when there is one. Like Instructions, it shows its
+   * own heading, with the ref the page focuses when the section opens.
+   */
+  memory?: (headingRef: RefObject<HTMLHeadingElement | null>) => ReactNode;
   /** The archived tasks section, which shows and focuses its own heading. */
   archived?: ReactNode;
   /** What the About section shows under its heading. */
@@ -60,6 +75,7 @@ export function SettingsPage({
   const accountHeading = useRef<HTMLHeadingElement>(null);
   const modelsHeading = useRef<HTMLHeadingElement>(null);
   const instructionsHeading = useRef<HTMLHeadingElement>(null);
+  const memoryHeading = useRef<HTMLHeadingElement>(null);
   const aboutHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (focusTarget === "archived") {
@@ -80,6 +96,8 @@ export function SettingsPage({
         modelsHeading.current?.focus();
       } else if (activeSection === "instructions") {
         instructionsHeading.current?.focus();
+      } else if (activeSection === "memory") {
+        memoryHeading.current?.focus();
       } else if (activeSection === "about") {
         aboutHeading.current?.focus();
       }
@@ -89,6 +107,9 @@ export function SettingsPage({
   useEffect(() => {
     content.current?.scrollTo?.({ top: 0, behavior: "auto" });
   }, [activeSection]);
+  useEffect(() => {
+    onSectionChange?.(activeSection);
+  }, [activeSection, onSectionChange]);
   return (
     <div
       className="settings-page"
@@ -177,6 +198,22 @@ export function SettingsPage({
               <span>{t("settings.instructions")}</span>
             </a>
           )}
+          {memory && (
+            <a
+              className="focus-ring"
+              href="#settings-memory"
+              aria-current={activeSection === "memory" ? "location" : undefined}
+              onClick={(event) => {
+                event.preventDefault();
+                setActiveSection("memory");
+              }}
+            >
+              <span className="settings-nav-icon" aria-hidden="true">
+                <Icon name="history" />
+              </span>
+              <span>{t("settings.memory")}</span>
+            </a>
+          )}
           <a
             className="focus-ring"
             href="#settings-archived"
@@ -218,6 +255,7 @@ export function SettingsPage({
           </h1>
           {activeSection === "instructions" &&
             instructions?.(instructionsHeading)}
+          {activeSection === "memory" && memory?.(memoryHeading)}
           {activeSection === "archived" && archived}
           {activeSection === "about" && (
             <section

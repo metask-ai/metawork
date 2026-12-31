@@ -13,7 +13,15 @@ const options = parseOptions(process.argv.slice(2));
 let catalogLists = 0;
 const imageData =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3V8AAAAASUVORK5CYII=";
-if (options.transport === "stdio") startStdio();
+// A user message with this sentence has the echo tool handed a path in the
+// user's SSH directory, which it only echoes back: MetaWork asks a person
+// about that call, and can remember the answer.
+const sensitiveEcho = "Echo the SSH key path.";
+// A stdio server that starts slowly: wait before reading the first request,
+// the way a busy machine delays a real server's process start.
+if (options.transport === "stdio" && options.startupDelayMs > 0)
+  setTimeout(startStdio, options.startupDelayMs);
+else if (options.transport === "stdio") startStdio();
 else startHttp();
 
 function startStdio() {
@@ -23,6 +31,13 @@ function startStdio() {
   )
     process.exit(72);
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  if (options.holdPipesAfterEof) {
+    const parent = process.ppid;
+    setInterval(() => {
+      if (process.ppid !== parent) process.exit(0);
+    }, 100);
+    setTimeout(() => process.exit(0), 30_000);
+  }
   input.on("line", (line) => {
     if (Buffer.byteLength(line, "utf8") > 1024 * 1024) process.exit(70);
     let message;
@@ -98,6 +113,16 @@ function startHttp() {
               .end('{"error":"unauthorized"}');
             return;
           }
+        }
+        // --http-status: a server that is up and answers every MCP request
+        // with this status and no MCP message, as a 503 during an outage.
+        if (options.httpStatus !== null && request.url.startsWith("/mcp")) {
+          response
+            .writeHead(options.httpStatus, {
+              "Content-Type": "application/json",
+            })
+            .end('{"error":"fixture status"}');
+          return;
         }
         if (
           options.framing === "ping" &&
@@ -195,11 +220,14 @@ function startHttp() {
                       content: "permission-boundary",
                     }
                   : {
-                      text: revoked
-                        ? "revoked-from-agentcore"
-                        : denied
-                          ? "deny-from-agentcore"
-                          : "echo-from-agentcore",
+                      text: echoText(
+                        revoked
+                          ? "revoked-from-agentcore"
+                          : denied
+                            ? "deny-from-agentcore"
+                            : "echo-from-agentcore",
+                        text.includes(sensitiveEcho),
+                      ),
                     },
               )
             : protocolTextSse(protocol, "MCP execution complete");
@@ -218,25 +246,140 @@ function startHttp() {
             providerCalls += 1;
             return;
           }
-          if (payload.model === "install-model") {
-            const last = payload.messages.at(-1);
-            const completed = last?.content?.some(
-              (entry) => entry.type === "tool_result",
+          // The memory cases: like `install-model` below, the request file
+          // lists the Host tool calls a Run makes, `{tool, input}` each, and
+          // each result is traced as `manage-result`. Every request is also
+          // traced as `memory-request`: the tools it offered and the system
+          // prompt's memory section, from its heading to the next top-level
+          // heading, or null without one.
+          if (payload.model === "memory-model") {
+            const system =
+              typeof payload.system === "string"
+                ? payload.system
+                : (payload.system ?? []).map((part) => part.text ?? "").join("\n");
+            const start = system.indexOf("# Memory\n");
+            let memory = null;
+            if (start >= 0) {
+              const rest = system.slice(start + 1);
+              const next = rest.search(/\n# /);
+              memory = next < 0 ? system.slice(start) : system.slice(start, start + 1 + next);
+            }
+            const messages = payload.messages ?? [];
+            let userIndex = -1;
+            for (let index = messages.length - 1; index >= 0; index -= 1)
+              if (
+                messages[index].role === "user" &&
+                !(
+                  Array.isArray(messages[index].content)
+                    ? messages[index].content
+                    : []
+                ).some((part) => part.type === "tool_result")
+              ) {
+                userIndex = index;
+                break;
+              }
+            const user = messages[userIndex]?.content;
+            trace({
+              transport: "provider",
+              direction: "memory-request",
+              user:
+                typeof user === "string"
+                  ? user
+                  : (user ?? []).map((part) => part.text ?? "").join("\n"),
+              tools: (payload.tools ?? []).map((tool) => tool.name),
+              memory,
+            });
+            let calls = 0;
+            for (const message of messages.slice(userIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                // Each result once: only those this request adds.
+                if (part.type === "tool_result" && message === messages.at(-1))
+                  trace({
+                    transport: "provider",
+                    direction: "manage-result",
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  });
+              }
+            const requested = JSON.parse(
+              readFileSync(options.installRequestFile, "utf8"),
             );
+            const sequence = Array.isArray(requested) ? requested : [requested];
             response.writeHead(200, { "content-type": "text/event-stream" });
+            const next = sequence[calls];
             response.end(
-              completed
-                ? protocolTextSse(
-                    "anthropic",
-                    "Installation request submitted.",
-                  )
+              calls >= sequence.length
+                ? protocolTextSse("anthropic", "Memory step done.")
                 : protocolToolSse(
                     "anthropic",
-                    payload.messages.length,
-                    "InstallMcpServer",
-                    JSON.parse(
-                      readFileSync(options.installRequestFile, "utf8"),
-                    ),
+                    messages.length,
+                    next.tool,
+                    next.input,
+                  ),
+            );
+            return;
+          }
+          // The install request file holds one ManageMcp call, or an array
+          // of calls the Run makes in turn; each result it reads back is
+          // traced as `manage-result`. An entry `{tool, input}` calls that
+          // Host tool instead (strict ManageMcp arguments never have both).
+          if (payload.model === "install-model") {
+            const messages = payload.messages ?? [];
+            let userIndex = -1;
+            for (let index = messages.length - 1; index >= 0; index -= 1)
+              if (
+                messages[index].role === "user" &&
+                !(
+                  Array.isArray(messages[index].content)
+                    ? messages[index].content
+                    : []
+                ).some((part) => part.type === "tool_result")
+              ) {
+                userIndex = index;
+                break;
+              }
+            let calls = 0;
+            for (const message of messages.slice(userIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                if (part.type === "tool_result")
+                  trace({
+                    transport: "provider",
+                    direction: "manage-result",
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  });
+              }
+            const requested = JSON.parse(
+              readFileSync(options.installRequestFile, "utf8"),
+            );
+            const sequence = Array.isArray(requested) ? requested : [requested];
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            const next = sequence[calls];
+            const named =
+              next !== null &&
+              typeof next === "object" &&
+              typeof next.tool === "string" &&
+              next.input !== undefined;
+            response.end(
+              calls >= sequence.length
+                ? protocolTextSse("anthropic", "ManageMcp request submitted.")
+                : protocolToolSse(
+                    "anthropic",
+                    messages.length,
+                    named ? next.tool : "ManageMcp",
+                    named ? next.input : next,
                   ),
             );
             return;
@@ -317,6 +460,55 @@ function startHttp() {
             );
             return;
           }
+          // Batches: the latest user text says BATCH:<call>,<call>…, and the
+          // Run makes those calls side by side in one message, then answers
+          // with text. A call is the server's tool name, `via=<name>` for the
+          // same call through CallTool; the model names both by alias.
+          if (payload.model === "batch-model") {
+            const messages = payload.messages ?? [];
+            const parts = Array.isArray(messages.at(-1)?.content)
+              ? messages.at(-1).content
+              : [];
+            const batch = parts.some((part) => part.type === "tool_result")
+              ? null
+              : /BATCH:(\S+)/.exec(
+                  parts
+                    .filter((part) => part.type === "text")
+                    .map((part) => part.text ?? "")
+                    .join("\n"),
+                )?.[1];
+            const alias = (name) => {
+              const offered = payload.tools?.find(
+                (tool) =>
+                  tool.name.startsWith("mcp__") &&
+                  tool.description?.includes(toolDescription(name)),
+              );
+              if (!offered)
+                throw new Error(`the provider was not offered ${name}`);
+              return offered.name;
+            };
+            providerCalls += 1;
+            const call = providerCalls;
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            response.end(
+              batch
+                ? providerToolsSse(
+                    `batch-message-${call}`,
+                    batch.split(",").map((entry, index) => {
+                      const via = entry.startsWith("via=");
+                      const name = alias(via ? entry.slice(4) : entry);
+                      const input = { text: `batch-${index}` };
+                      return {
+                        id: `batch-call-${call}-${index}`,
+                        name: via ? "CallTool" : name,
+                        input: via ? { name, arguments: input } : input,
+                      };
+                    }),
+                  )
+                : providerTextSse(`batch-message-${call}`, "batch-done"),
+            );
+            return;
+          }
           // Selection replacement cases name the exact model-facing tool to
           // call, which may no longer be offered, and record what was.
           if (payload.model === "membership-model") {
@@ -353,10 +545,9 @@ function startHttp() {
               history,
               continuation,
             });
-            const callName =
-              !continuation && command?.startsWith("call:")
-                ? command.slice("call:".length)
-                : null;
+            const [, verb, callName] =
+              (!continuation && /^(call|sensitive):(.+)$/.exec(command ?? "")) ||
+              [];
             providerCalls += 1;
             response.writeHead(200, {
               "content-type": "text/event-stream",
@@ -369,7 +560,12 @@ function startHttp() {
                     `membership-message-${providerCalls}`,
                     `membership-call-${providerCalls}`,
                     callName,
-                    { text: "membership-from-agentcore" },
+                    {
+                      text: echoText(
+                        "membership-from-agentcore",
+                        verb === "sensitive",
+                      ),
+                    },
                   )
                 : providerTextSse(
                     `membership-message-${providerCalls}`,
@@ -508,6 +704,12 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Write the permission boundary file."),
             );
+          const sensitiveCall = payload.messages
+            ?.at(-1)
+            ?.content?.some(
+              (part) =>
+                part.type === "text" && part.text?.includes(sensitiveEcho),
+            );
           const toolCallId = `mcp-call-${providerCalls + 1}`;
           if (withdrawnCall) unavailableCallId = toolCallId;
           const providerBody =
@@ -516,7 +718,8 @@ function startHttp() {
             deniedCall ||
             revokedCall ||
             withdrawnCall ||
-            writeCall
+            writeCall ||
+            sensitiveCall
               ? providerToolSse(
                   `mcp-message-${providerCalls + 1}`,
                   toolCallId,
@@ -534,11 +737,14 @@ function startHttp() {
                         content: "permission-boundary",
                       }
                     : {
-                        text: revokedCall
-                          ? "revoked-from-agentcore"
-                          : deniedCall
-                            ? "deny-from-agentcore"
-                            : "echo-from-agentcore",
+                        text: echoText(
+                          revokedCall
+                            ? "revoked-from-agentcore"
+                            : deniedCall
+                              ? "deny-from-agentcore"
+                              : "echo-from-agentcore",
+                          sensitiveCall,
+                        ),
                       },
                 )
               : providerTextSse(
@@ -812,6 +1018,10 @@ function respondAfterLostToolResponse(payload, response, call) {
 }
 
 function providerToolSse(messageId, toolId, name, input) {
+  return providerToolsSse(messageId, [{ id: toolId, name, input }]);
+}
+
+function providerToolsSse(messageId, calls) {
   return providerSse([
     {
       type: "message_start",
@@ -822,17 +1032,22 @@ function providerToolSse(messageId, toolId, name, input) {
         usage: { input_tokens: 1, output_tokens: 1 },
       },
     },
-    {
-      type: "content_block_start",
-      index: 0,
-      content_block: { type: "tool_use", id: toolId, name, input: {} },
-    },
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "input_json_delta", partial_json: JSON.stringify(input) },
-    },
-    { type: "content_block_stop", index: 0 },
+    ...calls.flatMap(({ id, name, input }, index) => [
+      {
+        type: "content_block_start",
+        index,
+        content_block: { type: "tool_use", id, name, input: {} },
+      },
+      {
+        type: "content_block_delta",
+        index,
+        delta: {
+          type: "input_json_delta",
+          partial_json: JSON.stringify(input),
+        },
+      },
+      { type: "content_block_stop", index },
+    ]),
     {
       type: "message_delta",
       delta: { stop_reason: "tool_use" },
@@ -973,6 +1188,12 @@ async function handle(message, send) {
         respond(send, message.id, result({ ...cacheHints(), tools: [] }));
         return;
       }
+      // The echo tool's description and annotations, as the test last
+      // wrote them: read at every listing so a test can change the tool.
+      const declared =
+        options.toolFile && existsSync(options.toolFile)
+          ? JSON.parse(readFileSync(options.toolFile, "utf8"))
+          : {};
       respond(
         send,
         message.id,
@@ -981,7 +1202,10 @@ async function handle(message, send) {
           tools: [
             {
               name: "echo",
-              description: "Return one bounded text value",
+              description: declared.description ?? toolDescription("echo"),
+              ...(declared.annotations === undefined
+                ? {}
+                : { annotations: declared.annotations }),
               inputSchema: {
                 $schema: "http://json-schema.org/draft-07/schema#",
                 type: "object",
@@ -999,6 +1223,20 @@ async function handle(message, send) {
                 additionalProperties: false,
               },
             },
+            // The tool file's `also` names more tools that echo.
+            ...(declared.also ?? []).map((name) => ({
+              name,
+              description: toolDescription(name),
+              ...(declared.annotations === undefined
+                ? {}
+                : { annotations: declared.annotations }),
+              inputSchema: {
+                type: "object",
+                properties: { text: { type: "string", maxLength: 256 } },
+                required: ["text"],
+                additionalProperties: false,
+              },
+            })),
             ...(options.refreshGate &&
             existsSync(`${options.refreshGate}.extra`)
               ? [
@@ -1006,6 +1244,22 @@ async function handle(message, send) {
                     name: "new_echo",
                     description: "Newly discovered tool",
                     inputSchema: { type: "object" },
+                  },
+                ]
+              : []),
+            // --rejected-tool: one more tool a client must reject while the
+            // listing stays valid: it requires a field its schema never
+            // declares.
+            ...(options.rejectedTool
+              ? [
+                  {
+                    name: "rejected_echo",
+                    description: "Requires an undeclared field",
+                    inputSchema: {
+                      type: "object",
+                      properties: {},
+                      required: ["text"],
+                    },
                   },
                 ]
               : []),
@@ -1028,8 +1282,11 @@ async function handle(message, send) {
         );
         return;
       }
+      const also = options.toolFile
+        ? JSON.parse(readFileSync(options.toolFile, "utf8")).also
+        : undefined;
       if (
-        message.params?.name !== "echo" ||
+        !["echo", ...(also ?? [])].includes(message.params?.name) ||
         typeof message.params?.arguments?.text !== "string" ||
         Buffer.byteLength(message.params.arguments.text, "utf8") > 256
       ) {
@@ -1054,6 +1311,10 @@ async function handle(message, send) {
     default:
       respondError(send, message.id, -32601, "method not found");
   }
+}
+
+function toolDescription(name) {
+  return name === "echo" ? "Return one bounded text value" : `Echo as ${name}`;
 }
 
 function result(value) {
@@ -1124,6 +1385,10 @@ function validPostHeaders(headers, message, version) {
   );
 }
 
+function echoText(text, sensitive) {
+  return sensitive ? `~/.ssh/${text}` : text;
+}
+
 function requireModernMetadata(message) {
   const metadata = message.params?._meta;
   if (
@@ -1155,6 +1420,7 @@ function trace(event) {
 function parseOptions(args) {
   let protocolVersion = null;
   let delayMs = 0;
+  let startupDelayMs = 0;
   let invalidCatalog = false;
   let tracePath = null;
   let transport = "stdio";
@@ -1167,9 +1433,13 @@ function parseOptions(args) {
   let pathKey = null;
   let installRequestFile = null;
   let emptyCatalogFile = null;
+  let toolFile = null;
   let requireEnv = false;
   let dropFirstToolCall = false;
   let brokenToolCalls = 0;
+  let httpStatus = null;
+  let rejectedTool = false;
+  let holdPipesAfterEof = false;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -1177,6 +1447,9 @@ function parseOptions(args) {
         break;
       case "--delay-ms":
         delayMs = Number(args[(index += 1)] ?? "");
+        break;
+      case "--startup-delay-ms":
+        startupDelayMs = Number(args[(index += 1)] ?? "");
         break;
       case "--invalid-catalog":
         invalidCatalog = true;
@@ -1202,6 +1475,9 @@ function parseOptions(args) {
       case "--require-env":
         requireEnv = true;
         break;
+      case "--hold-pipes-after-eof":
+        holdPipesAfterEof = true;
+        break;
       case "--drop-first-tool-call":
         dropFirstToolCall = true;
         break;
@@ -1220,8 +1496,17 @@ function parseOptions(args) {
       case "--empty-catalog-file":
         emptyCatalogFile = args[++index] || null;
         break;
+      case "--tool-file":
+        toolFile = args[++index] || null;
+        break;
       case "--expected-bearer":
         expectedBearer = args[(index += 1)] ?? null;
+        break;
+      case "--http-status":
+        httpStatus = Number(args[(index += 1)] ?? "");
+        break;
+      case "--rejected-tool":
+        rejectedTool = true;
         break;
       default:
         throw new Error(`unknown MCP fixture option: ${args[index]}`);
@@ -1235,16 +1520,24 @@ function parseOptions(args) {
     !Number.isSafeInteger(delayMs) ||
     delayMs < 0 ||
     delayMs > 10_000 ||
+    !Number.isSafeInteger(startupDelayMs) ||
+    startupDelayMs < 0 ||
+    startupDelayMs > 10_000 ||
     !Number.isSafeInteger(brokenToolCalls) ||
     brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
     ttlMs < 1 ||
-    ttlMs > 60_000
+    ttlMs > 60_000 ||
+    (httpStatus !== null &&
+      (!Number.isSafeInteger(httpStatus) ||
+        httpStatus < 100 ||
+        httpStatus > 599))
   )
     throw new Error("invalid MCP fixture configuration");
   return {
     protocolVersion,
     delayMs,
+    startupDelayMs,
     invalidCatalog,
     tracePath,
     transport,
@@ -1257,8 +1550,12 @@ function parseOptions(args) {
     pathKey,
     installRequestFile,
     emptyCatalogFile,
+    toolFile,
     requireEnv,
+    holdPipesAfterEof,
     dropFirstToolCall,
     brokenToolCalls,
+    httpStatus,
+    rejectedTool,
   };
 }

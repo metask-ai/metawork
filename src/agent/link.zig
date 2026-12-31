@@ -22,6 +22,7 @@ pub const pending = @import("link/pending.zig");
 pub const shapes = @import("link/shapes.zig");
 pub const channel = @import("link/channel.zig");
 pub const rpc = @import("link/rpc.zig");
+pub const shortage = @import("link/shortage.zig");
 
 pub const revision = handshake.revision;
 pub const Role = handshake.Role;
@@ -144,6 +145,7 @@ test {
     _ = shapes;
     _ = channel;
     _ = rpc;
+    _ = shortage;
 }
 
 test "the two halves of one build accept each other" {

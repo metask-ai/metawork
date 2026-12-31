@@ -3,6 +3,10 @@ import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
+import {
+  changedFiles,
+  orderedFileChanges,
+} from "../../stores/file-change-groups.ts";
 
 export function RunFileChangesSummary({
   changes,
@@ -12,7 +16,10 @@ export function RunFileChangesSummary({
   onReview: (opener: HTMLButtonElement) => void;
 }) {
   const { locale, t } = useI18n();
-  const uniqueFiles = new Set(changes.map((change) => change.displayPath)).size;
+  // As the review counts them: a file that moved is still one file.
+  const uniqueFiles = changedFiles(
+    orderedFileChanges(changes).map((change) => ({ runId: "", change })),
+  ).length;
   const fileCount = formatInteger(locale, BigInt(uniqueFiles));
   const fileCountMessage = t(
     uniqueFiles === 1

@@ -31,6 +31,23 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 26, .name = "data_root_relocations", .sql = @embedFile("migrations/0026_data_root_relocations.sql") },
     .{ .version = 27, .name = "unattended_approval", .sql = @embedFile("migrations/0027_unattended_approval.sql") },
     .{ .version = 28, .name = "permission_review_audit", .sql = @embedFile("migrations/0028_permission_review_audit.sql") },
+    .{ .version = 29, .name = "default_approval_mode_reset", .sql = @embedFile("migrations/0029_default_approval_mode_reset.sql") },
+    .{ .version = 30, .name = "output_kinds_and_places", .sql = @embedFile("migrations/0030_output_kinds_and_places.sql") },
+    .{ .version = 31, .name = "run_recovery", .sql = @embedFile("migrations/0031_run_recovery.sql") },
+    .{ .version = 32, .name = "checkpoint_message_count", .sql = @embedFile("migrations/0032_checkpoint_message_count.sql") },
+    .{ .version = 33, .name = "checkpoint_context", .sql = @embedFile("migrations/0033_checkpoint_context.sql") },
+    .{ .version = 34, .name = "run_tool_mcp_name", .sql = @embedFile("migrations/0034_run_tool_mcp_name.sql") },
+    .{ .version = 35, .name = "run_updated_output_contents", .sql = @embedFile("migrations/0035_run_updated_output_contents.sql") },
+    .{ .version = 36, .name = "audio_outputs", .sql = @embedFile("migrations/0036_audio_outputs.sql") },
+    .{ .version = 37, .name = "message_quotes", .sql = @embedFile("migrations/0037_message_quotes.sql") },
+    .{ .version = 38, .name = "run_context_compacted", .sql = @embedFile("migrations/0038_run_context_compacted.sql") },
+    .{ .version = 39, .name = "task_reasoning_effort", .sql = @embedFile("migrations/0039_task_reasoning_effort.sql") },
+    .{ .version = 40, .name = "requested_calls", .sql = @embedFile("migrations/0040_requested_calls.sql") },
+    .{ .version = 41, .name = "skipped_requests", .sql = @embedFile("migrations/0041_skipped_requests.sql") },
+    .{ .version = 42, .name = "task_shared_session", .sql = @embedFile("migrations/0042_task_shared_session.sql") },
+    .{ .version = 43, .name = "run_media_jobs", .sql = @embedFile("migrations/0043_run_media_jobs.sql") },
+    .{ .version = 44, .name = "task_title_by_user", .sql = @embedFile("migrations/0044_task_title_by_user.sql") },
+    .{ .version = 45, .name = "output_names", .sql = @embedFile("migrations/0045_output_names.sql") },
 };
 
 pub const codec = @import("codec.zig");

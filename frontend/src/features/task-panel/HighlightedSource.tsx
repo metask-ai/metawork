@@ -98,21 +98,21 @@ type PreviewLanguage =
   | "yaml"
   | "zig";
 
-type ValidHighlightNode =
+export type HighlightNode =
   | { type: "text"; value: string }
   | {
       type: "element";
       className: readonly string[];
-      children: readonly ValidHighlightNode[];
+      children: readonly HighlightNode[];
     };
 
 type HighlighterModule = {
   highlightSource(content: string, language: string): unknown;
 };
 
-type LoadHighlighter = () => Promise<HighlighterModule>;
+export type LoadHighlighter = () => Promise<HighlighterModule>;
 
-const loadDefaultHighlighter: LoadHighlighter = () =>
+export const loadDefaultHighlighter: LoadHighlighter = () =>
   import("./syntax-highlight.ts");
 
 function basename(displayPath: string): string {
@@ -193,7 +193,7 @@ function hasOnlyKeys(
 export function validateHighlightTree(
   value: unknown,
   content: string,
-): readonly ValidHighlightNode[] | null {
+): readonly HighlightNode[] | null {
   if (
     !isObject(value) ||
     value.type !== "root" ||
@@ -208,9 +208,9 @@ export function validateHighlightTree(
   const validateChildren = (
     children: readonly unknown[],
     depth: number,
-  ): readonly ValidHighlightNode[] | null => {
+  ): readonly HighlightNode[] | null => {
     if (depth > MAX_AST_DEPTH) return null;
-    const validated: ValidHighlightNode[] = [];
+    const validated: HighlightNode[] = [];
     for (const child of children) {
       nodeCount += 1;
       if (nodeCount > MAX_AST_NODES || !isObject(child)) return null;
@@ -252,7 +252,7 @@ export function validateHighlightTree(
   return validated && textParts.join("") === content ? validated : null;
 }
 
-function renderHighlightNode(node: ValidHighlightNode, key: string): ReactNode {
+function renderHighlightNode(node: HighlightNode, key: string): ReactNode {
   if (node.type === "text") return node.value;
   return (
     <span key={key} className={node.className.join(" ")}>
@@ -284,7 +284,7 @@ export function HighlightedSource({
   );
   const [highlighted, setHighlighted] = useState<{
     identity: symbol;
-    nodes: readonly ValidHighlightNode[];
+    nodes: readonly HighlightNode[];
   } | null>(null);
 
   useEffect(() => {

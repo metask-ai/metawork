@@ -289,9 +289,26 @@ pub fn validFailureDescription(value: []const u8) bool {
     return true;
 }
 
-pub const McpConnectionTestOutcome = enum {
-    connected,
-    failed,
+/// What a finished connection test established, in the Host's facts. Product
+/// words none of it: the view derives a failure's reason code with the same
+/// mapping a server row uses.
+pub const McpConnectionTestResult = union(enum) {
+    /// The test reached the server and listed its catalog: the tools it
+    /// admitted and the catalog issues, each a tool it rejected.
+    connected: struct { tool_count: u32, issue_count: u32 },
+    /// The test ran and could not use the server.
+    failed: McpConnectionTestFailure,
+    /// The test itself could not run: its worker, its preparation, or the
+    /// isolated Runtime it makes.
+    unavailable,
+};
+
+/// The facts the Host observed about a server a test could not use. Each is
+/// present only when it was observed: the last fact about a STDIO process the
+/// test started, and the status of a failing HTTP response.
+pub const McpConnectionTestFailure = struct {
+    process: ?mcp_configuration.ProcessFact = null,
+    http_status: ?u16 = null,
 };
 
 pub const McpConfigurationApplyState = enum {
@@ -303,13 +320,12 @@ pub const McpConfigurationApplyState = enum {
 pub const McpConnectionTest = struct {
     server_id_storage: [64]u8 = undefined,
     server_id_len: usize = 0,
-    state: enum { testing, connected, failed },
-    tool_count: u32 = 0,
-    issue_count: u32 = 0,
+    /// Null while the test runs.
+    result: ?McpConnectionTestResult = null,
 
     pub fn init(server_id: []const u8) ?McpConnectionTest {
         if (server_id.len == 0 or server_id.len > 64) return null;
-        var result: McpConnectionTest = .{ .state = .testing };
+        var result: McpConnectionTest = .{};
         @memcpy(result.server_id_storage[0..server_id.len], server_id);
         result.server_id_len = server_id.len;
         return result;
@@ -559,6 +575,8 @@ pub fn mcpMembershipKeeps(servers: []const mcp_configuration.ServerWire, tool: M
 
 pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry, connection_lost };
 
+pub const RefreshPauseReason = enum { consecutive_failures, apply_outcome_unknown };
+
 /// AgentCore retired this member's connection after a FATAL exchange and only
 /// a catalog refresh opens a replacement. Kept until a refresh that opened its
 /// connections after the loss shows the server healthy, or the member leaves
@@ -577,13 +595,30 @@ pub const ConnectionLoss = struct {
     /// Reconnection refreshes that ended without the server healthy.
     attempts: u8 = 0,
     next_attempt_ms: ?u64 = null,
-    /// Every attempt failed. Only a user refresh reconnects on its own
-    /// again; any later refresh that finds the server healthy still ends it.
+    /// Monotonic timestamp (ms) when the last reconnection attempt ended,
+    /// used to enforce the cooldown ladder after exhaustion.
+    last_attempt_ended_ms: ?u64 = null,
+    /// Consecutive failed cooldown retries after exhaustion (0 -> 1m, 1 -> 5m, >=2 -> 15m).
+    cooldown_failures: u8 = 0,
+    /// Every attempt failed. Timer-driven reconnection stops; user activity
+    /// (foreground return or task/message entry) may trigger a single cooldown
+    /// retry, and any later refresh that finds the server healthy still ends it.
     exhausted: bool = false,
 
     /// Immediately, then these waits after each failed attempt.
     pub const retry_delays_ms = [_]u64{ 5_000, 30_000, 120_000, 300_000 };
     pub const max_attempts: u8 = retry_delays_ms.len + 1;
+    /// Cooldown ladder after exhaustion or consecutive_failures catalog pause:
+    /// 1m -> 5m -> 15m, remaining at 15m until recovery or explicit user refresh.
+    pub const cooldown_delays_ms = [_]u64{
+        1 * std.time.ms_per_min,
+        5 * std.time.ms_per_min,
+        15 * std.time.ms_per_min,
+    };
+
+    pub fn cooldownDelayMs(failures: u8) u64 {
+        return cooldown_delays_ms[@min(@as(usize, failures), cooldown_delays_ms.len - 1)];
+    }
 };
 
 /// The server is connected in `activation` and its catalog is still fresh:
@@ -615,10 +650,17 @@ pub const McpProductState = struct {
     refresh_not_before_ms: ?u64 = null,
     refresh_failures: u8 = 0,
     refresh_paused: bool = false,
+    refresh_pause_reason: ?RefreshPauseReason = null,
+    refresh_pause_cooldown_ended_ms: ?u64 = null,
+    refresh_pause_cooldown_failures: u8 = 0,
     refresh_visible: bool = false,
     refresh_schedule_failed: bool = false,
     connection_test: ?McpConnectionTest = null,
     process_observations: std.ArrayList(mcp_configuration.ProcessObservation) = .empty,
+    close_warning_server_id: ?[]u8 = null,
+    close_warning_source: [32]u8 = @splat(0),
+    close_warning_attempt: u64 = 0,
+    close_warning_serial: u64 = 0,
     configuration_apply_state: McpConfigurationApplyState = .idle,
     apply_target: ?mcp_configuration.RuntimeApplyTarget = null,
     runtime_uncertain: bool = false,
@@ -661,6 +703,7 @@ pub const McpProductState = struct {
     pub fn deinit(self: *McpProductState) void {
         for (self.process_observations.items) |value| self.preparation.allocator.free(value.server_id);
         self.process_observations.deinit(self.preparation.allocator);
+        if (self.close_warning_server_id) |id| self.preparation.allocator.free(id);
         for (self.task_references.items) |*reference| reference.deinit();
         self.task_references.deinit(self.preparation.allocator);
         if (self.authorization_operation) |*operation|
@@ -903,7 +946,7 @@ test "MCP membership keeps what the user configures, however reachable its serve
     disabled.enabled = false;
     try std.testing.expect(!mcpMembershipKeeps(&.{disabled}, read));
     var stopping = base;
-    stopping.installation = .{ .task_id = 1, .run_id = 1, .source_message_id = 1, .revision = 1, .source_origin = "https://files.example.test", .request_refs = &.{}, .phase = .connecting, .stop_pending = true };
+    stopping.installation = .{ .task_id = 1, .run_id = 1, .revision = 1, .phase = .connecting, .stop_pending = true };
     try std.testing.expect(!mcpMembershipKeeps(&.{stopping}, read));
     try std.testing.expect(!mcpMembershipKeeps(&.{}, read));
     var unchecked = base;

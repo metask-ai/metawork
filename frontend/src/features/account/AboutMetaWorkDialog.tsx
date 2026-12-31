@@ -1,41 +1,43 @@
-import { UpdateButtons } from "./UpdateButtons.tsx";
-import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
+import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
 import { productVersion } from "./product-identity.ts";
-import type { UpdateView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
-import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
-import { updateDiagnosticText } from "./update-diagnostics.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
+import { UpdateStatusContent, useUpdateRun } from "./UpdateStatusSection.tsx";
+import { presentUpdate, updatesShown, type Updates } from "./update-model.ts";
 
 export function AboutMetaWorkDialog({
   open,
   onOpenChange,
   updates,
-  updateControls,
+  onOpenWebsite,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  updates: UpdateView;
-  updateControls: UpdateControls;
+  updates: Updates;
+  /** Opens the official website, where every release can be downloaded. */
+  onOpenWebsite: () => void;
 }) {
   const { t } = useI18n();
-  const actions = useUpdateActions(updates, updateControls, open);
-  const { act, errorMessage, checking, checkDisabled } = actions;
-  const preparing = updates.downloadState === "checking";
-  const status = updates.updateAvailable
-    ? t("updates.new_version", { version: updates.latestVersion! })
-    : checking
-      ? t("updates.checking")
-      : updates.checkState === "succeeded"
-        ? t("updates.latest")
-        : updates.checkState === "unchecked"
-          ? t("updates.check_hint")
-          : updates.checkState === "unavailable"
-            ? t("updates.install_unavailable")
-            : t("updates.check_failed");
+  const { run, confirm, busy } = useUpdateRun(updates);
+  const status = updates.status;
+  const view =
+    status && updatesShown(status)
+      ? presentUpdate(status, desktopPlatform())
+      : null;
+  // The state's one button; "check for updates" where it offers none, since
+  // About is not where a check was just made.
+  const action = view?.action
+    ? {
+        action: view.action.action,
+        label: t(view.action.label),
+        primary: view.action.action !== "cancel",
+      }
+    : view?.canCheck
+      ? { action: "check" as const, label: t("updates.check"), primary: false }
+      : null;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -72,64 +74,47 @@ export function AboutMetaWorkDialog({
           </dl>
 
           <section className="about-updates" aria-label={t("updates.section")}>
-            <div
-              className="about-update-status"
-              role="status"
-              aria-live="polite"
-            >
-              <p>{status}</p>
-              {updates.updateAvailable && checking && (
-                <small>{t("updates.checking")}</small>
-              )}
-              {updates.updateAvailable && updates.checkState === "failed" && (
-                <small>{t("updates.last_known")}</small>
-              )}
-              {updates.updateAvailable &&
-                !updates.installAvailable &&
-                !updates.downloadAvailable && (
-                  <small>{t("updates.package_missing")}</small>
-                )}
-              {preparing && <small>{t("updates.preparing")}</small>}
-              {updates.installState === "downloading" && (
-                <small>{t("updates.installing_download")}</small>
-              )}
-              {updates.installState === "ready" && (
-                <small>{t("updates.install_ready")}</small>
-              )}
-              {updates.installState === "launching" && (
-                <small>{t("updates.install_launching")}</small>
-              )}
-              {updates.downloadState === "opened" && (
-                <small>{t("updates.browser_opened")}</small>
-              )}
-            </div>
-            {errorMessage && (
-              <p className="about-update-error" role="alert">
-                {errorMessage}
-              </p>
-            )}
-            {updates.checkDiagnostic && (
-              <DiagnosticDisclosure label={t("updates.diagnostics")}>
-                <pre className="feedback-notice-details">
-                  {updateDiagnosticText(updates.checkDiagnostic, t)}
-                </pre>
-              </DiagnosticDisclosure>
+            {view && (
+              <UpdateStatusContent
+                view={view}
+                refused={updates.refused}
+                // The version row above already names the installed version.
+                showInstalled={false}
+                title={
+                  view.title && (
+                    <p className="update-status-line">
+                      {t(view.title.id, view.title.values)}
+                    </p>
+                  )
+                }
+              />
             )}
             <div className="about-update-actions">
-              <UpdateButtons updates={updates} actions={actions} />
-              <Button
-                type="button"
-                variant="secondary"
-                size="md"
-                disabled={checkDisabled}
-                onClick={() => void act("check")}
-              >
-                {updates.checkState === "failed"
-                  ? t("updates.retry")
-                  : t("updates.check")}
-              </Button>
+              {action && (
+                <Button
+                  type="button"
+                  size="md"
+                  variant={action.primary ? "primary" : "secondary"}
+                  disabled={busy}
+                  onClick={() => run(action.action)}
+                >
+                  {action.label}
+                </Button>
+              )}
+              {(view === null || view.website) && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  onClick={onOpenWebsite}
+                >
+                  {t("updates.website")}
+                  <Icon name="external-link" />
+                </Button>
+              )}
             </div>
           </section>
+          {confirm}
         </Dialog.Popup>
       </Dialog.Portal>
     </Dialog.Root>

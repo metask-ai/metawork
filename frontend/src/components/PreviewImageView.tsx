@@ -6,6 +6,9 @@ export interface PreviewImageResource {
   id: string;
   width: number;
   height: number;
+  /** The original's size when this is the Host's fit of an original past the
+   * WebView limits, and so not the original itself. */
+  readonly original?: { width: number; height: number } | null;
   readonly src: string;
   valid: () => boolean;
   subscribe: (listener: () => void) => () => void;
@@ -14,6 +17,8 @@ export interface PreviewImageResource {
 export function PreviewImageView(props: {
   image: PreviewImageResource;
   alt: string;
+  /** Decodes it out of sight, for one still shown in its place. */
+  hidden?: boolean;
   /** The size it is shown at, once its orientation is known. */
   onReady?: (width: number, height: number) => void;
   onFailure?: () => void;
@@ -24,11 +29,13 @@ export function PreviewImageView(props: {
 function DecodedPreviewImage({
   image,
   alt,
+  hidden,
   onReady,
   onFailure,
 }: {
   image: PreviewImageResource;
   alt: string;
+  hidden?: boolean;
   onReady?: (width: number, height: number) => void;
   onFailure?: () => void;
 }) {
@@ -100,6 +107,7 @@ function DecodedPreviewImage({
   return (
     <span
       className="file-preview-decoded"
+      hidden={hidden}
       data-ready={ready}
       style={{ aspectRatio: ratio }}
       aria-busy={!ready}
@@ -120,11 +128,9 @@ function DecodedPreviewImage({
           }, reject);
         }}
       />
-      {!ready && (
-        <span className="file-preview-image-feedback">
-          {t("file_preview.loading")}
-        </span>
-      )}
+      {/* Decoding is quick: the box stays empty and only screen readers hear
+          that it is loading. A failure still shows its message. */}
+      {!ready && <span className="sr-only">{t("file_preview.loading")}</span>}
     </span>
   );
 }

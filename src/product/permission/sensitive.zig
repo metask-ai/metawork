@@ -26,6 +26,9 @@ pub const Id = enum {
     git_credentials,
     netrc,
     package_tokens,
+    /// No place is one of these any more. The id stays because grants
+    /// remembered while `.claude` and `.codex` were places name it, and
+    /// history is read strictly (`PermissionGrant.Place`).
     ai_tools,
     browser_profiles,
     os_credentials,
@@ -63,8 +66,9 @@ pub const Location = struct {
 };
 
 /// The first version of the table, after Claude desktop's protected
-/// locations. MetaWork's own data is not listed here: Application knows which
-/// of its directories hold state (`metawork_data`).
+/// locations, less `.claude` and `.codex`: they are other AI tools' own data,
+/// not MetaWork's to guard. MetaWork's own data is not listed here:
+/// Application knows which of its directories hold state (`metawork_data`).
 pub const locations = [_]Location{
     .{ .id = .ssh, .base = .home, .relative = ".ssh" },
     .{ .id = .gnupg, .base = .home, .relative = ".gnupg" },
@@ -81,8 +85,6 @@ pub const locations = [_]Location{
     .{ .id = .netrc, .base = .home, .relative = ".netrc" },
     .{ .id = .package_tokens, .base = .home, .relative = ".npmrc" },
     .{ .id = .package_tokens, .base = .home, .relative = ".pypirc" },
-    .{ .id = .ai_tools, .base = .home, .relative = ".claude" },
-    .{ .id = .ai_tools, .base = .home, .relative = ".codex" },
     .{ .id = .browser_profiles, .base = .local_app_data, .relative = "Google/Chrome/User Data", .macos = false },
     .{ .id = .browser_profiles, .base = .local_app_data, .relative = "Microsoft/Edge/User Data", .macos = false },
     .{ .id = .browser_profiles, .base = .local_app_data, .relative = "BraveSoftware/Brave-Browser/User Data", .macos = false },
@@ -133,10 +135,6 @@ pub const command_words = [_]CommandWord{
     .{ .id = .netrc, .word = "_netrc", .macos = false },
     .{ .id = .package_tokens, .word = ".npmrc" },
     .{ .id = .package_tokens, .word = ".pypirc" },
-    .{ .id = .ai_tools, .word = "/.claude" },
-    .{ .id = .ai_tools, .word = "\\.claude", .macos = false },
-    .{ .id = .ai_tools, .word = "/.codex" },
-    .{ .id = .ai_tools, .word = "\\.codex", .macos = false },
     .{ .id = .browser_profiles, .word = "User Data", .macos = false },
     .{ .id = .browser_profiles, .word = "Firefox/Profiles" },
     .{ .id = .browser_profiles, .word = "Firefox\\Profiles", .macos = false },
@@ -152,6 +150,10 @@ pub const command_words = [_]CommandWord{
     .{ .id = .os_credentials, .word = "Microsoft\\Protect", .macos = false },
     .{ .id = .os_credentials, .word = "Microsoft/Protect", .macos = false },
     .{ .id = .os_credentials, .word = "Library/Keychains", .windows = false },
+    // The history's file name only. The directories around it also hold the
+    // Office Python, automatic Workspaces and this Task's attachments, which
+    // ordinary commands spell. Application's test holds its file names to it.
+    .{ .id = .metawork_data, .word = "workbench-history" },
 };
 
 pub fn currentPlatform() ?Platform {
@@ -208,9 +210,14 @@ pub const Root = struct {
 /// What the decision compares paths with. Keys are `decision.pathKey` keys.
 pub const Roots = struct {
     roots: []const Root = &.{},
+    /// The shared sessions directory by each of its names, read by the same
+    /// rule as MetaWork's own data. Empty where there is none.
+    shared_sessions: []const []const u8 = &.{},
     /// Inside the roots but read by design: the attachments of the Task that
     /// asks (`<attachments>/<task id>`). Null when there are none to read.
     exception: ?[]const u8 = null,
+    /// The user's home, which `~` stands for in a path. Null when unknown.
+    home: ?[]const u8 = null,
 };
 
 fn under(key: []const u8, root: []const u8) bool {
@@ -223,7 +230,24 @@ fn under(key: []const u8, root: []const u8) bool {
 pub fn place(roots: Roots, key: []const u8) ?Id {
     if (roots.exception) |exception| if (under(key, exception)) return null;
     for (roots.roots) |root| if (under(key, root.key)) return root.id;
+    for (roots.shared_sessions) |root| if (under(key, root)) return .metawork_data;
     return null;
+}
+
+/// Whether the file the OS names `path` is one of `roots` or in one, for a
+/// tool that then refuses it. A name that cannot be compared counts as in one.
+pub fn holds(roots: []const Root, path: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    const key = @import("decision.zig").pathKey(&buffer, path, null, .{}) orelse return true;
+    return place(.{ .roots = roots }, key) != null;
+}
+
+/// The same for one `directory`, by its path. One that cannot be compared with
+/// holds nothing, as where a tool asks a person.
+pub fn holdsIn(directory: []const u8, path: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    const key = @import("decision.zig").pathKey(&buffer, directory, null, .{}) orelse return false;
+    return holds(&.{.{ .id = .metawork_data, .key = key }}, path);
 }
 
 /// The place a search rooted at `key` would reach: one it lies in, or one
@@ -231,6 +255,7 @@ pub fn place(roots: Roots, key: []const u8) ?Id {
 pub fn reachedBySearch(roots: Roots, key: []const u8) ?Id {
     if (place(roots, key)) |id| return id;
     for (roots.roots) |root| if (under(root.key, key)) return root.id;
+    for (roots.shared_sessions) |root| if (under(root, key)) return .metawork_data;
     return null;
 }
 
@@ -262,6 +287,30 @@ test "a search reaches the places inside its root" {
     try testing.expect(reachedBySearch(set, "c:/users/m") == null);
 }
 
+test "the shared sessions directory is read by the rule of MetaWork's data, by either name" {
+    const roots = [_]Root{.{ .id = .metawork_data, .key = "c:/data/workbench" }};
+    const set: Roots = .{
+        .roots = &roots,
+        .shared_sessions = &.{ "c:/users/me/.metask/sessions", "d:/kept/sessions" },
+        .exception = "c:/data/workbench/attachments/7",
+    };
+    for ([_][]const u8{ "c:/users/me/.metask/sessions", "c:/users/me/.metask/sessions/projects/0/1/transcript.jsonl", "d:/kept/sessions/projects" }) |key| {
+        try testing.expectEqual(Id.metawork_data, place(set, key).?);
+        try testing.expectEqual(Id.metawork_data, reachedBySearch(set, key).?);
+        // Without the directory these are paths like any other.
+        try testing.expect(place(.{ .roots = &roots }, key) == null);
+        try testing.expect(reachedBySearch(.{ .roots = &roots }, key) == null);
+    }
+    for ([_][]const u8{ "c:/users/me", "c:/users/me/.metask", "d:/", "d:/kept" }) |key| {
+        try testing.expect(place(set, key) == null);
+        try testing.expectEqual(Id.metawork_data, reachedBySearch(set, key).?);
+    }
+    for ([_][]const u8{ "c:/users/me/.metask/sessions-old/x", "c:/users/me/.metask/skills", "d:/kept/x" }) |key| {
+        try testing.expect(place(set, key) == null);
+        try testing.expect(reachedBySearch(set, key) == null);
+    }
+}
+
 test "commands name a place only by the literal words of their platform" {
     try testing.expectEqual(Id.ssh, commandPlace(.windows, "cat ~/.ssh/id_rsa").?);
     try testing.expectEqual(Id.aws, commandPlace(.windows, "type C:\\Users\\me\\.aws\\credentials").?);
@@ -276,13 +325,25 @@ test "commands name a place only by the literal words of their platform" {
     for (commandWords(.macos)) |word| try testing.expect(std.mem.indexOfScalar(u8, word, '\\') == null);
 }
 
+test "other AI tools' folders are not places" {
+    for (locations) |location| try testing.expect(location.id != .ai_tools);
+    for ([_]Platform{ .windows, .macos }) |platform| for ([_][]const u8{
+        "ls ~/.claude",
+        "cat ~/.codex/config.toml",
+        "type C:\\Users\\me\\.claude\\settings.json",
+        "git -C /w/project/.claude/worktrees/x status",
+    }) |command| try testing.expect(commandPlace(platform, command) == null);
+}
+
 test "every place has entries on every platform MetaWork ships" {
     for (std.enums.values(Id)) |id| {
-        if (id == .metawork_data) continue;
+        // Only read from history.
+        if (id == .ai_tools) continue;
         for ([_]Platform{ .windows, .macos }) |platform| {
             var found = false;
             for (locations) |location| found = found or (location.id == id and location.on(platform));
-            try testing.expect(found);
+            // MetaWork's own directories are Application's to list.
+            try testing.expect(found or id == .metawork_data);
             var named = false;
             for (command_words) |word| named = named or (word.id == id and commandWordOn(word, platform));
             try testing.expect(named);

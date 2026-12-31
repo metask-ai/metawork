@@ -91,6 +91,8 @@ pub const Executor = struct {
     head: usize = 0,
     tail: usize = 0,
     queued: usize = 0,
+    /// Jobs being executed, under `mutex`.
+    executing: usize = 0,
     workers: []std.Thread,
     stopping: bool = false,
     shutdown_running: bool = false,
@@ -259,10 +261,21 @@ pub const Executor = struct {
                 return;
             }
             const next = self.popLocked();
+            self.executing += 1;
             self.unlock();
             next.execute();
             WorkerPeak.check();
+            self.lock();
+            self.executing -= 1;
+            self.unlock();
         }
+    }
+
+    /// How many jobs are being executed. One may end while this is read.
+    pub fn running(self: *Executor) usize {
+        self.lock();
+        defer self.unlock();
+        return self.executing;
     }
 
     fn popLocked(self: *Executor) Job {

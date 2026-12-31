@@ -374,8 +374,8 @@ test "Metask hard expiry during continuation renewal prevents the next Run" {
     try characterizeCredentialExpiry(.continuation_expired);
 }
 
-test "Metask automatic title reads the current credential after the main Run finishes" {
-    try characterizeCredentialExpiry(.title_rotation);
+test "Metask automatic title goes out beside the first Run with the credential of that moment" {
+    try characterizeCredentialExpiry(.title_admission);
 }
 
 test "Metask renewal defers when checkpoint starts after its state observation" {
@@ -402,7 +402,7 @@ test "Metask long Run retains more than 128 rotations and protects unrelated Tas
     try characterizeCredentialExpiry(.many_rotations);
 }
 
-const Scenario = enum { detached_confirms, recovery_keeps_catalog, restart_confirms, restart_unreachable, login_cancelled, retirement_not_ready, checkpoint_rotation, title_rotation, waiting_ui_rotation, active_update_rejected, active_update_oom, many_rotations, rotation, expiry, renewal_unsent, renewal_lost, relogin, relogin_during_run, account_switch_during_run, logout_during_run, rebind_original_account_switch, rebind_original_relogin, rebind_original_renewal, account_switch, account_switch_after_logout, logout, detached, detached_account_switch, catalog_failure, catalog_unauthorized, catalog_loading_attached, catalog_loading_detached, session_close_retry, catalog_drift, own_declaration, own_protocol, update_rejected, update_contract, candidate_rotation, candidate_relogin, candidate_same_token_relogin, queued_rotation, continuation_rotation, continuation_unchanged, continuation_cancelled, continuation_stale_auth, continuation_expired, reviewer, compact_rotation, compact_rebind_original_relogin };
+const Scenario = enum { detached_confirms, recovery_keeps_catalog, restart_confirms, restart_unreachable, login_cancelled, retirement_not_ready, checkpoint_rotation, title_admission, waiting_ui_rotation, active_update_rejected, active_update_oom, many_rotations, rotation, expiry, renewal_unsent, renewal_lost, relogin, relogin_during_run, account_switch_during_run, logout_during_run, rebind_original_account_switch, rebind_original_relogin, rebind_original_renewal, account_switch, account_switch_after_logout, logout, detached, detached_account_switch, catalog_failure, catalog_unauthorized, catalog_loading_attached, catalog_loading_detached, session_close_retry, catalog_drift, own_declaration, own_protocol, update_rejected, update_contract, candidate_rotation, candidate_relogin, candidate_same_token_relogin, queued_rotation, continuation_rotation, continuation_unchanged, continuation_cancelled, continuation_stale_auth, continuation_expired, reviewer, compact_rotation, compact_rebind_original_relogin };
 
 /// The Models coordinator's platform clock and its one timer.
 const CatalogHost = struct {
@@ -475,7 +475,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
     var review = ReviewProbe{};
     var configuration = fixture.productControlConfiguration();
     configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
-    if (scenario == .reviewer or scenario == .title_rotation) configuration.completion_factory = .{ .context = &review, .create_fn = ReviewProbe.create };
+    if (scenario == .reviewer or scenario == .title_admission) configuration.completion_factory = .{ .context = &review, .create_fn = ReviewProbe.create };
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     const attachment_root = try std.fs.path.join(std.testing.allocator, &.{ home, "retry-attachments" });
@@ -515,7 +515,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             _ = fixture.LifecycleWakeLoop.wake(context);
         }
     }.notify });
-    coordinator.start(home, .{ .context = &network, .generate_slot_fn = Network.generate, .store_fn = Network.store, .get_fn = Network.get, .delete_fn = Network.delete });
+    coordinator.start(fixture.models_ports.testing.files(home), .{ .context = &network, .generate_slot_fn = Network.generate, .store_fn = Network.store, .get_fn = Network.get, .delete_fn = Network.delete });
     defer coordinator.shutdown();
     // Product may consult the admission port while settling recovery at shutdown.
     defer {
@@ -539,16 +539,20 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
     const old_epoch = old.durable.binding_epoch;
     const old_source = old.runtime.executionConst().?.source_generation;
     const old_revision = old.durable.model_intent.?.revision;
-    if (scenario == .title_rotation) {
+    if (scenario == .title_admission) {
         review.title_success = true;
         fake_core.setSessionPlan(.controlled);
-        _ = try control.sendInput("title-after-refresh", old_id, .{ .text = "A title should use the current credential." });
+        _ = try control.sendInput("title-at-admission", old_id, .{ .text = "A title goes out with the Run." });
         defer fake_core.releaseControlled();
         for (0..5000) |_| {
             try wake_loop.drain(&control);
-            if (runCalls() == 1) break;
+            if (runCalls() == 1 and review.title_calls.load(.acquire) == 1) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         } else return error.RunDidNotStart;
+        // The Run is still held: the title did not wait for it.
+        try std.testing.expect(old.runtime.active_operation != .none);
+        try std.testing.expect(review.title_credential_matched.load(.acquire));
+        // A renewal while the Run goes on leaves the request it already sent.
         platform.now_unix_seconds = 150;
         network.expected_access = access_b;
         try fixture.renewAccountToken(&accounts);
@@ -556,14 +560,15 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
         fake_core.releaseControlled();
         for (0..5000) |_| {
             try wake_loop.drain(&control);
-            if (old.runtime.active_operation == .none and !old.runtime.worker_leases.hasLive()) break;
+            if (old.runtime.active_operation == .none and !old.runtime.worker_leases.hasLive() and
+                !control.taskAuxiliaryCallPending(old_id)) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         } else return error.RunDidNotSettle;
         control.syncLifecycle();
         try std.testing.expectEqual(@as(usize, 1), review.title_calls.load(.acquire));
-        try std.testing.expect(review.title_credential_matched.load(.acquire));
+        // The answer echoed the key the request carried; the title masks it.
         try std.testing.expect(old.durable.title_redacted);
-        try std.testing.expect(std.mem.indexOf(u8, old.durable.title, access_b) == null);
+        try std.testing.expect(std.mem.indexOf(u8, old.durable.title, access_a) == null);
         try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
         return;
     }
@@ -1320,6 +1325,8 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
             try std.testing.expectEqualStrings(renewed_token, old.runtime.executionConst().?.secret);
             if (continuation) {
+                // The user inserts it into the Run in flight.
+                try std.testing.expect(control.insertTaskInput(old_id, "queued-after-rotation") == .accepted);
                 for (0..1000) |_| {
                     try wake_loop.drain(&control);
                     if (old.durable.runs[1].?.additional_inputs[0] != null) break;
@@ -1333,7 +1340,9 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             if (continuation_failure) {
                 for (0..5000) |_| {
                     try wake_loop.drain(&control);
-                    if (old.runtime.active_operation == .none and !old.runtime.worker_leases.hasLive() and old.runtime.close_thread == null) break;
+                    // The pass that ends the continuation comes after the worker has gone.
+                    if (old.runtime.active_operation == .none and !old.runtime.worker_leases.hasLive() and old.runtime.close_thread == null and
+                        old.durable.runs[1].?.input_continuation_failure != null) break;
                     try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 } else return error.RestoreDidNotSettle;
                 const source = old.durable.runs[1].?;
@@ -1343,7 +1352,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
                 try std.testing.expect(source.input_continuation_failure != null);
                 try std.testing.expect(!source.input_continuation_pending);
                 try std.testing.expectEqual(.unadopted, source.additional_inputs[0].?.state);
-                try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
+                try std.testing.expect(source.additional_inputs[0].?.raw_input == null);
                 try std.testing.expectEqual(@as(usize, 0), control.task_runtime.pending_input_bytes);
                 for (0..10) |_| try wake_loop.drain(&control);
                 try std.testing.expectEqual(@as(usize, 2), runCalls());
@@ -1361,7 +1370,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
                 const additional = source.additional_inputs[0].?;
                 try std.testing.expectEqual(.transferred, additional.state);
                 try std.testing.expectEqual(old.durable.runs[2].?.id, additional.transferred_to_run_id.?);
-                try std.testing.expect(additional.raw_text == null);
+                try std.testing.expect(additional.raw_input == null);
                 try std.testing.expect(source.input_continuation_failure == null);
                 try std.testing.expectEqual(@as(usize, 0), control.task_runtime.pending_input_bytes);
                 for (0..5) |_| try wake_loop.drain(&control);
@@ -1739,8 +1748,12 @@ fn lastSubmission(task: anytype) @TypeOf(task.input_submissions.items[0]) {
     return task.input_submissions.items[task.input_submissions.items.len - 1];
 }
 
+/// The message that waited for Account runs. The app follows whatever Account
+/// commits with a pass of Control in the same wake; no wake of Control's own
+/// comes of the commit.
 fn expectWaitingInputRuns(wake_loop: *fixture.LifecycleWakeLoop, control: *control_api.Runtime, task_id: u64, operation: []const u8) !void {
     const task = control.testTask(task_id).?;
+    try control.drainAgentEvents();
     for (0..5000) |_| {
         try wake_loop.drain(control);
         if (runCalls() == 2 and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
@@ -1871,9 +1884,10 @@ const ReviewProbe = struct {
         } else {
             _ = self.title_calls.fetchAdd(1, .acq_rel);
             for (request.headers) |header| if (std.ascii.eqlIgnoreCase(header.name, "x-api-key")) {
-                self.title_credential_matched.store(std.mem.eql(u8, header.value, access_b), .release);
+                self.title_credential_matched.store(std.mem.eql(u8, header.value, access_a), .release);
             };
-            if (self.title_success) return .{ .status = 200, .body = "{\"id\":\"title\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"glm-5.3-flash\",\"content\":[{\"type\":\"text\",\"text\":\"safe synthetic-lifecycle-access-b title\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}" };
+            // The title echoes the key the request carried.
+            if (self.title_success) return .{ .status = 200, .body = "{\"id\":\"title\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"glm-5.3-flash\",\"content\":[{\"type\":\"text\",\"text\":\"safe " ++ access_a ++ " title\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}" };
         }
         return .{ .status = 400, .body = "synthetic reviewer rejection" };
     }

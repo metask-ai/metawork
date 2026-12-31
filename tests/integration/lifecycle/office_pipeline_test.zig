@@ -7,7 +7,7 @@ const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
 const options = @import("office_pipeline_options");
-const builtin = @import("builtin");
+const config_file = @import("config_file");
 
 /// A Session belongs to a Task, and these tests do not model one. The values
 /// are therefore fixed and nonzero: zero is invalid by construction on the
@@ -24,7 +24,7 @@ const Provider = struct {
         const trace = try std.fs.path.join(std.testing.allocator, &.{ root, "trace.jsonl" });
         defer std.testing.allocator.free(trace);
         var child = try std.process.spawn(std.testing.io, .{
-            .argv = &.{ options.node_path, options.fixture_path, trace, mode, options.office_archive, options.component_host },
+            .argv = &.{ options.node_path, options.fixture_path, trace, mode, options.component_host },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -106,7 +106,16 @@ test "canonical finalizing Stop can abort while terminal Stop preserves authenti
         } else {
             try std.testing.expectEqual(.too_late, terminal.abort_status.?);
             try std.testing.expectEqual(.api_error, terminal.stop_reason.?);
-            try std.testing.expectEqual(.authentication, terminal.model_error.?.category);
+            // AgentCore cuts what the provider said to the lengths we take.
+            const said = (&terminal.model_error.?).view();
+            const limits = agent.ModelError.limits;
+            try std.testing.expectEqual(.authentication, said.category);
+            try std.testing.expectEqual(401, said.http_status.?);
+            try std.testing.expect(said.truncated);
+            try std.testing.expectEqual(limits.message_bytes, said.message.len);
+            try std.testing.expectEqual(limits.code_bytes, said.code.?.len);
+            try std.testing.expectEqual(limits.type_bytes, said.type.?.len);
+            try std.testing.expectEqual(limits.request_id_bytes, said.request_id.?.len);
             try std.testing.expectEqual(.failed, decision.outcome);
             try std.testing.expectEqual(.provider_failure, decision.cause.?);
         }
@@ -171,7 +180,7 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
         .rejected => return error.FixtureProviderRejected,
     };
     candidate.deinit();
-    try std.testing.expect(control.completeCustomModelTest(command, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(command, .connected).accepted);
     try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
 }
 
@@ -180,12 +189,17 @@ const SlowHistory = struct {
     inner: *f.TypedHistory,
     enabled: std.atomic.Value(bool) = .init(false),
     max_commit_ns: std.atomic.Value(u64) = .init(0),
+    /// How many commits were made slow.
+    slowed: std.atomic.Value(usize) = .init(0),
 
     fn commit(raw: ?*anyopaque, candidate: *task_api.history.Candidate) task_api.history.Commit {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
         const started = std.Io.Timestamp.now(std.testing.io, .awake);
         const slow = self.enabled.load(.acquire);
-        if (slow) std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch return .failed;
+        if (slow) {
+            _ = self.slowed.fetchAdd(1, .monotonic);
+            std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch return .failed;
+        }
         const result = self.inner.capability().commit(candidate);
         if (slow) _ = self.max_commit_ns.fetchMax(@intCast(started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds), .monotonic);
         return result;
@@ -202,8 +216,20 @@ const SlowHistory = struct {
 fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8) !void {
     const task = control.testTask(task_id).?;
     var answered: ?u64 = null;
+    var approval_count: usize = 0;
     var cancelled = false;
-    const attempts: usize = if (std.mem.eql(u8, mode, "managed-interpreter")) 90000 else 15000;
+    // Bash may report an automatic background job after its first 15 seconds;
+    // BashOutput then has its own bounded wait before Product can finish.
+    const attempts: usize = if (std.mem.eql(u8, mode, "managed-interpreter") or
+        std.mem.eql(u8, mode, "auto-background-slow") or
+        std.mem.eql(u8, mode, "auto-background-timeout") or
+        std.mem.eql(u8, mode, "success") or
+        std.mem.eql(u8, mode, "nonzero") or
+        std.mem.eql(u8, mode, "multi-run") or
+        std.mem.eql(u8, mode, "retry") or
+        std.mem.eql(u8, mode, "bash-search") or
+        std.mem.eql(u8, mode, "bash-write") or
+        std.mem.eql(u8, mode, "slow-stop")) 90000 else 15000;
     for (0..attempts) |_| {
         try control.drainAgentEvents();
         const run = state.findRun(task.durable.runs, id).?;
@@ -213,6 +239,34 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
         }
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
             const terminal = state.productTerminalFacts(run) orelse return error.MissingProductTerminal;
+            if (std.mem.startsWith(u8, mode, "auto-background-")) {
+                try std.testing.expectEqual(@as(usize, 1), approval_count);
+                try std.testing.expectEqual(@as(u32, 1), run.permission_asks);
+                var approval_records: usize = 0;
+                for (task.durable.ui_history) |slot| {
+                    const record = slot orelse continue;
+                    if (record.run_id != id) continue;
+                    approval_records += 1;
+                    const permission = record.permission orelse return error.MissingBashPermission;
+                    try std.testing.expectEqualStrings("Bash", permission.toolName());
+                }
+                try std.testing.expectEqual(@as(usize, 1), approval_records);
+                var bash_calls: usize = 0;
+                var bash_output_calls: usize = 0;
+                var total_calls: usize = 0;
+                for (run.tools) |slot| {
+                    const tool = slot orelse continue;
+                    total_calls += 1;
+                    if (std.mem.eql(u8, tool.name, "Bash")) {
+                        bash_calls += 1;
+                    } else if (std.mem.eql(u8, tool.name, "BashOutput")) {
+                        bash_output_calls += 1;
+                    } else return error.UnexpectedOfficeTool;
+                }
+                try std.testing.expectEqual(@as(usize, 2), total_calls);
+                try std.testing.expectEqual(@as(usize, 1), bash_calls);
+                try std.testing.expectEqual(@as(usize, 1), bash_output_calls);
+            }
             if (std.mem.eql(u8, mode, "callback-budget")) {
                 try std.testing.expect(terminal.phase == .failed);
                 try std.testing.expectEqual(task_api.RunOutcome.failed, terminal.outcome);
@@ -240,7 +294,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
                 try std.testing.expectEqual(agent.SessionDisposition.reusable, state.terminalPayload(run).?.session_disposition_at_completion);
                 return;
             }
-            if (std.mem.eql(u8, mode, "fixture-error")) {
+            if (std.mem.eql(u8, mode, "fixture-error") or std.mem.eql(u8, mode, "auto-background-timeout")) {
                 try std.testing.expectEqual(task_api.RunOutcome.failed, terminal.outcome);
                 try std.testing.expect(terminal.cause == .provider_failure);
                 try std.testing.expect(run.event_stream_finalized);
@@ -263,8 +317,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
                 try std.testing.expectEqual(!std.mem.eql(u8, mode, "bash-search"), answered != null);
                 try std.testing.expect(run.commentary_count > 0);
                 try std.testing.expect(run.assistant_output_kind == .final);
-                const tool_failed = std.mem.eql(u8, mode, "nonzero") or std.mem.eql(u8, mode, "missing-environment") or
-                    std.mem.eql(u8, mode, "stale-entry") or std.mem.eql(u8, mode, "unreachable-preparation") or std.mem.eql(u8, mode, "deny");
+                const tool_failed = std.mem.eql(u8, mode, "nonzero") or std.mem.eql(u8, mode, "deny");
                 try std.testing.expectEqualStrings(if (tool_failed)
                     "Checking the requested operation. The controlled tool failed as expected."
                 else
@@ -279,6 +332,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
         if (request_id != 0 and answered != request_id) {
             try control.respondUi(task_id, id, request_id, .{ .permission = if (std.mem.eql(u8, mode, "deny")) .deny_once else .allow_once });
             answered = request_id;
+            approval_count += 1;
         }
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
@@ -343,7 +397,7 @@ fn qualify(mode: []const u8) !void {
         .max_runs_per_task = 3,
     }, configuration);
     defer control.deinit();
-    try control.startCustomProviders(root, vault.capability());
+    try control.startCustomProviders(f.models_ports.testing.files(root), vault.capability());
     defer control.stopCustomProviders();
     try configureProvider(&control, provider.endpoint);
     // Keep provider traces and Product persistence outside the observed root.
@@ -392,11 +446,15 @@ fn qualify(mode: []const u8) !void {
             const started = std.Io.Timestamp.now(std.testing.io, .awake);
             try control.drainAgentEvents();
             const elapsed = started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
-            try std.testing.expect(elapsed < std.time.ns_per_s);
+            // One pass takes some of the events and leaves the rest, and what
+            // it took costs a few commits however slow each is, not one an event.
+            const commits = slow_history.slowed.load(.monotonic);
+            errdefer std.debug.print("slow-stop commits in one pass: {d}\n", .{commits});
+            try std.testing.expect(commits <= 4);
             try std.testing.expect(runtime.pendingEventCount(task.runtime.routeId()) != 0);
             stop_started = std.Io.Timestamp.now(std.testing.io, .awake);
             try control.cancel(task_id, id);
-            std.debug.print("slow-stop drain_ns={d} max_commit_ns={d} pending_after_stop={d}\n", .{ elapsed, slow_history.max_commit_ns.load(.monotonic), runtime.pendingEventCount(task.runtime.routeId()) });
+            std.debug.print("slow-stop drain_ns={d} commits={d} max_commit_ns={d} pending_after_stop={d}\n", .{ elapsed, commits, slow_history.max_commit_ns.load(.monotonic), runtime.pendingEventCount(task.runtime.routeId()) });
         }
         finish(&control, task_id, id, mode) catch |err| {
             const trace = temporary.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(2 * 1024 * 1024)) catch return err;
@@ -458,16 +516,36 @@ fn qualify(mode: []const u8) !void {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"request\""));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
             try std.testing.expect(std.mem.indexOf(u8, trace, "Controlled fixture assertion") != null);
+        } else if (std.mem.eql(u8, mode, "auto-background-timeout")) {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
+            try std.testing.expect(std.mem.indexOf(u8, trace, "BashOutput did not exit within 1000 ms") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
+        if (std.mem.startsWith(u8, mode, "auto-background-")) {
+            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"kind\":\"request\""));
+            try std.testing.expect(std.mem.indexOf(u8, trace, "\"kind\":\"bash-auto-backgrounded\"") != null);
+            const wait_prefix = "{\"kind\":\"bash-background-wait\"";
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, wait_prefix));
+            const wait_start = std.mem.indexOf(u8, trace, wait_prefix) orelse return error.MissingBashOutputWait;
+            const waited = try std.json.parseFromSlice(struct {
+                kind: []const u8,
+                status: []const u8,
+                is_error: bool,
+                returned_on: []const u8,
+                waited_ms: i64,
+            }, std.testing.allocator, std.mem.sliceTo(trace[wait_start..], '\n'), .{});
+            defer waited.deinit();
+            try std.testing.expect(!waited.value.is_error);
+            if (std.mem.eql(u8, mode, "auto-background-timeout")) {
+                try std.testing.expectEqualStrings("running", waited.value.status);
+                try std.testing.expectEqualStrings("deadline", waited.value.returned_on);
+                try std.testing.expect(waited.value.waited_ms >= 900);
+                try std.testing.expect(waited.value.waited_ms <= 20_000);
+            } else try std.testing.expectEqualStrings("exited", waited.value.status);
+        }
         if (std.mem.eql(u8, mode, "managed-interpreter")) {
             const start = std.mem.indexOf(u8, trace, "{\"kind\":\"generation-restart\"") orelse return error.MissingRestartEvidence;
             std.debug.print("{s}\n", .{std.mem.sliceTo(trace[start..], '\n')});
         }
-        if (std.mem.eql(u8, mode, "missing-environment")) {
-            const message = if (builtin.os.tag == .windows) "Office environment missing." else "Office environment missing or unavailable";
-            try std.testing.expect(std.mem.indexOf(u8, trace, message) != null);
-        }
-        if (std.mem.eql(u8, mode, "unreachable-preparation")) try std.testing.expect(std.mem.indexOf(u8, trace, "preparation-cleanup") != null);
         if (std.mem.eql(u8, mode, "consumer-starvation")) {
             const saved = (try history.loadAlloc(std.testing.allocator)).?;
             defer std.testing.allocator.free(saved);
@@ -492,13 +570,15 @@ test "Bash file changes and approvals reach their owning Product Run" {
 }
 
 test "Office canonical Product pipeline tools, legitimate failures, denial and multi-run" {
-    for ([_][]const u8{ "success", "nonzero", "missing-environment", "deny", "multi-run" }) |mode| try qualify(mode);
+    for ([_][]const u8{ "success", "nonzero", "deny", "multi-run" }) |mode| try qualify(mode);
 }
 
-test "Office macOS original preparation errors remain ordinary tool results" {
-    if (builtin.os.tag != .macos) return error.SkipZigTest;
-    try qualify("stale-entry");
-    try qualify("unreachable-preparation");
+test "Office Bash automatic backgrounding waits for the original command to exit" {
+    try qualify("auto-background-slow");
+}
+
+test "Office Bash automatic backgrounding fails when the bounded wait expires" {
+    try qualify("auto-background-timeout");
 }
 
 test "Office canonical Product pipeline retries and closes streaming cancellation" {
@@ -533,6 +613,119 @@ fn awaitPersonalCatalog(control: *control_api.Runtime) !void {
     return error.SkillCatalogTimeout;
 }
 
+fn hasSkill(projection: anytype, name: []const u8) bool {
+    for (projection.skills) |skill| if (std.mem.eql(u8, skill.invocation_name, name)) return true;
+    return false;
+}
+
+// The built-in root ships beside the application, which a user can move or
+// replace while it runs. Losing it leaves only the built-in Skill out of the
+// next query; personal Skills stay, read through canonical Core.
+test "Skill catalog keeps personal Skills when the built-in root disappears after startup" {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    try temporary.dir.createDirPath(std.testing.io, "home/.agents/skills/personal-marker");
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "home/.agents/skills/personal-marker/SKILL.md", .data = "---\nname: personal-marker\ndescription: Personal marker\n---\nMarker.\n" });
+    try temporary.dir.createDirPath(std.testing.io, "builtin/office");
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "builtin/office/SKILL.md", .data = "---\nname: office\ndescription: Built-in marker\n---\nMarker.\n" });
+    const home = try temporary.dir.realPathFileAlloc(std.testing.io, "home", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const builtin_root = try temporary.dir.realPathFileAlloc(std.testing.io, "builtin", std.testing.allocator);
+    defer std.testing.allocator.free(builtin_root);
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const enablement_path: config_file.testing.Directory = try .of(temporary.dir);
+    var enablement: f.product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
+    var configuration = f.productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.builtin_skill_root = builtin_root;
+    configuration.skill_enablement = .{ .file_store = &enablement };
+    var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    try awaitPersonalCatalog(&control);
+    const before = control.skillCatalog();
+    try std.testing.expect(hasSkill(before, "office"));
+    try std.testing.expect(hasSkill(before, "personal-marker"));
+    try temporary.dir.deleteTree(std.testing.io, "builtin");
+    try control.refreshSkillCatalog();
+    try awaitPersonalCatalog(&control);
+    const after = control.skillCatalog();
+    try std.testing.expectEqual(@TypeOf(after.availability).ready, after.availability);
+    try std.testing.expect(!hasSkill(after, "office"));
+    try std.testing.expect(hasSkill(after, "personal-marker"));
+}
+
+const resource_skill = "---\nname: qa-resource-context\ndescription: QA-only marker\n---\n" ++
+    "When explicitly invoked, read the bundled qa-reference.txt, then reply exactly QA_SKILL_OK_7429 followed by its reference marker. Do not modify files or access links.\n";
+
+fn skillControl(
+    runtime: *agent.Runtime,
+    root: []const u8,
+    management: @FieldType(control_api.Configuration, "skill_management"),
+    enablement: *f.product_skill.enablement.FileStore,
+) !control_api.Runtime {
+    var configuration = f.productControlConfiguration();
+    configuration.directories.canonical_user_home = root;
+    configuration.run_clock.now_unix_ms_fn = struct {
+        fn now(_: ?*anyopaque) ?u64 {
+            return 1_800_000_000_000;
+        }
+    }.now;
+    configuration.skill_management = management;
+    configuration.skill_enablement = .{ .file_store = enablement };
+    return control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+}
+
+/// Runs the only Skill of a new Task and expects the marker from its resource.
+fn runResourceSkill(control: *control_api.Runtime, directory: std.Io.Dir, work: []const u8, mode: []const u8) !void {
+    const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(control));
+    const task = control.testTask(task_id).?;
+    const workspace_id = task.durable.workspace_id;
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
+    for (0..5000) |_| {
+        try control.drainAgentEvents();
+        const available = try control.workspaceCatalog(workspace_id);
+        if (available.availability == .ready or available.availability == .degraded) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.SkillCatalogTimeout;
+    const catalog = try control.workspaceCatalog(workspace_id);
+    try std.testing.expectEqual(@as(usize, 1), catalog.skills.len);
+    const input: control_api.TaskRunInput = if (std.mem.eql(u8, mode, "skill-resource-typed")) .{ .skill = .{
+        .skill_id = catalog.skills[0].skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{},
+    } } else .{ .text = "Invoke qa-resource-context, read the bundled qa-reference.txt and return its marker. Do not search outside the Skill." };
+    const id = try f.runPreparedTask(control, task_id, input);
+    for (0..10000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.SkillResourceTimeout;
+    const run = state.findRun(task.durable.runs, id).?;
+    const terminal = state.productTerminalFacts(run).?;
+    try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, run.assistant.list.items, "QA_SKILL_OK_7429 QA028_DIRECTORY_REFERENCE_7429") != null);
+    try std.testing.expect(run.event_stream_finalized);
+    const trace = try directory.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(256 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
+}
+
 // Same canonical runtime, Product executor and local Provider infrastructure;
 // the asset is the issue's relative-only definition, imported through Product.
 test "Skill resource context reads a managed import through tool and typed inputs" {
@@ -548,8 +741,7 @@ test "Skill resource context reads a managed import through tool and typed input
         defer std.testing.allocator.free(stage);
         const work = try std.fs.path.join(std.testing.allocator, &.{ root, "work" });
         defer std.testing.allocator.free(work);
-        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = "---\nname: qa-resource-context\ndescription: QA-only marker\n---\n" ++
-            "When explicitly invoked, read the bundled qa-reference.txt, then reply exactly QA_SKILL_OK_7429 followed by its reference marker. Do not modify files or access links.\n" });
+        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = resource_skill });
         try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/qa-reference.txt", .data = "QA028_DIRECTORY_REFERENCE_7429" });
         var provider = try Provider.start(root, mode);
         defer provider.deinit();
@@ -560,25 +752,13 @@ test "Skill resource context reads a managed import through tool and typed input
         }
         var vault: Vault = .{};
         defer std.crypto.secureZero(u8, &vault.key);
-        var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-        var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-        var configuration = f.productControlConfiguration();
-        configuration.directories.canonical_user_home = root;
-        configuration.run_clock.now_unix_ms_fn = struct {
-            fn now(_: ?*anyopaque) ?u64 {
-                return 1_800_000_000_000;
-            }
-        }.now;
-        configuration.skill_management = .{ .file_store = &store, .staging_root = stage };
-        configuration.skill_enablement = .{ .file_store = &enablement };
-        var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
-            .worker_count = 1,
-            .queue_capacity = 4,
-            .max_tasks = 1,
-            .max_runs_per_task = 2,
-        }, configuration);
+        const store_path: config_file.testing.Directory = try .of(temporary.dir);
+        var store: f.product_skill.management.FileStore = .{ .file = store_path.file(.skill_installations) };
+        const enablement_path: config_file.testing.Directory = try .of(temporary.dir);
+        var enablement: f.product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
+        var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage }, &enablement);
         defer control.deinit();
-        try control.startCustomProviders(root, vault.capability());
+        try control.startCustomProviders(f.models_ports.testing.files(root), vault.capability());
         defer control.stopCustomProviders();
         try configureProvider(&control, provider.endpoint);
         try awaitPersonalCatalog(&control);
@@ -586,39 +766,7 @@ test "Skill resource context reads a managed import through tool and typed input
         try control.preflightSkillImport(preparation.id, preparation.revision, preparation.effect);
         const installed = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
         try awaitPersonalCatalog(&control);
-        const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(&control));
-        const task = control.testTask(task_id).?;
-        const workspace_id = task.durable.workspace_id;
-        _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
-        for (0..5000) |_| {
-            try control.drainAgentEvents();
-            const available = try control.workspaceCatalog(workspace_id);
-            if (available.availability == .ready or available.availability == .degraded) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.SkillCatalogTimeout;
-        const catalog = try control.workspaceCatalog(workspace_id);
-        try std.testing.expectEqual(@as(usize, 1), catalog.skills.len);
-        const input: control_api.TaskRunInput = if (std.mem.eql(u8, mode, "skill-resource-typed")) .{ .skill = .{
-            .skill_id = catalog.skills[0].skill_id,
-            .catalog_revision = catalog.revision,
-            .selection_revision = catalog.selection_revision.?,
-            .argument_values = &.{},
-        } } else .{ .text = "Invoke qa-resource-context, read the bundled qa-reference.txt and return its marker. Do not search outside the Skill." };
-        const id = try f.runPreparedTask(&control, task_id, input);
-        for (0..10000) |_| {
-            try control.drainAgentEvents();
-            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.SkillResourceTimeout;
-        const run = state.findRun(task.durable.runs, id).?;
-        const terminal = state.productTerminalFacts(run).?;
-        try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
-        try std.testing.expect(std.mem.indexOf(u8, run.assistant.list.items, "QA_SKILL_OK_7429 QA028_DIRECTORY_REFERENCE_7429") != null);
-        try std.testing.expect(run.event_stream_finalized);
-        const trace = try temporary.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(256 * 1024));
-        defer std.testing.allocator.free(trace);
-        try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
-        try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
+        try runResourceSkill(&control, temporary.dir, work, mode);
 
         _ = try control.uninstallSkill(installed.install_id);
         try awaitPersonalCatalog(&control);
@@ -650,6 +798,81 @@ test "Skill resource context reads a managed import through tool and typed input
         try std.testing.expectEqual(@as(usize, 0), control.skillCatalog().issues.len);
         try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, ".agents/skills/external-review", .{ .follow_symlinks = false }));
     }
+}
+
+// The record says only which Skills MetaWork installed. The Skills are their
+// files: without it they run as before, listed as Skills put there by hand.
+test "Skill resource context survives a damaged installation record" {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    for ([_][]const u8{ "source", "stage", "work" }) |dir| try temporary.dir.createDir(std.testing.io, dir, .default_dir);
+    const source = try std.fs.path.join(std.testing.allocator, &.{ root, "source" });
+    defer std.testing.allocator.free(source);
+    const stage = try std.fs.path.join(std.testing.allocator, &.{ root, "stage" });
+    defer std.testing.allocator.free(stage);
+    const work = try std.fs.path.join(std.testing.allocator, &.{ root, "work" });
+    defer std.testing.allocator.free(work);
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = resource_skill });
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/qa-reference.txt", .data = "QA028_DIRECTORY_REFERENCE_7429" });
+    const mode = "skill-resource-typed";
+    var provider = try Provider.start(root, mode);
+    defer provider.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var vault: Vault = .{};
+    defer std.crypto.secureZero(u8, &vault.key);
+    const store_path: config_file.testing.Directory = try .of(temporary.dir);
+    var store: f.product_skill.management.FileStore = .{ .file = store_path.file(.skill_installations) };
+    const enablement_path: config_file.testing.Directory = try .of(temporary.dir);
+    var enablement: f.product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
+    {
+        var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage }, &enablement);
+        defer control.deinit();
+        try awaitPersonalCatalog(&control);
+        const preparation = try control.prepareSkillImport(source, .local_directory, .{ .scope = .personal });
+        try control.preflightSkillImport(preparation.id, preparation.revision, preparation.effect);
+        _ = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
+        try awaitPersonalCatalog(&control);
+        var storage: [8192]u8 = undefined;
+        const view = try control.readSkillScope(.management, .personal, &storage);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"sourceKind\":\"local_directory\"") != null);
+    }
+
+    const damaged = "{ not a record";
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = config_file.Config.skill_installations.fileName(), .data = damaged });
+    var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage, .restored_bytes = damaged }, &enablement);
+    defer control.deinit();
+    try control.startCustomProviders(f.models_ports.testing.files(root), vault.capability());
+    defer control.stopCustomProviders();
+    try configureProvider(&control, provider.endpoint);
+    try awaitPersonalCatalog(&control);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, config_file.Config.skill_installations.fileName(), .{}));
+
+    var storage: [8192]u8 = undefined;
+    const view = try control.readSkillScope(.management, .personal, &storage);
+    for ([_][]const u8{
+        "\"installId\":null,\"sourceKind\":\"external\"",
+        "\"managementState\":\"externally_managed\"",
+        "\"canExport\":false,\"canReimport\":false,\"canUninstall\":true",
+        "\"enabled\":true",
+    }) |fact| {
+        errdefer std.debug.print("missing {s} in {s}\n", .{ fact, view });
+        try std.testing.expect(std.mem.indexOf(u8, view, fact) != null);
+    }
+    try runResourceSkill(&control, temporary.dir, work, mode);
+    // Importing it again offers to replace those files, which records it again.
+    const again = try control.prepareSkillImport(source, .local_directory, .{ .scope = .personal });
+    try std.testing.expect(again.effect == .replace_directory);
+    try control.preflightSkillImport(again.id, again.revision, again.effect);
+    _ = try control.commitSkillImport(again.id, again.revision, again.effect);
+    try awaitPersonalCatalog(&control);
+    const managed = try control.readSkillScope(.management, .personal, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, managed, "\"canExport\":true,\"canReimport\":true,\"canUninstall\":true") != null);
 }
 
 test "canonical saturated stream and slow history return to the main loop for Stop" {

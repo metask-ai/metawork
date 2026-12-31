@@ -7,6 +7,8 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
+import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
+
 // The Settings page as the App opens it (app/settings/Settings.tsx): each
 // feature's section with the wiring it took over from the App, under a
 // HostProvider whose connection never talks to a Host. The views themselves
@@ -63,6 +65,9 @@ const { useGlobalInstructions } = await vite.ssrLoadModule(
 const { GlobalInstructionsSettings } = await vite.ssrLoadModule(
   "/src/features/instructions/GlobalInstructionsSettings.tsx",
 );
+const { TaskListProvider, useTaskList } = await vite.ssrLoadModule(
+  "/src/features/tasks/hooks/task-list.ts",
+);
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
@@ -80,6 +85,9 @@ const { snapshotWriter } = await vite.ssrLoadModule(
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+const { newTasksNotSharedReasons } = await vite.ssrLoadModule(
+  "/src/contracts/contracts.ts",
+);
 
 const fixture = JSON.parse(
   readFileSync(
@@ -109,6 +117,28 @@ const text = (id, values) => translate("en-US", id, values);
 /** Whether `words` show anywhere on the page. */
 const shown = (words) => document.body.textContent.includes(words);
 
+/** What the Host says of the shared folder, the one of its sayings that is
+ * `wanted`, as the decoder of the real connection reads it. */
+function toldByHost(wanted) {
+  const read = (name) =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          `../frontend/src/contracts/__fixtures__/${name}.fixture`,
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+  const view = read("product-view");
+  Object.assign(view.context, read("shared-folder").find(wanted));
+  const { newTasksShared, newTasksNotShared } = decodeAppSnapshot(view);
+  return {
+    ...(newTasksShared && { newTasksShared }),
+    ...(newTasksNotShared && { newTasksNotShared }),
+  };
+}
+
 function deferred() {
   let resolve;
   let reject;
@@ -119,8 +149,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-/** The command bar, wired to the feedback store as app/provider.tsx does. */
-const commandBar = {
+/** The feedback port, wired to the feedback store as app/provider.tsx does. */
+const feedbackPort = {
   begin(source, audience) {
     const token = feedbackWriter.begin(source, audience);
     return (status, securityEpoch) =>
@@ -130,7 +160,6 @@ const commandBar = {
 
 const modelRequests = [
   "refreshCatalog",
-  "resetStore",
   "createCustomProvider",
   "createBuiltinProvider",
   "removeCustomModel",
@@ -145,6 +174,8 @@ const accountRequests = [
   "retryRefresh",
   "refreshSummary",
   "openRecharge",
+  "openAccountPage",
+  "openMembership",
   "logout",
 ];
 
@@ -202,7 +233,7 @@ function hostHarness(ctx) {
           t: (id, values) => translate("en-US", id, values),
         },
       },
-      createElement(HostProvider, { client, feedback: commandBar }, children),
+      createElement(HostProvider, { client, feedback: feedbackPort }, children),
     );
   const raise = (name, ...values) =>
     act(() => connections.at(-1).callbacks[name](...values));
@@ -277,43 +308,43 @@ function snapshotWith(patch = {}) {
 
 /**
  * The App's part: the one instance of the account's and the models'
- * commands, the T4 row and the archive's state, handed to the Settings
- * page as App.tsx hands them. `held.models` is the models' instance, for a
- * command another view starts.
+ * commands and the T4 row, handed to the Settings page as App.tsx hands
+ * them, and the Task list's, provided above the page as App.tsx provides
+ * it. `held.models` is the models' instance, for a command another view
+ * starts; `held.onShareNewTasks` and `held.settingsReadFailed` stand in for
+ * the App's.
  */
 function AppSettings({ snapshot, held = {} }) {
-  const account = useAccountCommands(feedbackWriter.update);
-  const modelConfiguration = useModelConfiguration(feedbackWriter);
-  held.models = modelConfiguration;
-  return createElement(Settings, {
-    snapshot,
-    focusTarget: "title",
-    onBack() {},
-    legacyImport: null,
-    automaticErrorReports: { enabled: false, set() {} },
-    account,
-    modelConfiguration,
-    updateControls: {
-      disabled: false,
-      generation: "1",
-      check: async () => false,
-      download: async () => false,
-      install: async () => false,
-      cancel: async () => false,
-      restart: async () => false,
-      website: async () => false,
-    },
-    webLink: { failedLabel: "Could not open", onOpen: async () => false },
-    onOpenExternalLink: async () => false,
-    archive: {
-      query: "",
-      pending: {},
-      errors: {},
-      onQuery() {},
-      onRestore() {},
-      onDelete() {},
-    },
+  const account = useAccountCommands(feedbackWriter);
+  const modelConfiguration = useModelConfiguration(feedbackWriter, {
+    current: "1",
   });
+  held.models = modelConfiguration;
+  const taskList = useTaskList({
+    snapshot,
+    snapshotLoaded: true,
+    feedback: feedbackWriter,
+    generationNow: { current: "1" },
+    openTask() {},
+  });
+  return createElement(
+    TaskListProvider,
+    { value: taskList },
+    createElement(Settings, {
+      snapshot,
+      focusTarget: "title",
+      onBack() {},
+      legacyImport: null,
+      automaticErrorReports: { enabled: false, set() {} },
+      settingsReadFailed: held.settingsReadFailed ?? false,
+      onShareNewTasks: held.onShareNewTasks ?? (async () => true),
+      account,
+      modelConfiguration,
+      updates: { status: null, pending: null, refused: null, act() {} },
+      webLink: { failedLabel: "Could not open", onOpen: async () => false },
+      onOpenExternalLink: async () => false,
+    }),
+  );
 }
 
 async function renderSettings(ctx, patch, held) {
@@ -417,7 +448,7 @@ test("an automatic workspace root command is not sent while the session is unava
   assert.equal(host.refreshes.length, 0);
 });
 
-// D9: the row's command, its failure and an answer it waits for belong to
+// The row's command, its failure and an answer it waits for belong to
 // the connection generation it was asked in.
 
 async function newGeneration(app) {
@@ -519,6 +550,147 @@ test("an automatic workspace root command stays in flight while another section 
     }).disabled,
     false,
   );
+});
+
+test("the General section says in one row whether new Tasks are shared, where, or why not, and nothing when the Host does not", async (ctx) => {
+  const title = text("settings.share_new_tasks.title");
+  const elsewhere = text("settings.new_tasks_not_shared.title");
+  const unusable = text("settings.shared_folder.unusable");
+  /** The one row, and whether its switch is on. */
+  const row = () => {
+    const element = screen.getByText(title).closest(".settings-row");
+    const toggle = within(element).getByRole("switch", { name: title });
+    return { element, on: toggle.getAttribute("aria-checked") === "true" };
+  };
+  const states = () =>
+    [elsewhere, unusable].filter((words) => screen.queryByText(words) !== null);
+  const app = await renderSettings(ctx);
+  assert.equal(screen.queryByText(title), null);
+  app.rerender(toldByHost(({ newTasksShared }) => newTasksShared?.path));
+  assert.equal(row().on, true);
+  assert.deepEqual(states(), []);
+  const told = within(row().element);
+  told.getByText("/home/u/.metask/sessions");
+  told.getByText(text("settings.shared_folder.summary"));
+  told.getByText(text("settings.shared_folder.keys"));
+  // What is started in MetaCodes is not in MetaWork yet, and it is said.
+  told.getByText(text("settings.shared_folder.help"));
+  assert.match(
+    text("settings.shared_folder.help"),
+    /start in MetaCodes do not show/,
+  );
+  // Without a path to show the rest is told all the same.
+  app.rerender(
+    toldByHost(({ newTasksShared }) => newTasksShared?.path === null),
+  );
+  assert.equal(row().element.querySelector("code"), null);
+  const place = "/home/u/.metask/sessions";
+  for (const reason of newTasksNotSharedReasons) {
+    // As the Host writes it and the connection reads it.
+    const told = toldByHost(
+      ({ newTasksNotShared }) =>
+        newTasksNotShared?.reason === reason && newTasksNotShared.path !== null,
+    );
+    app.rerender(told);
+    const off = reason === "turned_off";
+    assert.equal(row().on, !off);
+    assert.deepEqual(
+      states(),
+      off ? [] : [reason.startsWith("metacodes_") ? elsewhere : unusable],
+    );
+    const said = within(row().element);
+    said.getByText(text(`settings.new_tasks_not_shared.${reason}`));
+    said.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
+    assert.equal(shown(text("settings.shared_folder.keys")), false);
+    said.getByText(place);
+    assert.equal(said.queryByRole("button"), null);
+  }
+  // Nobody knows yet whether it can be used, and a folder on a share never is:
+  // nothing is promised of the next Tasks.
+  for (const reason of ["confirming", "unconfirmed"])
+    for (const [locale, promise] of [
+      ["en-US", /are shared\b/],
+      ["zh-CN", /会共享/],
+    ])
+      assert.doesNotMatch(
+        translate(locale, `settings.new_tasks_not_shared.${reason}_help`),
+        promise,
+      );
+  // Turned off, the Tasks shared already are said to stay so.
+  assert.match(
+    text("settings.new_tasks_not_shared.turned_off"),
+    /shared already stay shared/,
+  );
+  // With the folder out of use there is no place to name, and none is promised.
+  app.rerender({ newTasksNotShared: { reason: "turned_off", path: null } });
+  assert.equal(row().on, false);
+  const unplaced = within(row().element);
+  unplaced.getByText(text("settings.new_tasks_not_shared.turned_off_unplaced"));
+  unplaced.getByText(text("settings.new_tasks_not_shared.turned_off_help"));
+  assert.equal(shown(text("settings.new_tasks_not_shared.turned_off")), false);
+  for (const locale of ["en-US", "zh-CN"])
+    assert.doesNotMatch(
+      translate(locale, "settings.new_tasks_not_shared.turned_off_unplaced"),
+      /[:：]$/,
+    );
+  app.rerender({
+    newTasksNotShared: { reason: "metacodes_fell_back", path: null },
+  });
+  assert.equal(row().element.querySelector("code"), null);
+  app.rerender({});
+  assert.equal(screen.queryByText(title), null);
+});
+
+test("whether new Tasks are shared is the Host's to record, and the row says so when it could not", async (ctx) => {
+  const toggle = () =>
+    screen.getByRole("switch", {
+      name: text("settings.share_new_tasks.title"),
+    });
+  const failure = text("settings.share_new_tasks.not_saved");
+  const disabled = () => toggle().getAttribute("aria-disabled") === "true";
+  const newTasksShared = { path: "/home/u/.metask/sessions" };
+  const asked = [];
+  const held = {
+    onShareNewTasks: (share) => {
+      const reply = deferred();
+      asked.push({ share, reply });
+      return reply.promise;
+    },
+  };
+  const app = await renderSettings(ctx, { newTasksShared }, held);
+  fireEvent.click(toggle());
+  assert.deepEqual(
+    asked.map(({ share }) => share),
+    [false],
+  );
+  // It shows what the Host has, not what was asked for, and takes no second
+  // change meanwhile.
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  assert.equal(disabled(), true);
+  await act(async () => asked[0].reply.resolve(false));
+  assert.equal(shown(failure), true);
+  assert.equal(disabled(), false);
+
+  fireEvent.click(toggle());
+  assert.equal(shown(failure), false);
+  await act(async () => asked[1].reply.reject(new Error("gone")));
+  assert.equal(shown(failure), true);
+
+  fireEvent.click(toggle());
+  await act(async () => asked[2].reply.resolve(true));
+  app.rerender({
+    newTasksNotShared: { reason: "turned_off", path: newTasksShared.path },
+  });
+  assert.equal(shown(failure), false);
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  fireEvent.click(toggle());
+  assert.equal(asked[3].share, true);
+  await act(async () => asked[3].reply.resolve(true));
+
+  // Nothing can be recorded in settings the Host could not read.
+  held.settingsReadFailed = true;
+  app.rerender({ newTasksShared });
+  assert.equal(disabled(), true);
 });
 
 test("the Instructions section reads and saves the global instructions through the Host", async (ctx) => {
@@ -801,21 +973,6 @@ test("the Instructions editor waits while the session is unavailable", async (ct
   assert.equal(editor().disabled, true);
 });
 
-test("a reset of the stored model configuration expects the revision the snapshot shows", async (ctx) => {
-  const app = await renderSettings(ctx, {
-    models: { ...fixture.models, persistenceHealth: "recovery_required" },
-  });
-  openSection("settings.models");
-  fireEvent.click(
-    screen.getByRole("button", { name: text("settings.models_reset_action") }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: text("settings.models_reset_confirm") }),
-  );
-  await act(async () => {});
-  assert.deepEqual(app.named("models.resetStore")[0].values, ["41"]);
-});
-
 test("the Models section waits while a configuration command another view started is in flight", async (ctx) => {
   const held = {};
   const app = await renderSettings(ctx, {}, held);
@@ -863,6 +1020,7 @@ test("the user-added models form belongs to its generation: a new one closes wha
   await waitFor(() => assert.equal(open(), false));
 });
 
+/** The result of a sign-out of the person's, as the account settles it. */
 function writeAccountFeedback(key, id, details = {}) {
   feedbackWriter.update((current) =>
     observeFeedback(
@@ -874,12 +1032,16 @@ function writeAccountFeedback(key, id, details = {}) {
   );
 }
 
-test("the Account section shows the account's own feedback until dismissed, then focuses its heading", async (ctx) => {
+test("the Account section shows the result of an operation asked for here until dismissed, then focuses its heading", async (ctx) => {
   await renderSettings(ctx);
   await act(async () => {
-    writeAccountFeedback("account:result", "account.feedback.unknown", {
-      diagnostic: "account trace",
-    });
+    writeAccountFeedback(
+      "account:logout",
+      "account.feedback.credential_delete",
+      {
+        diagnostic: "account trace",
+      },
+    );
     feedbackWriter.update((current) =>
       observeFeedback(
         current,
@@ -895,7 +1057,7 @@ test("the Account section shows the account's own feedback until dismissed, then
   });
   openSection("settings.account");
   const section = document.getElementById("settings-account");
-  const title = text("account.feedback.unknown");
+  const title = text("account.feedback.credential_delete");
   assert.equal(section.textContent.includes(title), true);
   assert.equal(
     section.textContent.includes(text("model_setup.catalog_failed")),
@@ -918,10 +1080,13 @@ test("the Account section shows the account's own feedback until dismissed, then
   await waitFor(() => assert.equal(document.activeElement === heading, true));
 });
 
-test("the Account section shows no diagnostics when the account's feedback has none", async (ctx) => {
+test("the Account section shows no diagnostics when the account's results have none", async (ctx) => {
   await renderSettings(ctx);
   await act(async () => {
-    writeAccountFeedback("account:result", "account.feedback.unknown");
+    writeAccountFeedback(
+      "account:logout",
+      "account.feedback.credential_delete",
+    );
     feedbackWriter.update((current) =>
       observeFeedback(
         current,
@@ -938,7 +1103,7 @@ test("the Account section shows no diagnostics when the account's feedback has n
   openSection("settings.account");
   const section = document.getElementById("settings-account");
   assert.equal(
-    section.textContent.includes(text("account.feedback.unknown")),
+    section.textContent.includes(text("account.feedback.credential_delete")),
     true,
   );
   assert.equal(
@@ -1000,7 +1165,7 @@ test("the Account section's cancel waits for a cancellation in flight", async (c
   assert.equal(cancel().disabled, true);
 });
 
-test("an archived task shows the diagnostics of its own local feedback only", async (ctx) => {
+test("an archived task shows the diagnostics of its own feedback only", async (ctx) => {
   await renderSettings(ctx, {
     taskIndex: [archivedTask("t1", "Report"), archivedTask("t2", "Draft")],
   });
@@ -1013,17 +1178,13 @@ test("an archived task shows the diagnostics of its own local feedback only", as
         { diagnostic: "disk full" },
       ),
     );
-    feedbackWriter.update((current) =>
-      observeFeedback(
-        current,
-        "task:t2",
-        "result",
-        attentionStatus(
-          "permission.change.not_confirmed",
-          { scope: "task", taskId: "t2" },
-          { diagnostic: "not ours" },
-        ),
-      ),
+    // Another Task's result, with nothing to diagnose.
+    feedbackWriter.observeLocal(
+      "task:t2",
+      attentionStatus("permission.change.not_confirmed", {
+        scope: "task",
+        taskId: "t2",
+      }),
     );
   });
   openSection("settings.archived_tasks");

@@ -1,4 +1,5 @@
 import type {
+  AccountErrorCode,
   AccountView,
   ModelsView,
   NewTaskAdmissionView,
@@ -42,6 +43,7 @@ export type ModelSetupReason =
   | "account_suspended"
   | "catalog_failed"
   | "model_unavailable"
+  | "model_locked"
   | "choose"
   | "provider_unavailable"
   | "schedule_unavailable"
@@ -57,12 +59,14 @@ export type ModelSetupNotice = {
 
 /**
  * A note that never holds a choice back: while the Models store cannot be
- * read, Custom models wait for it and every other source works on.
+ * trusted, Custom models wait for the next start and every other source
+ * works on.
  */
 export function customModelsUnavailableNotice(
   models: ModelsView,
 ): ModelSetupNotice | null {
-  return models.persistenceHealth === "recovery_required"
+  return models.persistenceHealth === "read_failed" ||
+    models.persistenceHealth === "outcome_unknown"
     ? { reason: "custom_models_unavailable", action: "models" }
     : null;
 }
@@ -85,6 +89,7 @@ export function modelSetupNotice({
   admission,
   selected,
   valid,
+  locked = false,
   hasReadyModels,
   customProvidersAvailable,
   schedulesAvailable,
@@ -94,6 +99,8 @@ export function modelSetupNotice({
   admission: NewTaskAdmissionView;
   selected: ModelRef | null;
   valid: boolean;
+  /** The selected model is in the catalog, above the account's VIP level. */
+  locked?: boolean;
   hasReadyModels: boolean;
   customProvidersAvailable: boolean;
   schedulesAvailable: boolean;
@@ -166,7 +173,7 @@ export function modelSetupNotice({
         action: customProvidersAvailable ? "models" : null,
       };
     return {
-      reason: "model_unavailable",
+      reason: locked ? "model_locked" : "model_unavailable",
       action: hasReadyModels ? "choose_model" : "models",
     };
   }
@@ -183,4 +190,79 @@ export function modelSetupNotice({
   if (account.state === "authenticated")
     return { reason: "no_models", action: "refresh" };
   return { reason: "required", action: "start" };
+}
+
+/**
+ * Why the account is signed out, as the Host says it: the person's own
+ * sign-in that failed (the attempt its receipt named), or a sign-in the Host
+ * ended on its own (an expired login, a saved one it could not read). A
+ * background renewal that failed while signed in never shows here: the Host
+ * records no attempt for it and keeps the account signed in. Null when
+ * signed out for no reason, after a cancelled sign-in, or after a sign-out
+ * whose own result is the Account settings' to show.
+ */
+export type SignInFailure = {
+  /** The person's own sign-in, by the attempt the Host recorded for it. */
+  own: boolean;
+  /** Why, as the Host's code; null when the Host gave none. */
+  code: AccountErrorCode | null;
+  /** The attempt the person's own sign-in was; null for the Host's. */
+  attemptId: string | null;
+};
+
+function signInReasonCode(code: AccountErrorCode): AccountErrorCode | null {
+  if (
+    code === "none" ||
+    code === "user_cancelled" ||
+    code === "credential_store_delete_failed" ||
+    code === "credential_store_delete_locked" ||
+    code === "credential_store_delete_denied"
+  )
+    return null;
+  return code;
+}
+
+export function signInFailure(account: AccountView): SignInFailure | null {
+  if (account.state !== "signed_out") return null;
+  const attempt = account.attempt;
+  if (attempt?.action === "begin_login" && attempt.outcome === "failed")
+    return {
+      own: true,
+      code: signInReasonCode(attempt.errorCode),
+      attemptId: attempt.id,
+    };
+  const code = signInReasonCode(account.errorCode);
+  return code === null ? null : { own: false, code, attemptId: null };
+}
+
+/**
+ * The sign-in notice in the notice area under the input. It takes the place
+ * of the model setup's own sign-in and authorizing notices while a Metask
+ * model needs the account, and then says why the last sign-in did not go
+ * through. With no Metask model needed (the person uses a model of their
+ * own), it shows only after the person's own sign-in failed, and the person
+ * can dismiss it: `dismissible` names that attempt, and a dismissed one
+ * (`dismissedAttempt`, held by the Renderer session) shows nothing more.
+ */
+export type SignInBanner =
+  | { kind: "authorizing"; cancel: boolean }
+  | {
+      kind: "signed_out";
+      failure: SignInFailure | null;
+      dismissible: string | null;
+    };
+
+export function signInBanner(
+  account: AccountView,
+  notice: ModelSetupNotice | null,
+  dismissedAttempt: string | null,
+): SignInBanner | null {
+  if (notice?.reason === "authorizing")
+    return { kind: "authorizing", cancel: notice.action === "cancel" };
+  const failure = signInFailure(account);
+  if (notice?.reason === "sign_in")
+    return { kind: "signed_out", failure, dismissible: null };
+  if (failure?.own && failure.attemptId !== dismissedAttempt)
+    return { kind: "signed_out", failure, dismissible: failure.attemptId };
+  return null;
 }

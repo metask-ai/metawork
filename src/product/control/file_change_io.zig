@@ -58,6 +58,7 @@ pub const ReadCompletion = struct {
     completion_id: u64,
     identity: store.Identity,
     state: ReadState,
+    err: ?anyerror = null,
     /// Mutable lane-owned read buffer. The main-thread consumer may scrub it
     /// in place before the synchronous sink call; `release` then secure-zeros
     /// and frees it.
@@ -96,6 +97,9 @@ const Job = struct {
             complete: bool,
             redacted: bool,
             state: ReadState = .failed,
+            /// What the store returned for a `corrupt` or `failed` read.
+            /// A cancelled read publishes `failed` with none.
+            err: ?anyerror = null,
             content: []u8 = &.{},
         },
     },
@@ -123,6 +127,7 @@ const Job = struct {
                         error.BlobMismatch, error.InvalidIdentity, error.UnsupportedContent => .corrupt,
                         else => .failed,
                     };
+                    read.err = err;
                     self.lane.publish(self);
                     return;
                 };
@@ -150,6 +155,7 @@ const Job = struct {
                 .completion_id = read.completion_id,
                 .identity = read.identity,
                 .state = read.state,
+                .err = read.err,
                 .content = read.content,
                 .complete = read.complete,
                 .redacted = read.redacted,

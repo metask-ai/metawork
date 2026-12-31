@@ -7,6 +7,8 @@ const automation_api = @import("metawork_automation");
 const logging = @import("app_logging");
 const app_window = @import("window.zig");
 const output_file = @import("app_output_file");
+const web_site = @import("web_site.zig");
+const web_pages = @import("web_pages.zig");
 
 pub const TrayCommandResult = enum {
     handled,
@@ -18,6 +20,12 @@ pub const unattended_wait_timer_id: u64 = 0x4d57_5541_5741_4954;
 pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 pub const history_readback_timer_id: u64 = 0x4d57_4853_5452_4442;
+pub const turn_start_timer_id: u64 = 0x4d57_5452_4e53_5441;
+pub const shared_watch_timer_id: u64 = 0x4d57_5348_5754_4348;
+pub const media_fetch_timer_id: u64 = 0x4d57_4d45_4449_4146;
+pub const workspace_check_timer_id: u64 = 0x4d57_5753_4348_4b54;
+pub const close_retry_timer_id: u64 = 0x4d57_434c_5352_5459;
+pub const shared_session_timer_id: u64 = 0x4d57_5348_5253_4e54;
 
 // The Windows host takes its lifetime lock in wake(), and WebView2 handlers
 // hold that lock across synchronous Bridge callbacks. A worker that wakes
@@ -76,8 +84,16 @@ pub const Adapter = struct {
     trace_product_delivery: bool = false,
     native_runtime: ?*native_sdk.Runtime = null,
     platform_services: ?native_sdk.platform.PlatformServices = null,
+    /// Serves the HTML files that open as local web sites, and the PDF files
+    /// the Task panel shows.
+    web_sites: ?*web_site.Sites = null,
+    /// The Task panel's web pages, which show them.
+    web_pages: ?*web_pages.Pages = null,
     required_wake: ?RequiredWake = null,
     window: app_window.State = .{},
+    /// The display language the Renderer reported last. The Host's own text
+    /// shown while the Renderer is gone, the recovery dialog, follows it.
+    display_language: ?bridge_api.notification_text.Locale = null,
 
     pub fn init(io: std.Io, main_thread_id: std.Thread.Id) Adapter {
         return .{ .io = io, .main_thread_id = main_thread_id };
@@ -195,13 +211,14 @@ pub const Adapter = struct {
 
     /// The list says which types may be opened; this adds what the platform
     /// can hand them to.
-    fn fileOpenKind(context: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
+    fn fileOpenKind(context: *anyopaque, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         const self: *Adapter = @ptrCast(@alignCast(context));
-        const services_value = self.platform_services orelse return openKindOn(builtin.os.tag, .{}, relative);
+        const services_value = self.platform_services orelse return openKindOn(builtin.os.tag, .{}, root, relative);
         return openKindOn(builtin.os.tag, .{
             .default_app = services_value.open_external_url_fn != null,
             .browser = services_value.default_app_fn != null and services_value.open_path_fn != null,
-        }, relative);
+            .site = services_value.open_external_url_fn != null and self.web_sites != null,
+        }, root, relative);
     }
 
     /// What the platform can hand an opened file to.
@@ -210,26 +227,42 @@ pub const Adapter = struct {
         default_app: bool = false,
         /// The application the system opens https URLs with, named explicitly.
         browser: bool = false,
+        /// The local web site server, and the system's opener for its URL.
+        site: bool = false,
     };
 
     /// The list holds because the extension alone decides what opens a file.
     /// On macOS an extended attribute or a Finder alias can name another
     /// application, so nothing is handed to the default one there until that
     /// is verified. HTML names the application it goes to: the default
-    /// browser, whatever opens `.html` files.
-    fn openKindOn(os: std.Target.Os.Tag, openers: Openers, relative: []const u8) ?control_ports.FileOpenKind {
+    /// browser, whatever opens `.html` files. HTML goes there as a local web
+    /// site, so it needs that server and an opener for its URL; only from
+    /// the root of a directory the user chose does it go as a file.
+    fn openKindOn(os: std.Target.Os.Tag, openers: Openers, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         return switch (output_file.openKind(relative) orelse return null) {
-            .browser => if (openers.browser) .browser else null,
+            .browser => if (if (opensAsSite(root, relative)) openers.site else openers.browser) .browser else null,
             .office, .app => if (os == .windows and openers.default_app) .default_app else null,
         };
+    }
+
+    /// Whether the default browser gets an HTML file from the local site of
+    /// its folder. That site is the one a page of the Task panel shows the
+    /// file from. In the root of a directory the user chose there is none
+    /// but the file's own, and the browser opens the file itself.
+    fn opensAsSite(root: control_ports.RootKind, relative: []const u8) bool {
+        return root == .own or std.mem.indexOfScalar(u8, relative, '/') != null;
     }
 
     const FileEffect = struct {
         adapter: *Adapter,
         kind: control_ports.FileEffect,
         root: []u8,
+        root_kind: control_ports.RootKind,
         relative: []u8,
         proof: ?output_file.Proof = null,
+        /// The site the file opens from, once its server is ready; it serves
+        /// nothing until `perform` activates it. A page takes it over.
+        site: ?web_site.Prepared = null,
 
         fn request(self: *const FileEffect) output_file.Request {
             return .{ .workspace_root = self.root, .relative_path = self.relative, .main_thread_id = self.adapter.main_thread_id };
@@ -239,8 +272,20 @@ pub const Adapter = struct {
             const self: *FileEffect = @ptrCast(@alignCast(context));
             self.proof = switch (self.kind) {
                 .locate, .reveal, .copy_path => try output_file.locate(self.adapter.io, self.request(), cancelled),
-                .open => try output_file.inspectOpen(self.adapter.io, self.request(), cancelled),
+                .open, .page => try output_file.inspectOpen(self.adapter.io, self.request(), cancelled),
             };
+            // A page cannot open a file, so it always takes a site.
+            const from_site = switch (self.kind) {
+                .open => output_file.openKind(self.relative) == .browser and opensAsSite(self.root_kind, self.relative),
+                .page => true,
+                .locate, .reveal, .copy_path => false,
+            };
+            if (!from_site) return;
+            const sites = self.adapter.web_sites orelse return error.UnsupportedService;
+            self.site = if (output_file.openKind(self.relative) == .browser)
+                try sites.prepare(self.root, self.root_kind, self.relative, cancelled)
+            else
+                try sites.prepareAlone(self.root, self.relative, cancelled);
         }
 
         fn perform(context: *anyopaque) !void {
@@ -252,7 +297,20 @@ pub const Adapter = struct {
                 .reveal => try self.reveal(),
                 .copy_path => try self.copyPath(),
                 .open => try self.open(proof),
+                .page => |page| try self.showIn(page, proof),
             }
+        }
+
+        /// Opens the file in a page of the Task panel, from its site. No
+        /// address leaves Application.
+        fn showIn(self: *FileEffect, page: control_ports.FilePage, proof: output_file.Proof) !void {
+            try output_file.revalidateName(self.adapter.io, self.request(), proof);
+            const sites = self.adapter.web_sites orelse return error.RuntimeUnavailable;
+            const pages = self.adapter.web_pages orelse return error.RuntimeUnavailable;
+            const site = if (self.site) |*prepared| prepared else return error.RestrictedOutput;
+            _ = try sites.activate(site);
+            pages.openFile(page.id, page.bounds, site, self.relative) catch return error.FileOpenFailed;
+            self.site = null;
         }
 
         fn reveal(self: *FileEffect) !void {
@@ -297,8 +355,8 @@ pub const Adapter = struct {
             // Whether there is anything to hand it to is settled by the kind, so
             // any error after that says the system did not take it: the system
             // platforms report that as `UnsupportedService`.
-            switch (fileOpenKind(self.adapter, self.relative) orelse return error.UnsupportedService) {
-                .browser => {
+            switch (fileOpenKind(self.adapter, self.root_kind, self.relative) orelse return error.UnsupportedService) {
+                .browser => if (opensAsSite(self.root_kind, self.relative)) try self.openSite() else {
                     const runtime = self.adapter.native_runtime orelse return error.RuntimeUnavailable;
                     const path = try nativePath(allocator, style, absolute);
                     defer allocator.free(path);
@@ -315,9 +373,22 @@ pub const Adapter = struct {
             }
         }
 
+        /// The only hand-off of an HTML file that opens as a site: the site
+        /// starts serving, and the system opens the URL the site owner built
+        /// for it, `http://127.0.0.1:<port>/<name>`, in the default browser.
+        fn openSite(self: *FileEffect) !void {
+            const sites = self.adapter.web_sites orelse return error.RuntimeUnavailable;
+            const site = if (self.site) |*prepared| prepared else return error.RestrictedOutput;
+            const url = sites.activate(site) catch return error.FileOpenFailed;
+            const services_value = self.adapter.platform_services orelse return error.RuntimeUnavailable;
+            services_value.openExternalUrl(url) catch return error.FileOpenFailed;
+        }
+
         fn release(context: *anyopaque) void {
             const self: *FileEffect = @ptrCast(@alignCast(context));
             std.debug.assert(std.Thread.getCurrentId() == self.adapter.main_thread_id);
+            // A site this open bound and never handed over stops.
+            if (self.site) |*site| if (self.adapter.web_sites) |sites| sites.release(site);
             const allocator = std.heap.c_allocator;
             allocator.free(self.root);
             allocator.free(self.relative);
@@ -325,18 +396,25 @@ pub const Adapter = struct {
         }
     };
 
-    fn prepareFileEffect(context: *anyopaque, root: []const u8, relative: []const u8, kind: control_ports.FileEffect) !control_ports.OwnedFileEffect {
+    fn prepareFileEffect(context: *anyopaque, root: []const u8, root_kind: control_ports.RootKind, relative: []const u8, kind: control_ports.FileEffect) !control_ports.OwnedFileEffect {
         const self: *Adapter = @ptrCast(@alignCast(context));
         if (std.Thread.getCurrentId() != self.main_thread_id) return error.InvalidThread;
         if (!std.fs.path.isAbsolute(root)) return error.InvalidWorkspaceRoot;
         try output_file.validateTargetPath(relative);
-        if (kind == .open and fileOpenKind(self, relative) == null) return error.UnsupportedService;
+        switch (kind) {
+            .open => if (fileOpenKind(self, root_kind, relative) == null) return error.UnsupportedService,
+            .page => {
+                if (!output_file.shownInPage(relative)) return error.RestrictedOutput;
+                if (self.web_sites == null or self.web_pages == null) return error.UnsupportedService;
+            },
+            .locate, .reveal, .copy_path => {},
+        }
         const allocator = std.heap.c_allocator;
         const job = try allocator.create(FileEffect);
         errdefer allocator.destroy(job);
         const root_copy = try allocator.dupe(u8, root);
         errdefer allocator.free(root_copy);
-        job.* = .{ .adapter = self, .kind = kind, .root = root_copy, .relative = try allocator.dupe(u8, relative) };
+        job.* = .{ .adapter = self, .kind = kind, .root = root_copy, .root_kind = root_kind, .relative = try allocator.dupe(u8, relative) };
         return .{ .context = job, .inspect_fn = FileEffect.inspect, .perform_fn = FileEffect.perform, .release_fn = FileEffect.release };
     }
 
@@ -427,6 +505,13 @@ pub const Adapter = struct {
     pub fn notifyAgentEvents(context: ?*anyopaque) bool {
         const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
         return self.requestRequiredWake();
+    }
+
+    /// A local web site's own threads: a wake they lose at exit tells nobody
+    /// anything any more.
+    pub fn notifySites(context: *anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context));
+        _ = self.requestRequiredWake();
     }
 
     pub fn notifyRequired(context: *anyopaque) void {
@@ -520,10 +605,95 @@ pub const Adapter = struct {
         return true;
     }
 
+    /// Arms the timer behind watching shared conversations, `delay_ms` from
+    /// now; Product Control picks the pace.
+    pub fn armSharedWatchTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(shared_watch_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelSharedWatchTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(shared_watch_timer_id) catch {};
+    }
+
+    /// Arms the next look at what ended Runs were not given.
+    pub fn armMediaFetchTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(media_fetch_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelMediaFetchTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(media_fetch_timer_id) catch {};
+    }
+
+    /// Arms the end of the wait for the directories chosen in earlier launches.
+    pub fn armWorkspaceCheckTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(workspace_check_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelWorkspaceCheckTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(workspace_check_timer_id) catch {};
+    }
+
+    /// Arms the look at the shared Sessions, `delay_ms` from now.
+    pub fn armSharedSessionTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch
+            return false;
+        (self.native_runtime orelse return false).startTimer(
+            shared_session_timer_id,
+            delay_ns,
+            false,
+        ) catch return false;
+        return true;
+    }
+
+    pub fn cancelSharedSessionTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime|
+            runtime.cancelTimer(shared_session_timer_id) catch {};
+    }
+
+    /// Arms the timer that starts again a Session close whose thread the
+    /// system had no room for, `delay_ms` from now.
+    pub fn armCloseRetryTimer(self: *Adapter, delay_ms: u64) bool {
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch
+            return false;
+        (self.native_runtime orelse return false).startTimer(
+            close_retry_timer_id,
+            delay_ns,
+            false,
+        ) catch return false;
+        return true;
+    }
+
     pub fn cancelHistoryReadbackTimer(context: ?*anyopaque) void {
         const self: *Adapter = @ptrCast(@alignCast(context orelse return));
         if (self.native_runtime) |runtime|
             runtime.cancelTimer(history_readback_timer_id) catch {};
+    }
+
+    /// One shot at the next visible turn-start milestone; idle arms nothing.
+    pub fn armTurnStartTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(turn_start_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelTurnStartTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(turn_start_timer_id) catch {};
     }
 
     pub fn openMcpAuthorizationUrl(self: *Adapter, url: []const u8) bool {
@@ -608,6 +778,12 @@ pub const Adapter = struct {
             runtime.cancelTimer(scheduled_task_timer_id) catch {};
     }
 
+    /// The system's IANA time zone name, read each time it is asked for.
+    pub fn systemTimeZone(context: ?*anyopaque, buffer: []u8) ?[]const u8 {
+        const self: *Adapter = @ptrCast(@alignCast(context.?));
+        return @import("system_time_zone.zig").read(self.io, buffer);
+    }
+
     /// Arms the unattended approval wait timer at a unix time in
     /// milliseconds. Like the schedule timer it re-observes wall time at
     /// least once a minute, so sleep or a clock change cannot strand it.
@@ -662,7 +838,9 @@ pub const Adapter = struct {
         self.window.setNotificationText(table.*);
     }
 
-    fn displayLanguage(_: ?*anyopaque, locale: bridge_api.notification_text.Locale) void {
+    fn displayLanguage(context: ?*anyopaque, locale: bridge_api.notification_text.Locale) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        self.display_language = locale;
         const tag = switch (locale) {
             .@"en-US" => "en-US",
             .@"zh-CN" => "zh-CN",
@@ -926,6 +1104,16 @@ fn directoryFileUrl(style: PathStyle, canonical: []const u8, output: []u8) error
     return url.buffered();
 }
 
+test "the Host keeps the Renderer's last display language for its own text" {
+    var adapter = Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    try std.testing.expect(adapter.display_language == null);
+    const bridge_platform = adapter.dispatcherPlatform();
+    bridge_platform.display_language_fn.?(bridge_platform.context, .@"en-US");
+    try std.testing.expectEqual(bridge_api.notification_text.Locale.@"en-US", adapter.display_language.?);
+    bridge_platform.display_language_fn.?(bridge_platform.context, .@"zh-CN");
+    try std.testing.expectEqual(bridge_api.notification_text.Locale.@"zh-CN", adapter.display_language.?);
+}
+
 test "main-loop wake startup rejects a missing service before publication" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
@@ -1009,63 +1197,6 @@ test "required wake coalesces requests while the host is busy" {
     try std.testing.expect(calls >= 1 and calls <= 2);
 }
 
-const WakePublicationTest = struct {
-    const activation = @import("single_instance.zig");
-    var calls: std.atomic.Value(usize) = .init(0);
-
-    fn wake(_: ?*anyopaque) anyerror!void {
-        _ = calls.fetchAdd(1, .monotonic);
-    }
-
-    const Worker = struct {
-        queue: *activation.ActivationQueue,
-        frame: []const u8,
-        entered: std.atomic.Value(bool) = .init(false),
-        failed: bool = false,
-
-        fn run(self: *@This()) void {
-            self.entered.store(true, .release);
-            if (self.queue.accept(self.frame) != .accepted) self.failed = true;
-        }
-    };
-};
-
-test "main-loop wake publishes Native startup to the live activation listener" {
-    const T = WakePublicationTest;
-    T.calls.store(0, .monotonic);
-    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
-    defer harness.destroy(std.testing.allocator);
-    harness.runtime.options.platform.services.wake_fn = T.wake;
-    var adapter = Adapter.init(std.testing.io, std.Thread.getCurrentId());
-    const identity = T.activation.Identity.init("wake-test", "/isolated");
-    var queue = T.activation.ActivationQueue.init(std.testing.io, identity);
-    var storage: [T.activation.max_frame_bytes]u8 = undefined;
-    const frame = try T.activation.encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = if (@import("builtin").os.tag == .windows) "C:/metawork.exe" else "/metawork" });
-    var worker: T.Worker = .{ .queue = &queue, .frame = frame };
-    var started = false;
-    defer {
-        queue.stop();
-        if (started) adapter.stop(&harness.runtime);
-    }
-    {
-        const thread = try std.Thread.spawn(.{}, T.Worker.run, .{&worker});
-        defer thread.join();
-        while (true) {
-            queue.mutex.lockUncancelable(std.testing.io);
-            const pending = queue.pending != null;
-            queue.mutex.unlock(std.testing.io);
-            if (pending) break;
-            std.Thread.yield() catch {};
-        }
-        try std.testing.expectEqual(@as(usize, 0), T.calls.load(.monotonic));
-        try adapter.start(&harness.runtime);
-        started = true;
-        try std.testing.expect(queue.bindWakeAndDrain(.{ .context = &adapter, .notify_fn = Adapter.notifyMainLoop }));
-        queue.dispatch({}, T.activation.TestConsumer.accept);
-    }
-    try std.testing.expect(!worker.failed);
-}
-
 const ExternalUrlTest = struct {
     var calls: usize = 0;
     var fail = false;
@@ -1132,7 +1263,7 @@ test "SDK consumption copying a path writes exactly that text to the clipboard a
     var adapter = Adapter.init(io, std.Thread.getCurrentId());
     adapter.native_runtime = &harness.runtime;
     const port = adapter.fileEffects();
-    var effect = try port.prepare_fn(port.context, root, "结果 1/报告.md", .copy_path);
+    var effect = try port.prepare_fn(port.context, root, .chosen, "结果 1/报告.md", .copy_path);
     defer effect.deinit();
     var worker: TestFileEffect = .{ .effect = &effect };
     try std.testing.expectError(error.RestrictedOutput, effect.perform_fn(effect.context));
@@ -1363,9 +1494,9 @@ test "SDK consumption file location uses the Runtime reveal boundary and rejects
     var adapter = Adapter.init(std.testing.io, std.Thread.getCurrentId());
     adapter.native_runtime = &harness.runtime;
     const port = adapter.fileEffects();
-    try std.testing.expectError(error.InvalidOutputPath, port.prepare_fn(port.context, root, "../report.docx", .reveal));
-    try std.testing.expectError(error.InvalidWorkspaceRoot, port.prepare_fn(port.context, "relative", "report.docx", .reveal));
-    var effect = try port.prepare_fn(port.context, root, "report.docx", .reveal);
+    try std.testing.expectError(error.InvalidOutputPath, port.prepare_fn(port.context, root, .chosen, "../report.docx", .reveal));
+    try std.testing.expectError(error.InvalidWorkspaceRoot, port.prepare_fn(port.context, "relative", .chosen, "report.docx", .reveal));
+    var effect = try port.prepare_fn(port.context, root, .chosen, "report.docx", .reveal);
     defer effect.deinit();
     // Nothing is revealed that was not located first.
     try std.testing.expectError(error.RestrictedOutput, effect.perform_fn(effect.context));
@@ -1382,7 +1513,7 @@ test "SDK consumption file location uses the Runtime reveal boundary and rejects
 
     // Locating alone never touches the platform, and a name that is no longer
     // a file stops before it.
-    var located = try port.prepare_fn(port.context, root, "report.docx", .locate);
+    var located = try port.prepare_fn(port.context, root, .chosen, "report.docx", .locate);
     defer located.deinit();
     var locator: TestFileEffect = .{ .effect = &located };
     try locator.inspect();
@@ -1419,36 +1550,46 @@ test "SDK consumption file open hands a listed type to the system once and nothi
     const port = adapter.fileEffects();
 
     // Without the system's own hand-off nothing opens; with it, only the list.
-    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, "a.pdf"));
-    try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, "a.pdf", .open));
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, .chosen, "a.pdf"));
+    try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, .chosen, "a.pdf", .open));
     adapter.platform_services = harness.runtime.options.platform.services;
     adapter.platform_services.?.open_external_url_fn = null;
-    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, "a.pdf"));
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, .chosen, "a.pdf"));
     adapter.platform_services.?.open_external_url_fn = Spy.open;
     const default_app: ?control_ports.FileOpenKind = if (builtin.os.tag == .windows) .default_app else null;
     for ([_][]const u8{ "a.pdf", "a.docx" }) |name| {
-        try std.testing.expectEqual(default_app, port.open_kind_fn(port.context, name));
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .default_app), Adapter.openKindOn(.windows, .{ .default_app = true }, name));
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(.macos, .{ .default_app = true, .browser = true }, name));
+        try std.testing.expectEqual(default_app, port.open_kind_fn(port.context, .chosen, name));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .default_app), Adapter.openKindOn(.windows, .{ .default_app = true }, .chosen, name));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(.macos, .{ .default_app = true, .browser = true }, .chosen, name));
     }
-    // HTML goes to the browser, on both platforms, when the system can name it.
-    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), port.open_kind_fn(port.context, "a.html"));
+    // HTML goes to the browser, on both platforms, when the system can name
+    // it: from the root of a chosen directory as a file, from a folder as a
+    // local web site, which needs that server and an opener for its URL.
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), port.open_kind_fn(port.context, .chosen, "a.html"));
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, .chosen, "site/a.html"));
     for ([_]std.Target.Os.Tag{ .windows, .macos }) |os| {
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .browser = true }, "a.html"));
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .default_app = true }, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .browser = true }, .chosen, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .default_app = true, .site = true }, .chosen, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .site = true }, .chosen, "site/a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .browser = true, .default_app = true }, .chosen, "site/a.html"));
+        // From the root of a directory MetaWork made it is a site as well.
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .site = true }, .own, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .browser = true, .default_app = true }, .own, "a.html"));
+        // A site serves HTML; every other type still goes by the list.
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .site = true }, .chosen, "site/a.exe"));
     }
     for ([_][]const u8{ "a.exe", "a.xml", "README" }) |name| {
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, name));
-        try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, name, .open));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, .chosen, name));
+        try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, .chosen, name, .open));
     }
 
     if (default_app == null) {
         for ([_][]const u8{ "a.pdf", "a.docx" }) |name|
-            try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, name, .open));
+            try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, .chosen, name, .open));
         try std.testing.expectEqual(@as(usize, 0), Spy.calls);
         return;
     }
-    var effect = try port.prepare_fn(port.context, root, "a.pdf", .open);
+    var effect = try port.prepare_fn(port.context, root, .chosen, "a.pdf", .open);
     defer effect.deinit();
     var worker: TestFileEffect = .{ .effect = &effect };
     try std.testing.expectError(error.RestrictedOutput, effect.perform_fn(effect.context));
@@ -1465,7 +1606,7 @@ test "SDK consumption file open hands a listed type to the system once and nothi
     try tmp.dir.rename("other.pdf", tmp.dir, "a.pdf", io);
     try std.testing.expectError(error.OutputChanged, effect.perform_fn(effect.context));
     // A package that is not the document its name says stops on the worker.
-    var document = try port.prepare_fn(port.context, root, "a.docx", .open);
+    var document = try port.prepare_fn(port.context, root, .chosen, "a.docx", .open);
     defer document.deinit();
     var document_worker: TestFileEffect = .{ .effect = &document };
     try std.testing.expectError(error.RestrictedOutput, document_worker.inspect());
@@ -1491,7 +1632,7 @@ test "SDK consumption HTML output opens in the https application through Runtime
     adapter.native_runtime = &harness.runtime;
     adapter.platform_services = harness.runtime.options.platform.services;
     const port = adapter.fileEffects();
-    var effect = try port.prepare_fn(port.context, root, "report.html", .open);
+    var effect = try port.prepare_fn(port.context, root, .chosen, "report.html", .open);
     defer effect.deinit();
     var worker: TestFileEffect = .{ .effect = &effect };
     try worker.inspect();
@@ -1512,6 +1653,95 @@ test "SDK consumption HTML output opens in the https application through Runtime
     try std.testing.expectEqual(@as(usize, 1), harness.null_platform.open_path_count);
     try std.testing.expectEqualStrings(expected, harness.null_platform.lastOpenedPath());
     try std.testing.expectEqualStrings("browser.app", harness.null_platform.lastOpenedApp().?);
+}
+
+test "SDK consumption HTML output in a folder opens its local web site through the system opener" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const fs_engine = @import("metawork_fs_engine");
+    const Spy = struct {
+        var calls: usize = 0;
+        var url: [web_site.max_url_bytes]u8 = undefined;
+        var url_len: usize = 0;
+        fn open(_: ?*anyopaque, value: []const u8) !void {
+            calls += 1;
+            @memcpy(url[0..value.len], value);
+            url_len = value.len;
+        }
+    };
+    Spy.calls = 0;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "workspace/site");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/site/report.html", .data = "<p>report</p>" });
+    const root = try tmp.dir.realPathFileAlloc(io, "workspace", allocator);
+    defer allocator.free(root);
+    const data = try tmp.dir.realPathFileAlloc(io, "data", allocator);
+    defer allocator.free(data);
+    var engine: fs_engine.Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    var sites: web_site.Sites = undefined;
+    var registry = @import("config_file").testing.file(.web_sites, data);
+    registry.files = engine.files(0);
+    sites.init(allocator, .{ .registry = registry, .ports = web_site.portsFor(.automation) });
+    defer sites.deinit();
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    var adapter = Adapter.init(io, std.Thread.getCurrentId());
+    adapter.native_runtime = &harness.runtime;
+    adapter.platform_services = harness.runtime.options.platform.services;
+    adapter.platform_services.?.open_external_url_fn = Spy.open;
+    const port = adapter.fileEffects();
+    // Without the server, a folder's HTML has nowhere to open.
+    try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, .chosen, "site/report.html", .open));
+    adapter.web_sites = &sites;
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), port.open_kind_fn(port.context, .chosen, "site/report.html"));
+
+    var effect = try port.prepare_fn(port.context, root, .chosen, "site/report.html", .open);
+    defer effect.deinit();
+    var worker: TestFileEffect = .{ .effect = &effect };
+    try worker.inspect();
+    try std.testing.expectEqual(@as(usize, 0), Spy.calls);
+    const granted = [_][]const u8{native_sdk.security.permission_filesystem};
+    harness.runtime.options.security.permissions = &granted;
+    try effect.perform_fn(effect.context);
+    // Only the URL the site owner built goes out; no path is handed over.
+    try std.testing.expectEqual(@as(usize, 1), Spy.calls);
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.open_path_count);
+    const url = Spy.url[0..Spy.url_len];
+    try std.testing.expect(std.mem.startsWith(u8, url, "http://127.0.0.1:"));
+    try std.testing.expect(std.mem.endsWith(u8, url, "/report.html"));
+    // The browser gets the page from that URL.
+    const port_text = url["http://127.0.0.1:".len..std.mem.lastIndexOfScalar(u8, url, '/').?];
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(try std.fmt.parseInt(u16, port_text, 10)) };
+    const stream = try address.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(io);
+    var write_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try writer.interface.print("GET /report.html HTTP/1.1\r\nHost: 127.0.0.1:{s}\r\nSec-Fetch-Site: none\r\n\r\n", .{port_text});
+    try writer.interface.flush();
+    var read_buffer: [1024]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const response = try reader.interface.allocRemaining(allocator, .limited(4096));
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, response, "\r\n\r\n<p>report</p>"));
+
+    // An open whose site never served stops it again when it is released.
+    var unperformed = try port.prepare_fn(port.context, root, .chosen, "site/report.html", .open);
+    var unperformed_worker: TestFileEffect = .{ .effect = &unperformed };
+    try unperformed_worker.inspect();
+    unperformed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Spy.calls);
+    // A system that does not take the URL fails the open.
+    adapter.platform_services.?.open_external_url_fn = struct {
+        fn refuse(_: ?*anyopaque, _: []const u8) !void {
+            return error.UnsupportedService;
+        }
+    }.refuse;
+    try std.testing.expectError(error.FileOpenFailed, effect.perform_fn(effect.context));
 }
 
 test "SDK consumption Output Save picker freezes selected path for worker publication" {

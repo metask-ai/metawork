@@ -5,7 +5,8 @@
     "input": {
       "kind": "text",
       "text": "follow up"
-    }
+    },
+    "delivery": "current_run"
   },
   "rejected": {
     "operationId": "input-late",

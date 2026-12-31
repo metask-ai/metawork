@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { appendHandoffQuote } from "../frontend/src/features/composer/drafts.ts";
 import {
   conversationFileReferable,
   conversationFiles,
@@ -9,7 +9,6 @@ import {
 import {
   composerDraftToRunInput,
   draftWithAttachments,
-  maxComposerTextBytes,
 } from "../frontend/src/features/composer/slash.ts";
 
 test("conversation file choices keep same-name uploads distinct and deduplicate a workspace output", () => {
@@ -26,7 +25,7 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
       submittedAtUnixMs: id,
       output: {
         commentary: [],
-        response: "Use reports/quote.xlsx",
+        response: "Use reports/quote.xlsx and elsewhere.txt",
         responseKind: "final",
       },
       submission: null,
@@ -35,8 +34,15 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
         { id: "o", displayPath: "reports/quote.xlsx", redacted: false },
       ],
       fileReferences: {
-        media: [],
-        links: [{ id: "r", displayPath: "reports/quote.xlsx" }],
+        links: [
+          {
+            id: "r",
+            displayPath: "reports/quote.xlsx",
+            path: "reports/quote.xlsx",
+          },
+          // Read outside the Workspace: the text names it, and opens nothing.
+          { id: "e", displayPath: "elsewhere.txt", path: "" },
+        ],
       },
     };
   }
@@ -44,6 +50,7 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
   task.runs[1].fileReferences.links.push({
     id: "hidden",
     displayPath: "never-mentioned.txt",
+    path: "never-mentioned.txt",
   });
   const files = conversationFiles(task);
   assert.equal(files.length, 3);
@@ -64,6 +71,57 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
   assert.equal(conversationFiles(task).filter((f) => !f.available).length, 1);
   assert.equal(conversationFiles(task).length, 3);
 });
+test("the picker offers an output of a Run outside the loaded history by its identity", () => {
+  const output = (id, displayPath, kind, redacted = false) => ({
+    id,
+    runId: "5",
+    displayPath,
+    kind,
+    anchor: null,
+    sizeBytes: "1",
+    redacted,
+  });
+  const task = {
+    id: "3",
+    inputSubmissions: [],
+    runs: [],
+    conversationOutputs: [
+      output("0a".repeat(16), "generated-images/early.png", "image"),
+      output("0b".repeat(16), "", "video", true),
+    ],
+  };
+  const files = conversationFiles(task);
+  assert.deepEqual(
+    files.map((f) => [f.path, f.source.target]),
+    [
+      [
+        "generated-images/early.png",
+        {
+          kind: "output",
+          taskId: "3",
+          runId: "5",
+          outputId: "0a".repeat(16),
+        },
+      ],
+    ],
+  );
+  const draft = {
+    allowed: true,
+    task,
+    workspaces: [],
+    current: true,
+    scope: "task:3",
+  };
+  assert.equal(conversationFileReferable(files[0], draft), true);
+  // Once the Host no longer lists it, the offer is gone.
+  assert.equal(
+    conversationFileReferable(files[0], {
+      ...draft,
+      task: { ...task, conversationOutputs: [] },
+    }),
+    false,
+  );
+});
 test("referencing a file adds the same attachment input as picking one and preserves the instruction", () => {
   const file = {
     token: "ready",
@@ -73,7 +131,7 @@ test("referencing a file adds the same attachment input as picking one and prese
     reference: { key: "stable", detail: "reports/quote.xlsx" },
   };
   const draft = draftWithAttachments(
-    { kind: "text", text: "Calculate the tax" },
+    { kind: "text", quotes: [], text: "Calculate the tax" },
     [file],
   );
   assert.deepEqual(composerDraftToRunInput(draft), {
@@ -82,23 +140,6 @@ test("referencing a file adds the same attachment input as picking one and prese
     skill: null,
     text: "Calculate the tax",
   });
-});
-test("Inbox handoff appends its quote once and retains conflicting or over-budget drafts", () => {
-  const base = { kind: "text", text: "reply" };
-  const first = appendHandoffQuote(base, "Original message");
-  assert.equal(first.draft.text, "reply\n\nOriginal message");
-  assert.deepEqual(appendHandoffQuote(first.draft, "Original message"), first);
-  assert.equal(
-    appendHandoffQuote({ kind: "text", text: "/review" }, "quote").kind,
-    "preserved",
-  );
-  assert.equal(
-    appendHandoffQuote(
-      { kind: "text", text: "x".repeat(maxComposerTextBytes) },
-      "quote",
-    ).kind,
-    "too_long",
-  );
 });
 
 test("only reply links inside the task workspace enter the picker", () => {
@@ -130,6 +171,61 @@ test("only reply links inside the task workspace enter the picker", () => {
     ["reports/one.pdf"],
   );
   assert.equal(files[0].source.target.kind, "workspace");
+});
+
+test("the picker lists a renamed output once, and no other file for the name its reply uses", () => {
+  const renamed = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/renamed-outputs.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const [first] = renamed["7"];
+  const listed = (
+    outputs,
+    response = "`report.md` [again](report.md) [notes](notes.md)",
+    path = "report.md",
+  ) =>
+    conversationFiles(
+      {
+        id: "3",
+        inputSubmissions: [],
+        runs: [
+          {
+            id: "7",
+            submittedAtUnixMs: null,
+            outputs,
+            input: { kind: "text" },
+            output: {
+              commentary: [],
+              responseKind: "final",
+              response,
+            },
+            fileReferences: {
+              links: [
+                { id: "ref", title: "report.md", displayPath: path, path },
+              ],
+              linksComplete: true,
+            },
+          },
+        ],
+      },
+      { id: "2", epoch: "1", canonicalRoot: "/project" },
+    ).map((file) => [file.path, file.source.target.kind]);
+  assert.deepEqual(listed([first]), [
+    ["report-v1.md", "output"],
+    ["notes.md", "workspace"],
+  ]);
+  // A path is not another file's short name, an output's or not.
+  assert.deepEqual(listed([first], "[report](report.md)", "sub/report.md"), [
+    ["report-v1.md", "output"],
+  ]);
+  assert.deepEqual(listed([], "[report](report.md#top)", "sub/report.md"), [
+    ["report.md", "workspace"],
+  ]);
 });
 
 test("a conversation file joins only the draft of its own Task", () => {
@@ -205,4 +301,24 @@ test("a reply is parsed for file mentions again only when its text or names chan
   const other = replyMentions("4", reply("See reports/q.xlsx"), aliases, true);
   assert.deepEqual(other, first);
   assert.notEqual(other, first);
+});
+
+test("a file named after a bare URL in a Chinese sentence is a mention of it", () => {
+  const reply = {
+    id: "8",
+    output: {
+      commentary: [],
+      response:
+        "说明见https://example.com/a，reports/q.xlsx。[https://example.com/b，“（终稿，已审）.docx”",
+      responseKind: "final",
+    },
+  };
+  const aliases = new Map([
+    ["reports/q.xlsx", { id: "r" }],
+    ["（终稿，已审）.docx", { id: "s" }],
+  ]);
+  assert.deepEqual(replyMentions("5", reply, aliases, true), [
+    ["reference", "reports/q.xlsx"],
+    ["reference", "（终稿，已审）.docx"],
+  ]);
 });

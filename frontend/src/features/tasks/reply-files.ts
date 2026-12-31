@@ -5,6 +5,9 @@ import type {
   FilePreview,
   FilePreviewLoadOptions,
   FileTarget,
+  MediaThumbnailResult,
+  OutputView,
+  RunView,
   TaskView,
   WorkspaceView,
 } from "../../contracts/contracts.ts";
@@ -24,10 +27,45 @@ export type FilePreviewLoader = (
   options?: FilePreviewLoadOptions,
 ) => Promise<FilePreview>;
 
+/** The reduced image a picture shows in place, derived by the Host. */
+export type FileThumbnailLoader = (
+  target: FileTarget,
+  options?: FilePreviewLoadOptions,
+) => Promise<MediaThumbnailResult>;
+
 export type FileDescriber = (
   target: FileTarget,
   options?: FilePreviewLoadOptions,
 ) => Promise<FileDescriptionResult>;
+
+/**
+ * What the files a Run shows hold by now, where a later Run left other content
+ * in them. A reply shows its files as they are and reads them again by this:
+ * what the Run itself left there never changes. It is one string, so a turn
+ * leaves the replies whose files it did not touch as they are.
+ */
+export function currentContents(task: TaskView, run: RunView): string {
+  const contents: Record<string, string | null> = {};
+  for (const { id, contentVersion } of run.outputs) {
+    const latest = task.conversationOutputs?.find((output) => output.id === id);
+    if (latest && latest.contentVersion !== contentVersion)
+      contents[id] = latest.contentVersion;
+  }
+  return JSON.stringify(contents);
+}
+
+export function withCurrentContents(
+  outputs: readonly OutputView[],
+  contents: string,
+): OutputView[] {
+  const current = JSON.parse(contents) as Record<string, string | null>;
+  return outputs.map((output) => {
+    const contentVersion = current[output.id];
+    return contentVersion === undefined
+      ? output
+      : { ...output, contentVersion };
+  });
+}
 
 /** The menu of one file, whose target only the handler above it reads back. */
 export function menuFile(
@@ -115,6 +153,8 @@ export function fileTargetShown(
   const run = task.runs.find((candidate) => candidate.id === target.runId);
   if (target.kind === "reference")
     return Boolean(run && findRunFileReference(run, target.fileReferenceId));
+  // The Host's output list names outputs of Runs outside the loaded history
+  // as well.
   const output =
     run?.outputs.find((record) => record.id === target.outputId) ??
     task.conversationOutputs?.find(
@@ -135,6 +175,9 @@ export function descriptionFailure(
 export function previewNotInline(preview: FilePreview): boolean {
   return (
     preview.state === "unsupported" ||
-    (preview.state === "ready" && !preview.image && !preview.video)
+    (preview.state === "ready" &&
+      !preview.image &&
+      !preview.video &&
+      !preview.audio)
   );
 }

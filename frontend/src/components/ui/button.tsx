@@ -18,9 +18,9 @@ const variants: Record<ButtonVariant, string> = {
 };
 
 const sizes: Record<ButtonSize, string> = {
-  sm: "h-8 px-3 text-xs",
-  md: "h-9 px-4 text-sm",
-  lg: "h-11 px-5 text-sm",
+  sm: "h-8 px-3",
+  md: "h-9 px-4",
+  lg: "h-11 px-5",
   icon: "size-9 p-0",
 };
 
@@ -38,7 +38,8 @@ export function Button({
   return (
     <BaseButton
       className={cn(
-        "inline-flex shrink-0 items-center justify-center gap-2 rounded-[7px] font-medium leading-none select-none",
+        "inline-flex shrink-0 items-center justify-center gap-2 rounded-[7px] font-normal leading-none select-none",
+        size !== "icon" && "text-[length:var(--text-control)]",
         focusRing,
         variants[variant],
         sizes[size],

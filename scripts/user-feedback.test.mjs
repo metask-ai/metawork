@@ -3,7 +3,10 @@ import test from "node:test";
 
 import { BridgeClient, utf8Parts } from "../frontend/src/services/client.ts";
 import { decodeFeedbackDescription } from "../frontend/src/contracts/feedback.ts";
-import { buildTranscript } from "../frontend/src/features/feedback/transcript.ts";
+import {
+  buildTranscript,
+  transcriptPreviewCharacters,
+} from "../frontend/src/features/feedback/transcript.ts";
 
 const key = "11111111-2222-4333-8444-555555555555";
 
@@ -114,6 +117,14 @@ function run(id) {
   };
 }
 
+function previewText({ turns, first, last }) {
+  return turns
+    .slice(first - 1, last)
+    .flat()
+    .map((row) => row.text)
+    .join("\n");
+}
+
 test("a transcript covers every Run of the Task, not only the loaded page", async () => {
   const ids = ["1", "2", "3", "4", "5", "6", "7", "8"];
   const scopes = [];
@@ -135,10 +146,10 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
           : { beforeRunId: scope.beforeRunId, nextBeforeRunId: null, runs },
     };
   };
-  const transcript = await buildTranscript("9", read, async () => {
+  const { text, excerpt } = await buildTranscript("9", read, async () => {
     throw new Error("no tools");
   });
-  const users = transcript
+  const users = text
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line))
@@ -149,6 +160,108 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
     ids.map((id) => `ask ${id}`),
   );
   assert.deepEqual(scopes, [null, "5"]);
+  assert.equal(excerpt.first, 4);
+  assert.equal(excerpt.last, 8);
+  assert.equal(excerpt.turns.length, 8);
+  assert.doesNotMatch(previewText(excerpt), /ask [123]/);
+  assert.match(previewText(excerpt), /ask 4.*answer 8/s);
+});
+
+test("a retry's turn in a transcript has its reply and no user line", async () => {
+  const runs = ["1", "2"].map(run);
+  runs[1].input = { kind: "retry" };
+  const read = async () => ({
+    taskPage: { task: { id: "9", runs }, runManifest: runs },
+  });
+  const { text, excerpt } = await buildTranscript("9", read, async () => {
+    throw new Error("no tools");
+  });
+  assert.deepEqual(
+    text
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).role),
+    ["user", "assistant", "assistant"],
+  );
+  assert.deepEqual(excerpt.turns[1], [{ role: "assistant", text: "answer 2" }]);
+});
+
+test("a transcript keeps what each message quoted apart from its words", async () => {
+  const runs = ["1"].map(run);
+  runs[0].input.quotes = [
+    { source: "assistant", text: "use port 3000" },
+    { source: "user", text: "ship it" },
+  ];
+  runs[0].additionalInputs.push({
+    state: "adopted",
+    text: "follow-up",
+    quotes: [{ source: "inbox", text: "a report" }],
+  });
+  const read = async () => ({
+    taskPage: { task: { id: "9", runs }, runManifest: runs },
+  });
+  const { text } = await buildTranscript("9", read, async () => {
+    throw new Error("no tools");
+  });
+  assert.deepEqual(
+    text
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((message) => message.role === "user")
+      .map((message) => message.blocks.map((block) => block.text)),
+    [
+      ["[quote: assistant]\nuse port 3000", "[quote: user]\nship it", "ask 1"],
+      ["[quote: inbox]\na report", "follow-up"],
+    ],
+  );
+});
+
+test("historical previews count Runs, including additional inputs and tools, and preserve the full transcript", async () => {
+  const runs = ["1", "2", "3", "4", "5", "6", "7", "8"].map(run);
+  runs[5].additionalInputs.push({ state: "adopted", text: "follow-up" });
+  runs[5].toolLog.count = "1";
+  const read = async () => ({
+    taskPage: { task: { id: "9", runs }, runManifest: runs },
+  });
+  const record = {
+    id: "read",
+    name: "Read",
+    input: "file",
+    content: "read result",
+    isError: false,
+  };
+  const tools = async () => ({ entries: [record], nextAfterOrder: null });
+  const { text, excerpt } = await buildTranscript("9", read, tools, "6");
+  assert.deepEqual(
+    [excerpt.first, excerpt.last, excerpt.turns.length],
+    [2, 6, 8],
+  );
+  assert.match(
+    previewText(excerpt),
+    /ask 2.*follow-up.*read result.*answer 6/s,
+  );
+  assert.doesNotMatch(previewText(excerpt), /ask 1|ask 7|ask 8/);
+  assert.deepEqual(excerpt.turns[5], [
+    { role: "user", text: "ask 6" },
+    { role: "user", text: "follow-up" },
+    { role: "tool_input", tool: record, text: "file" },
+    { role: "tool_output", tool: record, text: "read result" },
+    { role: "assistant", text: "answer 6" },
+  ]);
+  assert.match(text, /"type":"tool_use".*"type":"tool_result"/s);
+  assert.match(text, /ask 1.*answer 8/s);
+  const early = await buildTranscript("9", read, tools, "2");
+  assert.deepEqual([early.excerpt.first, early.excerpt.last], [1, 2]);
+  assert.doesNotMatch(previewText(early.excerpt), /ask 3/);
+  assert.equal(early.text, text);
+
+  runs[4].output.response = "x".repeat(transcriptPreviewCharacters);
+  const large = await buildTranscript("9", read, tools, "6");
+  assert.equal(large.excerpt.first, 6);
+  assert.match(previewText(large.excerpt), /ask 6/);
+  assert.doesNotMatch(previewText(large.excerpt), /ask 5/);
+  assert.ok(large.text.length > transcriptPreviewCharacters);
 });
 
 test("a report the service refused as too large is exported with the same key and whole session", async () => {

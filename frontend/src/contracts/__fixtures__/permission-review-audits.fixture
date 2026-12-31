@@ -2,15 +2,19 @@
   {
     "path": "user_answer",
     "phase": "never",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
     "review": null
   },
   {
     "path": "user_answer",
     "phase": "reviewing",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
     "review": {
       "outcome": "superseded",
       "cause": null,
@@ -22,8 +26,10 @@
   {
     "path": "user_answer",
     "phase": "handed_concern",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
     "review": {
       "outcome": "needs_user",
       "cause": "reviewer_concern",
@@ -34,9 +40,26 @@
   },
   {
     "path": "user_answer",
-    "phase": "handed_failure",
+    "phase": "handed_deny",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "user_answer",
+    "phase": "handed_failure",
+    "interaction": "interactive",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "policyBasis": null,
     "review": {
       "outcome": "failed",
       "cause": "timeout",
@@ -47,22 +70,11 @@
   },
   {
     "path": "user_answer",
-    "phase": "handed_limit",
-    "state": "allowed_once",
-    "answeredBy": "user",
-    "review": {
-      "outcome": "deny",
-      "cause": "rejection_limit",
-      "reason": true,
-      "durationMs": true,
-      "usage": true
-    }
-  },
-  {
-    "path": "user_answer",
     "phase": "not_started",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
     "review": {
       "outcome": "not_started",
       "cause": "sensitive_location",
@@ -74,8 +86,10 @@
   {
     "path": "reviewer_answer",
     "phase": "decided_allow",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "reviewer",
+    "policyBasis": null,
     "review": {
       "outcome": "allow_once",
       "cause": null,
@@ -85,30 +99,21 @@
     }
   },
   {
-    "path": "reviewer_answer",
-    "phase": "decided_deny",
-    "state": "denied",
-    "answeredBy": "reviewer",
-    "review": {
-      "outcome": "deny",
-      "cause": null,
-      "reason": true,
-      "durationMs": true,
-      "usage": true
-    }
-  },
-  {
     "path": "stop",
     "phase": "never",
+    "interaction": "interactive",
     "state": "cancelled",
     "answeredBy": null,
+    "policyBasis": null,
     "review": null
   },
   {
     "path": "stop",
     "phase": "reviewing",
+    "interaction": "interactive",
     "state": "cancelled",
     "answeredBy": null,
+    "policyBasis": null,
     "review": {
       "outcome": "superseded",
       "cause": null,
@@ -120,8 +125,10 @@
   {
     "path": "stop",
     "phase": "handed_concern",
+    "interaction": "interactive",
     "state": "cancelled",
     "answeredBy": null,
+    "policyBasis": null,
     "review": {
       "outcome": "needs_user",
       "cause": "reviewer_concern",
@@ -131,10 +138,27 @@
     }
   },
   {
-    "path": "close",
-    "phase": "reviewing",
+    "path": "stop",
+    "phase": "handed_deny",
+    "interaction": "interactive",
     "state": "cancelled",
     "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "close",
+    "phase": "reviewing",
+    "interaction": "interactive",
+    "state": "cancelled",
+    "answeredBy": null,
+    "policyBasis": null,
     "review": {
       "outcome": "superseded",
       "cause": null,
@@ -144,10 +168,51 @@
     }
   },
   {
+    "path": "insert",
+    "phase": "never",
+    "interaction": "interactive",
+    "state": "skipped_for_input",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": null
+  },
+  {
+    "path": "insert",
+    "phase": "reviewing",
+    "interaction": "interactive",
+    "state": "skipped_for_input",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "insert",
+    "phase": "handed_deny",
+    "interaction": "interactive",
+    "state": "skipped_for_input",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
     "path": "mode_switch_answer",
     "phase": "reviewing",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
     "review": {
       "outcome": "superseded",
       "cause": null,
@@ -159,8 +224,10 @@
   {
     "path": "mode_switch_answer",
     "phase": "handed_concern",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "user",
+    "policyBasis": null,
     "review": {
       "outcome": "needs_user",
       "cause": "reviewer_concern",
@@ -172,15 +239,19 @@
   {
     "path": "policy_answer",
     "phase": "never",
+    "interaction": "interactive",
     "state": "allowed_once",
     "answeredBy": "policy",
+    "policyBasis": "grant",
     "review": null
   },
   {
     "path": "unattended_release",
     "phase": "reviewing",
+    "interaction": "noninteractive",
     "state": "unanswered",
     "answeredBy": null,
+    "policyBasis": null,
     "review": {
       "outcome": "superseded",
       "cause": null,
@@ -192,11 +263,43 @@
   {
     "path": "unattended_release",
     "phase": "handed_concern",
+    "interaction": "noninteractive",
     "state": "unanswered",
     "answeredBy": null,
+    "policyBasis": null,
     "review": {
       "outcome": "needs_user",
       "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "unattended_release",
+    "phase": "handed_deny",
+    "interaction": "noninteractive",
+    "state": "unanswered",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "unattended_reviewer_answer",
+    "phase": "decided_allow",
+    "interaction": "noninteractive",
+    "state": "allowed_once",
+    "answeredBy": "reviewer",
+    "policyBasis": null,
+    "review": {
+      "outcome": "allow_once",
+      "cause": null,
       "reason": true,
       "durationMs": true,
       "usage": true

@@ -1,10 +1,11 @@
 //! Task's records of what Agent events bring to a Run: its text, tools,
-//! outputs, generated media, file references and file changes. Moved from
+//! outputs, file references and file changes. Moved from
 //! runtime.zig unchanged; runtime.zig names each function as before.
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const agent = @import("metawork_agent_contract");
+const media_jobs = @import("media_jobs.zig");
 const std = @import("std");
 const task_policy = @import("product_task_policy");
 const task_state = @import("product_task_state");
@@ -14,7 +15,7 @@ const ProjectedText = runtime.ProjectedText;
 const growHistory = runtime.growHistory;
 const redactTrackedTextSecrets = runtime.redactTrackedTextSecrets;
 const takeActivityOrder = runtime.takeActivityOrder;
-const takeRunPresentationOrder = runtime.takeRunPresentationOrder;
+const takeRunOutputOrder = runtime.takeRunOutputOrder;
 const toolRouteDigest = runtime.toolRouteDigest;
 const replaceToolFileReferences = runtime.replaceToolFileReferences;
 
@@ -115,7 +116,10 @@ pub fn findOrCreateEventTool(
 ) task_state.EventProjectionError!*task_state.ToolView {
     const context: *EventContext = @ptrCast(@alignCast(raw_context));
     const digest = toolRouteDigest(id);
-    if (findToolByRouteDigest(run_record.tools, digest)) |tool| return tool;
+    if (findToolByRouteDigest(run_record.tools, digest)) |tool| {
+        takeMcpToolName(context, run_record, tool, name);
+        return tool;
+    }
     const slot = try reserveToolSlot(context.runtime.allocator, run_record);
     const order = run_record.next_activity_order;
     var product_id_storage: [task_state.tool_product_id_capacity]u8 = undefined;
@@ -172,7 +176,25 @@ pub fn findOrCreateEventTool(
         .input_truncated = owned_input.value.len < input.len,
         .redacted = owned_name.redacted or owned_input.redacted,
     };
-    return &run_record.tools[slot].?;
+    const tool = &run_record.tools[slot].?;
+    takeMcpToolName(context, run_record, tool, name);
+    return tool;
+}
+
+/// Moves the name the call's MCP server uses into its record. A record that
+/// has a name, or that another tool's call already took under the same id,
+/// stays as it is. A name the history has no room for, or would have to cut,
+/// is left out and the record stands without it.
+fn takeMcpToolName(context: *EventContext, run: *task_state.RunRecord, tool: *task_state.ToolView, alias: []const u8) void {
+    const index = for (run.pending_mcp_tool_names.items, 0..) |*entry, i| {
+        if (std.mem.eql(u8, &entry.route_digest, &tool.route_digest)) break i;
+    } else return;
+    var pending = run.pending_mcp_tool_names.swapRemove(index);
+    if (tool.mcp_tool_name != null or !std.mem.eql(u8, tool.name, alias)) return;
+    const name = context.effects.text.project(pending.value(), task_state.max_mcp_tool_name_bytes, run.redactionSecrets(), 0) catch return;
+    if (name.truncated) return context.effects.text.discardCandidate(name.value);
+    tool.mcp_tool_name = name.value;
+    tool.redacted = tool.redacted or name.redacted or pending.redacted;
 }
 
 pub fn captureTrackedOutputs(allocator: std.mem.Allocator, task: *const task_state.Task) ![]task_state.TrackedOutput {
@@ -183,12 +205,16 @@ pub fn captureTrackedOutputs(allocator: std.mem.Allocator, task: *const task_sta
     }
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!task_policy.runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (output.redacted or output.locator.len == 0 or task_policy.conversationOutput(task, output) != output) continue;
+            const id = std.fmt.bytesToHex(output.id, .lower);
+            const rename_settled = for (task.settled_missing_output_ids.items) |settled| {
+                if (std.mem.eql(u8, &settled, &id)) break true;
+            } else false;
             const locator = try allocator.dupe(u8, output.locator);
             errdefer allocator.free(locator);
-            try tracked.append(allocator, .{ .id = std.fmt.bytesToHex(output.id, .lower), .locator = locator });
-        };
+            try tracked.append(allocator, .{ .id = id, .locator = locator, .rename_settled = rename_settled });
+        }
     };
     return tracked.toOwnedSlice(allocator);
 }
@@ -198,86 +224,177 @@ pub fn freeTrackedOutputs(allocator: std.mem.Allocator, tracked: []task_state.Tr
     allocator.free(tracked);
 }
 
-pub fn recordEventOutput(
+pub fn admitEventOutput(
     raw_context: *anyopaque,
+    task: *task_state.Task,
     run: *task_state.RunRecord,
-    receipt: *const agent.FileDeliveryReceipt,
+    receipt: *const agent.OutputReceipt,
+) task_state.EventProjectionError!void {
+    const context: *EventContext = @ptrCast(@alignCast(raw_context));
+    return admitOutput(context, task, run, receipt);
+}
+
+/// The one way a file becomes an output of a Run, whether a model presented
+/// it, a Host tool saved it or the user added it. A Run holds one record per
+/// path: shown again, the path keeps its identity and takes the new facts and
+/// the new place. An output takes the place the Run's reply has reached.
+pub fn admitOutput(
+    context: *EventContext,
+    task: *task_state.Task,
+    run: *task_state.RunRecord,
+    receipt: *const agent.OutputReceipt,
+) task_state.EventProjectionError!void {
+    try recordOutput(context, task, run, receipt);
+    media_jobs.delivered(context.runtime, run, receipt.pathView());
+}
+
+fn recordOutput(
+    context: *EventContext,
+    task: *task_state.Task,
+    run: *task_state.RunRecord,
+    receipt: *const agent.OutputReceipt,
 ) task_state.EventProjectionError!void {
     receipt.validate() catch return error.InvalidDeliveryReceipt;
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    var empty: ?*?task_state.OutputRecord = null;
-    for (&run.outputs) |*entry| {
-        if (entry.*) |*existing| {
-            if (!std.mem.eql(u8, &existing.id, &receipt.id)) continue;
-            if (existing.size_bytes != receipt.size_bytes or
-                !std.mem.eql(u8, &existing.sha256, &receipt.sha256) or
-                (!existing.redacted and !std.mem.eql(u8, existing.locator, receipt.pathView())))
-                return error.InvalidDeliveryReceipt;
-            return;
-        } else if (empty == null) empty = entry;
+    const digest: task_state.OutputRecord.Digest = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 };
+    for (run.outputs.items) |*existing| {
+        if (!std.mem.eql(u8, &existing.id, &receipt.id)) continue;
+        // The same receipt again names no new showing; one identity never
+        // names two different facts.
+        if (existing.digest == null or !std.meta.eql(existing.digest.?, digest) or existing.kind != receipt.kind or
+            (!existing.redacted and !std.mem.eql(u8, existing.locator, receipt.pathView())))
+            return error.InvalidDeliveryReceipt;
+        return;
     }
-    const slot = empty orelse return error.ToolCapacity;
-    const path = try context.effects.text.projectReceipt(
+    // The path is projected text: it counts against the bounded projection
+    // like a file change's path.
+    const path = try context.effects.text.project(
         receipt.pathView(),
-        agent.FileDeliveryReceipt.max_path_bytes,
+        agent.OutputReceipt.max_path_bytes,
         run.redactionSecrets(),
+        0,
     );
-    slot.* = .{
+    var owned = true;
+    defer if (owned) context.effects.text.discardCandidate(path.value);
+    const redacted = path.redacted or path.truncated;
+    if (!redacted) for (run.outputs.items) |*existing| {
+        if (existing.redacted or !std.mem.eql(u8, existing.locator, path.value)) continue;
+        existing.anchor = try outputPlace(task, run);
+        existing.kind = receipt.kind;
+        existing.digest = digest;
+        forgetSettledAt(task, path.value);
+        return;
+    };
+    if (run.outputs.items.len >= agent.max_outputs_per_run) return error.ToolCapacity;
+    try run.outputs.ensureUnusedCapacity(context.runtime.allocator, 1);
+    const anchor = try outputPlace(task, run);
+    run.outputs.appendAssumeCapacity(.{
         .id = receipt.id,
         .locator = path.value,
-        .size_bytes = receipt.size_bytes,
-        .sha256 = receipt.sha256,
-        .redacted = path.redacted or path.truncated,
+        .kind = receipt.kind,
+        .anchor = anchor,
+        .digest = digest,
+        .redacted = redacted,
+    });
+    owned = false;
+    if (!redacted) forgetSettledAt(task, path.value);
+}
+
+/// Showing a new file at a previously absent path gives that old identity a
+/// new content baseline. A later disappearance must be eligible for search.
+fn forgetSettledAt(task: *task_state.Task, path: []const u8) void {
+    for (task.durable.runs) |*slot| if (slot.*) |*run| for (run.outputs.items) |*output| {
+        if (output.redacted or !std.mem.eql(u8, output.locator, path)) continue;
+        const id = std.fmt.bytesToHex(output.id, .lower);
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+            _ = task.settled_missing_output_ids.swapRemove(index);
     };
 }
 
-pub fn retainEventGeneratedMedia(raw_context: *anyopaque, run: *task_state.RunRecord, id: []const u8, path: []const u8, task_id: u64, media: task_state.GeneratedMedia) task_state.EventProjectionError!*task_state.ToolView {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    return retainGeneratedMedia(context, run, toolRouteDigest(id), path, task_id, media);
+/// A file the Run showed, as the worker read it again when the Run ended:
+/// the record of its path takes those facts and keeps its place. A path the
+/// Run holds no visible record of has nothing to update.
+pub fn refreshOutput(run: *task_state.RunRecord, receipt: *const agent.OutputReceipt) task_state.EventProjectionError!bool {
+    receipt.validate() catch return error.InvalidDeliveryReceipt;
+    const digest: task_state.OutputRecord.Digest = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 };
+    for (run.outputs.items) |*existing| {
+        if (existing.redacted or !std.mem.eql(u8, existing.locator, receipt.pathView())) continue;
+        if (existing.kind == receipt.kind and existing.digest != null and std.meta.eql(existing.digest.?, digest)) return false;
+        existing.kind = receipt.kind;
+        existing.digest = digest;
+        return true;
+    }
+    return false;
 }
 
-pub fn retainGeneratedMedia(context: *EventContext, run: *task_state.RunRecord, digest: [agent.tool_route_digest_bytes]u8, path: []const u8, task_id: u64, media: task_state.GeneratedMedia) task_state.EventProjectionError!*task_state.ToolView {
-    const generated = [_]CoreFileReference{.{ .locator = .{ .workspace_path = path }, .title = "", .kind = @tagName(media) }};
-    // Terminal receipt tails reach this outside an event. The revision moves
-    // only once a record carries the references; a failure changes none.
-    if (findToolByRouteDigest(run.tools, digest)) |tool| {
-        try replaceToolFileReferences(context, tool, &generated, media, run.initial_credentials[0], task_id, run.generation);
-        run.tool_revision +%= 1;
-        if (!tool.receipt_metadata) {
-            // Existing owned identity moves from display accounting to the
-            // already bounded trusted metadata owner, without copying it.
-            context.effects.text.releaseBytes(tool.id.len + tool.name.len);
-            tool.receipt_metadata = true;
-        }
-        return tool;
+/// Follows the outputs whose files were gone from their paths as the Run
+/// ended. Every record of such a path, in whichever Run, names the place its
+/// file is at now; an output of the Run that ended whose file is nowhere is
+/// taken out of it. A new path there is no room for, or that holds a
+/// credential, leaves its record as it was. An earlier Run's record keeps the
+/// first name it is taken from, for the text of the replies before this one.
+pub fn adoptMissingOutputs(context: *EventContext, task: *task_state.Task, run: *task_state.RunRecord, missing: []const task_state.MissingOutputs.Entry) bool {
+    var changed = false;
+    for (missing) |*entry| {
+        if (entry.of != .earlier_runs and dropMissingOutput(context, run, entry)) changed = true;
+        const now = entry.now orelse continue;
+        for (task.durable.runs) |*slot| if (slot.*) |*owner| for (owner.outputs.items) |*output| {
+            if (entry.of != .every_run and (owner == run) != (entry.of == .ended_run)) continue;
+            if (output.redacted or !std.mem.eql(u8, output.locator, entry.path)) continue;
+            const path = context.effects.text.project(now, agent.OutputReceipt.max_path_bytes, run.redactionSecrets(), 0) catch continue;
+            if (path.redacted or path.truncated) {
+                context.effects.text.discardCandidate(path.value);
+                continue;
+            }
+            if (owner != run and output.renamed == null)
+                output.renamed = .{ .from = output.locator, .run_id = run.id }
+            else
+                context.effects.text.discardCandidate(output.locator);
+            output.locator = path.value;
+            owner.noteProjectionChange();
+            changed = true;
+        };
     }
-    const slot = try reserveToolSlot(context.runtime.allocator, run);
-    var storage: [task_state.tool_product_id_capacity]u8 = undefined;
-    const id = std.fmt.bufPrint(&storage, "tool-{d}", .{run.next_activity_order}) catch unreachable;
-    const owned_id = try context.effects.text.projectReceipt(id, storage.len, &.{});
-    errdefer context.runtime.allocator.free(owned_id.value);
-    const name = try context.effects.text.projectReceipt(if (media == .image) "GenerateImage" else "GenerateVideo", context.effects.max_tool_field_bytes, run.redactionSecrets());
-    errdefer context.runtime.allocator.free(name.value);
-    var candidate = task_state.ToolView{
-        .route_digest = digest,
-        .id = owned_id.value,
-        .name = name.value,
-        .order = takeActivityOrder(run),
-        .input = &.{},
-        .progress = &.{},
-        .content = &.{},
-        .state = .completed,
-        .receipt_metadata = true,
-        .redacted = name.redacted,
+    // A Run that only updated an earlier output shows it as well.
+    if (changed) for (task.durable.runs) |*slot| if (slot.*) |*owner| {
+        if (owner.updated_outputs.len != 0) owner.noteProjectionChange();
     };
-    errdefer {
-        clearEventFileReferences(context, &candidate);
-        if (candidate.file_refs) |refs| context.runtime.allocator.free(refs);
+    return changed;
+}
+
+/// Takes the record of a missing file out of the Run that ended, when the
+/// file is nowhere or the Run shows it at its new path too. Those two are one
+/// output: the first of them keeps its identity and place, with what the
+/// file at the new path is.
+fn dropMissingOutput(context: *EventContext, run: *task_state.RunRecord, entry: *const task_state.MissingOutputs.Entry) bool {
+    const outputs = run.outputs.items;
+    const index = outputIndex(outputs, entry.path) orelse return false;
+    const lost = outputs[index].locator;
+    var dropped = index;
+    if (entry.now) |now| {
+        const again = outputIndex(outputs, now) orelse return false;
+        const present = outputs[again];
+        const first = &outputs[@min(index, again)];
+        first.locator = present.locator;
+        first.kind = present.kind;
+        first.digest = present.digest;
+        dropped = @max(index, again);
     }
-    try replaceToolFileReferences(context, &candidate, &generated, media, run.initial_credentials[0], task_id, run.generation);
-    run.tool_revision +%= 1;
-    run.tools[slot] = candidate;
-    return &run.tools[slot].?;
+    _ = run.outputs.orderedRemove(dropped);
+    context.effects.text.discardCandidate(lost);
+    return true;
+}
+
+fn outputIndex(outputs: []const task_state.OutputRecord, path: []const u8) ?usize {
+    for (outputs, 0..) |*output, index|
+        if (!output.redacted and std.mem.eql(u8, output.locator, path)) return index;
+    return null;
+}
+
+/// Where the Run's reply has reached: after the output parts it has, in the
+/// Task's presentation order. A receipt adopted after the Run ended, or a
+/// file the user added, lands at the end of the reply this way too.
+fn outputPlace(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!task_state.PresentationAnchor {
+    return .{ .after_output_count = run.outputPartCount(), .presentation_order = try takeRunOutputOrder(task, run) };
 }
 
 pub fn replaceEventFileReferences(
@@ -301,29 +418,29 @@ pub fn replaceEventFileReferences(
         result.file_refs
     else
         null;
-    const generated = [_]CoreFileReference{.{ .locator = .{ .workspace_path = envelope.generated_image_path orelse "" }, .title = "", .kind = "image" }};
-    const values = if (envelope.generated_image_path != null) &generated else refs orelse &.{};
-    return replaceToolFileReferences(context, tool, values, if (envelope.generated_image_path != null) .image else null, credential, task_id, run_generation);
-}
-
-pub fn projectReferenceText(context: *EventContext, receipt: bool, value: []const u8, max: usize, sensitive: []const []const u8, reclaimable: usize) task_state.EventProjectionError!ProjectedText {
-    if (receipt) return context.effects.text.projectReceipt(value, max, sensitive);
-    return context.effects.text.project(value, max, sensitive, reclaimable);
-}
-
-pub fn discardReferenceText(context: *EventContext, receipt: bool, value: []u8) void {
-    if (receipt) context.runtime.allocator.free(value) else context.effects.text.discardCandidate(value);
+    // A generation tool's record names the file it saved, as an ordinary
+    // reference: what makes it an output is its receipt, not this. Both have
+    // one identity, which still tells whose file it is once it was renamed.
+    if (agent.generationTool(result.name) and envelope.output_receipts.len != 0) {
+        var saved: [1]CoreFileReference = undefined;
+        const count = @min(saved.len, envelope.output_receipts.len);
+        for (envelope.output_receipts[0..count], saved[0..count]) |*receipt, *reference|
+            reference.* = .{ .locator = .{ .workspace_path = receipt.pathView() }, .title = "", .kind = "created" };
+        const id = std.fmt.bytesToHex(envelope.output_receipts[0].id, .lower);
+        return replaceToolFileReferences(context, tool, saved[0..count], &id, credential, task_id, run_generation);
+    }
+    return replaceToolFileReferences(context, tool, refs orelse &.{}, null, credential, task_id, run_generation);
 }
 
 pub fn clearEventFileReferences(context: *EventContext, tool: *task_state.ToolView) void {
     const refs = tool.file_refs orelse return;
     for (refs) |*entry| {
         if (entry.*) |*reference| {
-            discardReferenceText(context, reference.generated(), reference.id);
-            discardReferenceText(context, reference.generated(), reference.title);
-            discardReferenceText(context, reference.generated(), reference.display_path);
-            discardReferenceText(context, reference.generated(), reference.kind);
-            discardReferenceText(context, reference.generated(), reference.locator);
+            context.effects.text.discardCandidate(reference.id);
+            context.effects.text.discardCandidate(reference.title);
+            context.effects.text.discardCandidate(reference.display_path);
+            context.effects.text.discardCandidate(reference.kind);
+            context.effects.text.discardCandidate(reference.locator);
         }
         entry.* = null;
     }

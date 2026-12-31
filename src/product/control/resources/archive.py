@@ -297,7 +297,7 @@ def safe_extract(filename, output, limits=DEFAULT_LIMITS, *, workspace=None):
     relative = output.relative_to(workspace)
     if (not relative.parts or output.name.casefold() in (".", "..", "skills") or output.name != output.name.rstrip(" .")
             or "\\" in output.name or ":" in output.name
-            or any(part.casefold() in (".agents", ".claude", ".codex") for part in relative.parts)):
+            or any(part.casefold() == ".agents" for part in relative.parts)):
         raise ArchiveError("Extraction requires a fresh workspace data child")
     created = False
     try:

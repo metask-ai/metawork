@@ -71,4 +71,4 @@ test("a failed acknowledgement immediately restores the canonical reminder", () 
 // acknowledges no Task behind it, are navigation-host's behaviour tests
 // "an answer for an earlier completion leaves the later one's reminder
 // hidden" and "a completion is not marked while Settings or search covers
-// it, or the new task's draft shows" (the receipt is features/tasks/hooks.ts).
+// it, or the new task's draft shows" (the receipt is features/tasks/hooks/completion-receipt.ts).

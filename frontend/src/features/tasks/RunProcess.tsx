@@ -1,102 +1,77 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import type {
-  RunActivity,
-  RunFileChanges,
   ProcessToolKind,
+  RunFileChanges,
   ToolView,
 } from "../../contracts/contracts.ts";
+import {
+  isConnectorTool,
+  toolDisplayName,
+  type ConnectorNames,
+} from "../../components/connector-tool-name.ts";
+import { memoryToolHasDetails } from "../../components/MemoryToolCards.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
-import { runElapsedSeconds, type RunPresentation } from "./run-presentation.ts";
+import type { HandledOperation, ProcessSegment } from "./assistant-output.ts";
+import { fileName } from "./FileCard.tsx";
+import {
+  useLiveLine,
+  type LiveTarget,
+  type ProviderRetry,
+} from "./live-line.ts";
+import { HandledSteps, StepApproval } from "./PermissionSteps.tsx";
+import {
+  durationText,
+  groupSummary,
+  kindOf,
+  recordedFile,
+  recordWords,
+  stepText,
+  stepWords,
+  summaryText,
+  type StepWords,
+  type SummaryPart,
+} from "./process-words.ts";
+import {
+  formatElapsedDuration,
+  runElapsedSeconds,
+} from "./run-presentation.ts";
 import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
-import type { ProcessSegment } from "./assistant-output.ts";
-import { processToolKinds } from "../../contracts/contracts.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
+import { stoppedStep, toolFailure } from "./tool-failure.ts";
 
-function toolActivityMessage(name: string | null): MessageId | null {
-  switch (name) {
-    case "read":
-    case "glob":
-    case "grep":
-    case "web_search":
-    case "web_fetch":
-      return "run.activity.inspecting_workspace";
-    case "write":
-    case "edit":
-      return "run.activity.updating_content";
-    case "bash":
-    case "bash_output":
-    case "kill_shell":
-      return "run.activity.running_operation";
-    default:
-      return null;
-  }
-}
-
-function activityMessage(
-  activity: RunActivity,
-  runningToolName: string | null,
-): MessageId {
-  switch (activity.kind) {
-    case "queued":
-      return "run.activity.queued";
-    case "starting":
-      return "run.activity.starting";
-    case "waiting_model":
-      return "run.activity.waiting_model";
-    case "thinking":
-      return "run.activity.thinking";
-    case "writing_response":
-      return "run.activity.writing_response";
-    case "executing_tools":
-      return (
-        (activity.inFlight === "1" && toolActivityMessage(runningToolName)) ||
-        (activity.inFlight === null
-          ? "run.activity.executing_tools"
-          : activity.inFlight === "1"
-            ? "run.activity.tool_running_one"
-            : "run.activity.tool_running_many")
-      );
-    case "retrying_provider":
-      return "run.activity.retrying_provider";
-    case "waiting_user":
-      return "task.phase.waiting_ui";
-    case "compacting_context":
-      return "run.activity.compacting_context";
-    case "finalizing":
-      return "run.activity.finishing";
-    case "stopping":
-      return "task.phase.stopping";
-  }
-}
-
-function activityDetail(
-  activity: RunActivity,
-  locale: I18nValue["locale"],
-  t: I18nValue["t"],
-): string | null {
-  if (
-    activity.kind === "retrying_provider" &&
-    activity.attempt &&
-    activity.max &&
-    activity.delayMs
-  ) {
-    const values = {
-      attempt: formatInteger(locale, BigInt(activity.attempt)),
-      max: formatInteger(locale, BigInt(activity.max)),
-      delay: formatInteger(locale, BigInt(activity.delayMs)),
-    };
-    return t(
-      activity.delayMs === "0"
-        ? "run.activity.retry_detail_now"
-        : "run.activity.retry_detail",
-      values,
-    );
-  }
-  return null;
-}
+const stepIcons: Record<ProcessToolKind, Parameters<typeof Icon>[0]["name"]> = {
+  read: "instructions",
+  write: "edit",
+  edit: "edit",
+  glob: "search",
+  grep: "search",
+  bash: "terminal",
+  bash_output: "terminal",
+  kill_shell: "terminal",
+  web_search: "globe",
+  web_fetch: "globe",
+  view_image: "image",
+  generate_image: "image",
+  generate_video: "video",
+  generate_audio: "audio",
+  deliver_file: "package",
+  skill: "skills",
+  manage_mcp: "mcp",
+  scheduled_tasks: "scheduled-tasks",
+  memory: "history",
+  mcp: "mcp",
+  other: "box",
+};
 
 function toolDetailAvailable(tool: ToolView): boolean {
   if (tool.errorDetail || tool.isError)
@@ -133,6 +108,11 @@ function toolDetailAvailable(tool: ToolView): boolean {
         tool.contentTruncated ||
         tool.redacted,
       );
+    case "scheduled_tasks":
+      return tool.presentation.result !== null;
+    case "memory":
+      // Only a write opens: the note's text as the store wrote it.
+      return memoryToolHasDetails(tool.presentation);
   }
   if (tool.name === "Edit" || tool.name === "Write") return false;
   return Boolean(
@@ -143,108 +123,6 @@ function toolDetailAvailable(tool: ToolView): boolean {
     tool.inputTruncated ||
     tool.contentTruncated ||
     tool.redacted,
-  );
-}
-
-function toolPresentationSummary(tool: ToolView): string | null {
-  const presentation = tool.presentation;
-  if (!presentation) return null;
-  switch (presentation.kind) {
-    case "read":
-    case "write":
-    case "edit":
-      return presentation.target;
-    case "glob":
-    case "grep":
-      return presentation.pattern;
-    case "bash_output":
-    case "kill_shell":
-      return presentation.jobId;
-    case "web_search":
-      return presentation.query;
-    case "web_fetch":
-      return presentation.url;
-  }
-}
-
-function fileMutationAuditPath(
-  tool: ToolView,
-  fileChanges: RunFileChanges | null,
-): string | null {
-  if ((tool.name !== "Edit" && tool.name !== "Write") || !fileChanges)
-    return null;
-  const referencePaths = new Set(
-    tool.fileRefs.map((reference) => reference.displayPath),
-  );
-  if (referencePaths.size !== 1) return null;
-  const matchingPaths = new Set(
-    fileChanges.changes
-      .map((change) => change.displayPath)
-      .filter((path) => referencePaths.has(path)),
-  );
-  return matchingPaths.size === 1 ? [...matchingPaths][0]! : null;
-}
-
-function toolSummary(tool: ToolView): string | null {
-  const fileNames = tool.fileRefs
-    .map((reference) => reference.displayPath)
-    .join(", ");
-  const summary =
-    (tool.name === "ViewImage" && tool.progress) ||
-    tool.bash?.description ||
-    tool.bash?.command ||
-    fileNames ||
-    toolPresentationSummary(tool) ||
-    tool.progress;
-  if (!summary) return null;
-  return summary.length > 160 ? `${summary.slice(0, 160)}…` : summary;
-}
-
-function ProcessHeader({
-  active,
-  title,
-  detail,
-  expanded = false,
-  controls,
-  onToggle,
-}: {
-  active: boolean;
-  title: ReactNode;
-  detail?: ReactNode;
-  expanded?: boolean;
-  controls?: string;
-  onToggle?: () => void;
-}) {
-  const content = (
-    <>
-      <span className="run-process-mark" aria-hidden="true" />
-      <span
-        className="run-process-heading"
-        aria-live={active ? "polite" : undefined}
-        aria-atomic={active ? "true" : undefined}
-      >
-        <strong>{title}</strong>
-        {detail && <small>{detail}</small>}
-      </span>
-      {onToggle && (
-        <span className="run-process-chevron" aria-hidden="true">
-          <Icon name="chevron" />
-        </span>
-      )}
-    </>
-  );
-  return onToggle ? (
-    <button
-      type="button"
-      className="run-process-header focus-ring"
-      aria-expanded={expanded}
-      aria-controls={expanded ? controls : undefined}
-      onClick={onToggle}
-    >
-      {content}
-    </button>
-  ) : (
-    <div className="run-process-header">{content}</div>
   );
 }
 
@@ -278,297 +156,538 @@ export function RunElapsed({
   );
 }
 
-export function formatElapsedDuration(
-  locale: I18nValue["locale"],
-  seconds: bigint,
-): string {
-  return `${formatInteger(locale, seconds / 60n)}:${String(seconds % 60n).padStart(2, "0")}`;
+/** A failed call of a connector's tool, with its own alias in the reason
+ * replaced by the name it is shown under. Text it sent or got back may hold
+ * other aliases, which are the user's data. */
+function namedFailure(tool: ToolView, name: string): ToolView {
+  if (tool.state !== "failed" || !isConnectorTool(tool)) return tool;
+  const named = (text: string) => text.replaceAll(tool.name, () => name);
+  return {
+    ...tool,
+    errorDetail: tool.errorDetail && named(tool.errorDetail),
+    content: named(tool.content),
+  };
 }
 
-function ProcessTool({
-  tool,
-  terminal,
-  auditPath,
-  expanded,
-  onExpandedChange,
-  onReviewFileChanges,
+/** How long a step has run, once that is worth saying. */
+const stepElapsedShownMs = 10_000;
+function StepElapsed({ startedAtMs }: { startedAtMs: string }) {
+  const { locale } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const elapsed = now - Number(startedAtMs);
+  return elapsed < stepElapsedShownMs ? null : (
+    <span className="run-line-elapsed">
+      {formatElapsedDuration(locale, BigInt(Math.floor(elapsed / 1000)))}
+    </span>
+  );
+}
+
+const none: ReadonlySet<string> = new Set();
+
+function LineIcon({ children }: { children: ReactNode }) {
+  return (
+    <span className="run-line-icon" aria-hidden="true">
+      {children}
+    </span>
+  );
+}
+
+/** Nothing goes on by itself then: the line rests instead of sweeping. */
+const restingStates: ReadonlySet<MessageId> = new Set<MessageId>([
+  "run.activity.waiting_user",
+  "run.activity.unsynchronized",
+]);
+
+function retryText(
+  { attempt, max, delayMs }: ProviderRetry,
+  locale: I18nValue["locale"],
+  t: I18nValue["t"],
+): string {
+  return t(
+    delayMs === "0"
+      ? "run.activity.retry_detail_now"
+      : "run.activity.retry_detail",
+    {
+      attempt: formatInteger(locale, BigInt(attempt)),
+      max: formatInteger(locale, BigInt(max)),
+      delay: formatInteger(locale, BigInt(delayMs)),
+    },
+  );
+}
+
+/**
+ * What the Run does now, in one place: each step replaces the last one's
+ * words, and a sweep over them says it goes on. Only these words move.
+ */
+function LiveText({
+  target,
+  connectorNames,
+  cards,
 }: {
-  tool: ToolView;
-  terminal: boolean;
-  auditPath: string | null;
-  expanded: boolean;
-  onExpandedChange: (expanded: boolean) => void;
-  onReviewFileChanges?: (
-    displayPath: string,
-    opener: HTMLButtonElement,
-  ) => void;
+  target: LiveTarget;
+  connectorNames: ConnectorNames;
+  cards: ReadonlySet<string>;
 }) {
-  const { t } = useI18n();
-  const detailId = useId();
-  const elapsed = BigInt(tool.elapsedMs);
-  const hasDetails = toolDetailAvailable(tool);
-  const summary = toolSummary(tool);
-  const kind = tool.presentation?.kind ?? kindForName(tool.name);
-  const incomplete = terminal && tool.state === "running";
-  const verb = incomplete
-    ? t("process.incomplete")
-    : t(keyFor(kind, tool.state));
-  const result = tool.bash?.result;
-  const failure =
-    tool.state === "failed"
-      ? (
-          result?.stderr.trim() ||
-          tool.errorDetail?.trim() ||
-          tool.content.trim()
-        ).split(/\r?\n/, 1)[0] ||
-        (result && t("process.exit", { code: result.exitCode }))
-      : null;
-  const content = (
+  const { locale, t } = useI18n();
+  // A step names its file as the tool was given it, a card by its place.
+  const shown = useLiveLine(target, (path) =>
+    [...cards].some((card) => fileName(card) === fileName(path)),
+  );
+  if (shown.kind === "state" || shown.kind === "working") {
+    const message =
+      shown.kind === "state" ? shown.message : "run.activity.waiting_model";
+    return (
+      <>
+        <LineIcon>
+          <span className="run-line-dot" />
+        </LineIcon>
+        <span
+          className="run-line-text"
+          data-live={!(shown.kind === "state" && restingStates.has(message))}
+          key={message}
+        >
+          {t(message)}
+        </span>
+        {shown.kind === "state" && shown.retry && (
+          <span className="run-line-elapsed">
+            {retryText(shown.retry, locale, t)}
+          </span>
+        )}
+      </>
+    );
+  }
+  const { step } = shown;
+  const words = stepWords(step, connectorNames, t);
+  if (shown.kind === "failed")
+    return (
+      <>
+        <span className="run-line-icon" data-failed="true" aria-hidden="true">
+          <Icon name="close" />
+        </span>
+        <span
+          className="run-line-text"
+          data-live="true"
+          key={`failed:${step.order}`}
+          title={words.full ?? undefined}
+        >
+          {stepText(words)}{" "}
+          <span className="run-step-failed">{t("process.step_failed")}</span>
+        </span>
+      </>
+    );
+  return (
     <>
-      <span className="run-process-tool-mark" aria-hidden="true" />
-      <span className="run-process-tool-label">
-        <span className="run-process-tool-name">{verb}</span>
-        {auditPath && onReviewFileChanges && !hasDetails ? (
-          <button
-            type="button"
-            className="run-process-tool-audit-link focus-ring"
-            aria-label={t("file_changes.review_file", { path: auditPath })}
-            onClick={(event) =>
-              onReviewFileChanges(auditPath, event.currentTarget)
-            }
-          >
-            {auditPath}
-          </button>
-        ) : summary ? (
-          <span className="run-process-tool-description" title={summary}>
-            {summary}
-          </span>
-        ) : null}
+      <LineIcon>
+        <Icon name={stepIcons[step.kind]} />
+      </LineIcon>
+      <span
+        className="run-line-text"
+        data-live="true"
+        key={step.order}
+        title={words.full ?? undefined}
+      >
+        {stepText(words)}
+        {shown.others > 0 && t("process.others", { n: shown.others })}
       </span>
-      <span className="run-process-tool-meta">
-        {tool.presentation?.kind === "edit" &&
-          tool.presentation.lineChanges && (
-            <span>
-              +{tool.presentation.lineChanges.added} −
-              {tool.presentation.lineChanges.removed}
-            </span>
-          )}
-        {failure && !expanded && (
-          <span className="run-process-tool-failure" title={failure}>
-            {failure}
-          </span>
-        )}
-        {tool.state !== "running" &&
-          elapsed > 0n &&
-          (kind === "bash" || elapsed >= 1000n) && (
-            <span>{durationLabel(elapsed, t)}</span>
-          )}
-        {hasDetails && (
-          <span className="run-process-tool-chevron" aria-hidden="true">
-            <Icon name="chevron" />
-          </span>
-        )}
-      </span>
+      {shown.startedAtMs !== null && (
+        <StepElapsed startedAtMs={shown.startedAtMs} />
+      )}
     </>
   );
+}
 
+/** The live line where no group stands to hold it. */
+export function RunStage({
+  target,
+  connectorNames,
+  cards = none,
+}: {
+  target: LiveTarget;
+  connectorNames: ConnectorNames;
+  cards?: ReadonlySet<string>;
+}) {
+  return (
+    <div className="run-stage run-line">
+      <LiveText target={target} connectorNames={connectorNames} cards={cards} />
+    </div>
+  );
+}
+
+/**
+ * What a message in the conversation still waits for, where its Run's own
+ * line will be and like it. `children` is what can be done about it.
+ */
+export function StartingLine({
+  message = "queue.starting",
+  children,
+}: {
+  message?: MessageId;
+  children?: ReactNode;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="run-line starting-line">
+      <LineIcon>
+        <span className="run-line-dot" />
+      </LineIcon>
+      <span className="run-line-text" data-live="true" role="status">
+        {t(message)}
+      </span>
+      {children && <span className="starting-line-actions">{children}</span>}
+    </div>
+  );
+}
+
+/**
+ * What the Run is in, for a screen reader: the states a person may act on,
+ * and otherwise only that it works. Steps come too fast to be read out.
+ */
+export function RunStageAnnouncement({ target }: { target: LiveTarget }) {
+  const { t } = useI18n();
+  return (
+    <span className="sr-only" role="status">
+      {t(
+        target.kind === "state" ? target.message : "run.activity.waiting_model",
+      )}
+    </span>
+  );
+}
+
+type ReviewFile = (path: string, opener: HTMLButtonElement) => void;
+
+/** A changed file by its name, which opens what changed in it. */
+function ChangedFile({
+  path,
+  onReview,
+}: {
+  path: string;
+  onReview?: ReviewFile;
+}) {
+  const { t } = useI18n();
+  return onReview ? (
+    <button
+      type="button"
+      className="run-changed-file focus-ring"
+      title={path}
+      aria-label={t("file_changes.review_file", { path })}
+      onClick={(event) => onReview(path, event.currentTarget)}
+    >
+      {fileName(path)}
+    </button>
+  ) : (
+    <span title={path}>{fileName(path)}</span>
+  );
+}
+
+function SummaryText({
+  parts,
+  onReview,
+}: {
+  parts: readonly SummaryPart[];
+  onReview: (path: string) => ReviewFile | undefined;
+}) {
+  const { t } = useI18n();
+  return parts.map(({ text, files }, index) => (
+    <span key={index}>
+      {index > 0 && " · "}
+      {text}
+      {files?.map((path, at) => (
+        <span key={path}>
+          {at === 0 ? " " : t("process.file_separator")}
+          <ChangedFile path={path} onReview={onReview(path)} />
+        </span>
+      ))}
+    </span>
+  ));
+}
+
+/** One step of an opened group. */
+function ProcessTool({
+  tool: recorded,
+  connectorNames,
+  approval,
+  incomplete,
+  expanded,
+  onExpandedChange,
+  onReview,
+}: {
+  tool: ToolView;
+  connectorNames: ConnectorNames;
+  /** Who let it run, when that was not left to a person alone. */
+  approval: HandledOperation | null;
+  /** Its Run ended before it did. */
+  incomplete: boolean;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
+  onReview?: ReviewFile;
+}) {
+  const { t, locale } = useI18n();
+  const detailId = useId();
+  const words = recordWords(recorded, connectorNames, t);
+  const name = stepText(words);
+  const tool = namedFailure(
+    recorded,
+    toolDisplayName(recorded, connectorNames, t),
+  );
+  const kind = kindOf(tool);
+  const elapsed = BigInt(tool.elapsedMs);
+  const recordDetails = toolDetailAvailable(tool);
+  const hasDetails = recordDetails || approval !== null;
+  const why = toolFailure(tool, kind);
+  const stopped = stoppedStep(why);
+  const failure =
+    why && !stopped
+      ? "text" in why
+        ? why.text
+        : t(why.message, why.values)
+      : null;
+  const changes =
+    (kind === "write" || kind === "edit") && tool.state === "completed"
+      ? recordedFile(tool)
+      : null;
+  const lines =
+    tool.presentation?.kind === "edit" ? tool.presentation.lineChanges : null;
   return (
     <li data-state={incomplete ? "unfinished" : tool.state}>
-      {hasDetails ? (
-        <button
-          type="button"
-          className="run-process-tool focus-ring"
-          aria-label={t("run.process.toggle_tool", { name: tool.name })}
-          aria-expanded={expanded}
-          aria-controls={expanded ? detailId : undefined}
-          onClick={() => onExpandedChange(!expanded)}
+      <div className="run-step run-line">
+        {hasDetails && (
+          <button
+            type="button"
+            className="run-line-toggle focus-ring"
+            aria-label={t("run.process.toggle_tool", { name })}
+            aria-expanded={expanded}
+            aria-controls={expanded ? detailId : undefined}
+            onClick={() => onExpandedChange(!expanded)}
+          />
+        )}
+        <LineIcon>
+          <Icon name={stepIcons[kind]} />
+        </LineIcon>
+        <span
+          className="run-line-text"
+          data-live={(tool.state === "running" && !incomplete) || undefined}
+          title={changes && onReview ? undefined : (words.full ?? undefined)}
         >
-          {content}
-        </button>
-      ) : (
-        <div className="run-process-tool">{content}</div>
+          {changes && onReview ? (
+            <>
+              {words.verb} <ChangedFile path={changes} onReview={onReview} />
+            </>
+          ) : (
+            name
+          )}
+        </span>
+        {(tool.state === "failed" || incomplete) && (
+          <span
+            className={
+              incomplete || stopped ? "run-step-state" : "run-step-failed"
+            }
+          >
+            {t(
+              incomplete
+                ? "process.incomplete"
+                : stopped
+                  ? "process.failure.stopped"
+                  : "process.step_failed",
+            )}
+          </span>
+        )}
+        <span className="run-step-meta">
+          {lines && (
+            <span>
+              +{lines.added} −{lines.removed}
+            </span>
+          )}
+          {tool.state !== "running" && elapsed >= 1000n && (
+            <span>{durationText(locale, elapsed, t)}</span>
+          )}
+          <LineChevron opens={hasDetails} />
+        </span>
+      </div>
+      {failure && !expanded && (
+        <p className="run-step-reason" title={failure}>
+          {failure}
+        </p>
       )}
-      {hasDetails && expanded && <ToolDetailView id={detailId} tool={tool} />}
+      {hasDetails && expanded && (
+        <div id={detailId} className="run-step-details">
+          {recordDetails && <ToolDetailView tool={tool} name={name} />}
+          {approval && (
+            <p className="run-step-approval">
+              <StepApproval operation={approval} />
+            </p>
+          )}
+        </div>
+      )}
     </li>
   );
 }
 
-function kindForName(name: string): ProcessToolKind {
-  if (name.startsWith("mcp__")) return "mcp";
-  const normalized = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
-  return processToolKinds.find((kind) => kind === normalized) ?? "other";
-}
-function keyFor(
-  kind: ProcessToolKind,
-  state: "completed" | "failed" | "running" | "count" | "one",
-): MessageId {
-  return `process.${kind}.${state}`;
-}
-function targetLabel(kind: ProcessToolKind, target: string | null) {
-  if (kind === "web_fetch" && target) {
-    try {
-      return new URL(target).hostname || target;
-    } catch {
-      return target;
-    }
-  }
-  if (kind === "mcp")
-    return target?.replace(/^mcp__/, "").replaceAll("__", " · ");
-  return target;
-}
-function durationLabel(ms: bigint, t: I18nValue["t"]) {
-  const n = ms / 1000n;
-  if (n === 0n) return t("process.less_second");
-  if (n === 1n) return t("process.one_second");
-  return t("process.seconds", { n: String(n) });
-}
-function groupTitle(s: ProcessSegment, t: I18nValue["t"]) {
-  const kinds = Object.keys(s.tools) as ProcessToolKind[];
-  const count = Object.values(s.tools).reduce((a, b) => a + b, 0);
-  if (s.failed || s.unfinished || s.runningCount)
-    return [
-      t(count === 1 ? "process.one_call" : "process.calls", { n: count }),
-      s.failed && t("process.failed", { n: s.failed }),
-      s.unfinished && t("process.unfinished", { n: s.unfinished }),
-      s.runningCount && t("process.parallel", { n: s.runningCount }),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  if (count === 1 && s.firstTool)
-    return [
-      t(keyFor(s.firstTool.kind, "completed")),
-      targetLabel(s.firstTool.kind, s.firstTool.target),
-    ]
-      .filter(Boolean)
-      .join(" ");
-  if (kinds.length > 2) return t("process.kinds", { n: kinds.length });
-  return kinds
-    .map((kind) =>
-      t(keyFor(kind, s.tools[kind] === 1 ? "one" : "count"), {
-        n: s.tools[kind]!,
-      }),
-    )
-    .join(" · ");
-}
-
-export function RunStage({
-  presentation,
-  synchronized,
-  requestingStop,
-  reviewingPermission,
-  runningTool,
-}: {
-  presentation: RunPresentation;
-  synchronized: boolean;
-  requestingStop: boolean;
-  reviewingPermission: boolean;
-  runningTool?: ProcessSegment["running"];
-}) {
-  const { t, locale } = useI18n();
-  const activity = presentation.activity;
-  if (!activity) return null;
-  // Streaming text shows its own progress. Every other activity keeps the
-  // line, whether or not the Agent has explained what it is doing.
-  if (synchronized && !requestingStop && activity.kind === "writing_response")
-    return null;
-  const title = !synchronized
-    ? t("run.activity.unsynchronized")
-    : requestingStop && activity.kind !== "stopping"
-      ? t("run.activity.requesting_stop")
-      : activity.kind === "waiting_user" && reviewingPermission
-        ? t("task.phase.reviewing")
-        : activity.kind === "executing_tools" && runningTool
-          ? [
-              t(keyFor(runningTool.kind, "running")),
-              targetLabel(runningTool.kind, runningTool.target),
-            ]
-              .filter(Boolean)
-              .join(" ")
-          : t(
-              activityMessage(activity, presentation.runningToolName),
-              activity.kind === "executing_tools" && activity.inFlight !== null
-                ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
-                : undefined,
-            );
+/** Rows that open nothing keep its place, so what is beside it lines up. */
+function LineChevron({ opens = true }: { opens?: boolean }) {
   return (
-    <section className="run-process run-stage" data-active={synchronized}>
-      <ProcessHeader
-        active={synchronized}
-        title={title}
-        detail={
-          synchronized && !requestingStop && activityDetail(activity, locale, t)
-        }
-      />
-    </section>
+    <span className="run-line-chevron" aria-hidden="true">
+      {opens && <Icon name="chevron-right" />}
+    </span>
   );
 }
 
+/**
+ * A stretch of work between two texts, in one line: what it does now while
+ * it is the Run's current one, and what it did from then on. The line opens
+ * to its steps, and each step to its own details.
+ */
 export function RunProcess({
   segment,
+  connectorNames,
   toolSource,
-  terminal = false,
+  live = null,
+  active = false,
+  stopped = false,
   expanded = false,
   onExpandedChange,
   expandedToolIds,
   onToolExpandedChange,
+  onRecordsShown,
+  cards = none,
+  approvals,
+  refused = none,
+  handled = [],
   fileChanges = null,
   onReviewFileChanges,
 }: {
   segment: ProcessSegment;
+  connectorNames: ConnectorNames;
   toolSource: RunToolSource;
-  terminal?: boolean;
-  /**
-   * Given while the Run is active: the summary row opens the group to show
-   * every call. Only an open group, or one with failed, unfinished or
-   * reviewable calls, reads its records.
-   */
+  /** What the Run does now, when it does it here. */
+  live?: LiveTarget | null;
+  /** The Run still works, so a call without a result is in flight. */
+  active?: boolean;
+  /** The Run ended on this group: why it stopped here shows unasked. */
+  stopped?: boolean;
   expanded?: boolean;
-  onExpandedChange?: (open: boolean) => void;
+  onExpandedChange: (open: boolean) => void;
   expandedToolIds: ReadonlySet<string>;
   onToolExpandedChange: (id: string, open: boolean) => void;
+  /** Called with the group once the records it was reading show. */
+  onRecordsShown?: (group: Element) => void;
+  /** Files whose cards the reply shows: a card is where its name reads. */
+  cards?: ReadonlySet<string>;
+  /** Every answered request of the Run, by the id a step's record names. */
+  approvals: ReadonlyMap<string, HandledOperation>;
+  /** The requests whose steps did not run, each told in a line of its own. */
+  refused?: ReadonlySet<string>;
+  /** Those of the answered ones this group holds. */
+  handled?: readonly HandledOperation[];
   fileChanges?: RunFileChanges | null;
-  onReviewFileChanges?: (path: string, opener: HTMLButtonElement) => void;
+  onReviewFileChanges?: ReviewFile;
 }) {
   const { t } = useI18n();
   const bodyId = useId();
-  const open = onExpandedChange !== undefined && expanded;
-  const hasFileAudit = Boolean(
-    onReviewFileChanges &&
-    fileChanges?.changes.length &&
-    (segment.tools.edit || segment.tools.write),
-  );
-  const showDetails =
-    open || hasFileAudit || segment.failed > 0 || segment.unfinished > 0;
+  const textId = useId();
+  // Only an opened group, or the one the Run stopped in, reads its records.
+  const reasons =
+    stopped && (segment.unfinished > 0 || segment.lastTool?.state === "failed");
+  const showDetails = expanded || reasons;
   const { page, retry } = useProcessGroup(toolSource, segment, showDetails);
-  const details = page?.entries.flatMap((entry) => {
-    if (!("id" in entry)) return [];
-    const auditPath = hasFileAudit
-      ? fileMutationAuditPath(entry, fileChanges)
-      : null;
-    if (
-      !open &&
-      !auditPath &&
-      entry.state !== "failed" &&
-      !(terminal && entry.state === "running")
-    )
-      return [];
-    return [{ tool: entry, auditPath }];
-  });
+  const loading = showDetails && (!page || page.status === "loading");
+  const lastRecord = page?.entries.find(
+    ({ order }) => order === segment.lastTool?.order,
+  );
+  const summary = live
+    ? null
+    : groupSummary(
+        segment,
+        cards,
+        connectorNames,
+        t,
+        reasons && page?.status !== "error",
+        // Only its record tells a stopped step from a failed one, and one read
+        // before the step ended does not yet.
+        reasons &&
+          page?.status !== "error" &&
+          (lastRecord?.state !== "failed" ||
+            stoppedStep(toolFailure(lastRecord, kindOf(lastRecord)))),
+      );
+  const group = useRef<HTMLElement>(null);
+  const wasLoading = useRef(false);
+  useLayoutEffect(() => {
+    if (wasLoading.current && !loading && group.current)
+      onRecordsShown?.(group.current);
+    wasLoading.current = loading;
+  }, [loading, onRecordsShown]);
+  if (!live && !summary && !expanded) return null;
+  const reviewed = (path: string) =>
+    fileChanges?.changes.some((change) => change.displayPath === path)
+      ? onReviewFileChanges
+      : undefined;
+  const steps = (page?.entries ?? []).filter(
+    (tool) =>
+      // A file handed over is its card, and a refused step its own line.
+      !(kindOf(tool) === "deliver_file" && tool.state === "completed") &&
+      !(tool.approvalRequestId !== null && refused.has(tool.approvalRequestId)),
+  );
+  const shown = expanded
+    ? steps
+    : steps.filter(
+        (tool) =>
+          (tool.state === "running" && !active) ||
+          (tool.state === "failed" && tool.order === segment.lastTool?.order),
+      );
+  const linked = new Set(steps.map((tool) => tool.approvalRequestId));
+  const loose = handled.filter(
+    ({ requestId, order }) =>
+      !linked.has(requestId) &&
+      // Its step is still to start.
+      !(active && BigInt(order) > BigInt(segment.lastOrder)),
+  );
   return (
     <section
+      ref={group}
       className="run-process run-process-group"
-      data-expanded={onExpandedChange ? open : undefined}
+      data-records-loading={loading || undefined}
+      data-expanded={expanded}
       data-first-order={segment.firstOrder}
     >
-      <ProcessHeader
-        title={groupTitle(segment, t)}
-        active={false}
-        expanded={open}
-        controls={bodyId}
-        onToggle={onExpandedChange && (() => onExpandedChange(!open))}
-      />
+      <div className="run-line">
+        <button
+          type="button"
+          className="run-line-toggle focus-ring"
+          aria-labelledby={textId}
+          aria-expanded={expanded}
+          aria-controls={expanded ? bodyId : undefined}
+          onClick={() => onExpandedChange(!expanded)}
+        />
+        <span id={textId} className="run-line-body">
+          {live ? (
+            <LiveText
+              target={live}
+              connectorNames={connectorNames}
+              cards={cards}
+            />
+          ) : (
+            summary && (
+              <>
+                <LineIcon>
+                  <Icon name={stepIcons[summary.kind]} />
+                </LineIcon>
+                <span
+                  className="run-line-text"
+                  title={summaryText(summary.parts, t)}
+                >
+                  <SummaryText parts={summary.parts} onReview={reviewed} />
+                </span>
+              </>
+            )
+          )}
+        </span>
+        <LineChevron />
+      </div>
       {showDetails &&
-        (!page || page.status === "loading" ? (
+        (!page || loading ? (
           <p id={bodyId} className="run-process-tools-status" role="status">
             {t("run.process.tools_loading")}
           </p>
@@ -578,26 +697,44 @@ export function RunProcess({
             <button
               type="button"
               className="run-process-tools-action"
+              aria-controls={bodyId}
               onClick={retry}
             >
               {t("run.process.tools_retry")}
             </button>
           </p>
-        ) : details && details.length > 0 ? (
-          <ul id={bodyId} className="run-process-tools">
-            {details.map(({ tool, auditPath }) => (
-              <ProcessTool
-                key={tool.order}
-                tool={tool}
-                terminal={terminal}
-                auditPath={auditPath}
-                expanded={expandedToolIds.has(tool.id)}
-                onExpandedChange={(open) => onToolExpandedChange(tool.id, open)}
-                onReviewFileChanges={onReviewFileChanges}
-              />
-            ))}
-          </ul>
-        ) : null)}
+        ) : (
+          (shown.length > 0 || (expanded && loose.length > 0)) && (
+            <div id={bodyId} className="run-steps">
+              <ul>
+                {shown.map((tool) => (
+                  <ProcessTool
+                    key={tool.order}
+                    tool={tool}
+                    connectorNames={connectorNames}
+                    approval={
+                      (tool.approvalRequestId !== null &&
+                        approvals.get(tool.approvalRequestId)) ||
+                      null
+                    }
+                    incomplete={!active && tool.state === "running"}
+                    expanded={expandedToolIds.has(tool.id)}
+                    onExpandedChange={(open) =>
+                      onToolExpandedChange(tool.id, open)
+                    }
+                    onReview={reviewed(recordedFile(tool) ?? "")}
+                  />
+                ))}
+              </ul>
+              {expanded && loose.length > 0 && (
+                <HandledSteps
+                  identity={`${segment.firstOrder}:handled`}
+                  handled={loose}
+                />
+              )}
+            </div>
+          )
+        ))}
     </section>
   );
 }

@@ -10,7 +10,6 @@ const std = @import("std");
 const log = @import("metawork_log_contract");
 const http = @import("metawork_http_contract");
 const sse = @import("metawork_http_sse");
-const update = @import("metawork_product_update");
 
 /// The device-local mirror of the open API.
 pub const cache_database_name = "message.sqlite";
@@ -1945,8 +1944,21 @@ pub const Storage = enum {
     failed,
 };
 
-/// How long the failed attempt took: the update check's buckets.
-pub const Elapsed = update.Elapsed;
+/// How long the failed attempt took. Buckets, not a measurement: enough to
+/// separate a refused connection from a silent one, with nothing to track.
+pub const Elapsed = enum {
+    under_1s,
+    under_5s,
+    under_15s,
+    over_15s,
+
+    pub fn fromMilliseconds(value: u32) Elapsed {
+        if (value < 1000) return .under_1s;
+        if (value < 5000) return .under_5s;
+        if (value < 15000) return .under_15s;
+        return .over_15s;
+    }
+};
 
 /// Where a failed request stopped and why. Only when the request itself
 /// failed; an answered request that could not be used carries none.
@@ -2458,6 +2470,16 @@ pub const Runtime = struct {
         self.* = undefined;
     }
 
+    /// One call from Application, where running out of memory stops the
+    /// Inbox: a projection that cannot be rebuilt is cleared rather than
+    /// left describing an older binding. Whether the projection changed.
+    pub fn dispatchOrStop(self: *Runtime, value: Call) bool {
+        return self.dispatch(value) catch {
+            self.stop();
+            return true;
+        };
+    }
+
     /// One call from Application; whether the projection changed.
     pub fn dispatch(self: *Runtime, value: Call) std.mem.Allocator.Error!bool {
         const previous = self.state();
@@ -2669,6 +2691,29 @@ pub const Runtime = struct {
 
     pub fn accepts(self: *const Runtime, binding: u64) bool {
         return self.available and self.bound and binding == self.binding;
+    }
+
+    /// Whether a handoff on this binding may act for `account`: the binding
+    /// is current, not waiting to be reauthorized, and scoped to it.
+    pub fn handoffAccount(self: *const Runtime, binding: u64, account: []const u8) bool {
+        if (!self.accepts(binding) or self.state() == .reauthorize) return false;
+        const scope = self.account_scope orelse return false;
+        return std.mem.eql(u8, &scope, account);
+    }
+
+    /// The account scope of the current binding.
+    pub fn boundAccountScope(self: *const Runtime) ?Scope {
+        return self.account_scope;
+    }
+
+    /// The Task detail `recordDetail` last verified, while it holds.
+    pub fn verifiedTask(self: *const Runtime) ?VerifiedTask {
+        return self.verified_task;
+    }
+
+    /// The handoff that observed the verified detail did not take it.
+    pub fn forgetVerifiedTask(self: *Runtime) void {
+        self.verified_task = null;
     }
 
     pub fn state(self: *const Runtime) State {
@@ -5320,4 +5365,11 @@ test "in the background the connection stays and still brings work; returning to
     try testing.expectEqual(CommandOutcome.rejected, outcome);
     _ = d.call(.{ .set_active = .{ .now_ms = d.now + Limits.resume_after_ms, .active = true } });
     try testing.expect(d.pending(.head_pull) and d.pending(.unread_refresh));
+}
+
+test "inbox failed attempts keep their duration as a bucket" {
+    try std.testing.expectEqual(Elapsed.under_1s, Elapsed.fromMilliseconds(999));
+    try std.testing.expectEqual(Elapsed.under_5s, Elapsed.fromMilliseconds(1000));
+    try std.testing.expectEqual(Elapsed.under_15s, Elapsed.fromMilliseconds(14_999));
+    try std.testing.expectEqual(Elapsed.over_15s, Elapsed.fromMilliseconds(15_000));
 }

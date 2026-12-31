@@ -51,6 +51,7 @@ export async function runScheduledTasksVertical({
   const definition = async (title, recurrence) => ({
     title,
     modelSelection: await modelSelection(),
+    reasoningEffort: null,
     approvalMode: "manual",
     input: { kind: "text", text: title },
     recurrence,
@@ -338,7 +339,7 @@ export async function runScheduledTasksVertical({
   );
   await verifyCustomSource();
   const bytes = await readFile(
-    join(dataRoot, "workbench", "scheduled-tasks.json"),
+    join(dataRoot, "settings", "scheduled-tasks.json"),
     "utf8",
   );
   assert.equal(JSON.parse(bytes).schema_version, 1);

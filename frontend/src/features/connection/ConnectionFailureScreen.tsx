@@ -15,7 +15,6 @@ export function ConnectionFailureScreen({
   retryable,
   retrying,
   onRetry,
-  onReport,
 }: {
   titleId: MessageId;
   helpId: MessageId;
@@ -24,7 +23,6 @@ export function ConnectionFailureScreen({
   retryable: boolean;
   retrying: boolean;
   onRetry: () => void;
-  onReport?: () => void;
 }) {
   const { locale, setLocale, t } = useI18n();
 
@@ -80,10 +78,12 @@ export function ConnectionFailureScreen({
           <span className="connection-failure-symbol" aria-hidden="true">
             <Icon name="warning" />
           </span>
-          <h1 id="connection-failure-title">{t(titleId)}</h1>
-          <p className="connection-failure-body" role="alert">
-            {t(helpId)}
-          </p>
+          <div role="alert">
+            <h1 id="connection-failure-title">{t(titleId)}</h1>
+            {titleId !== "connection.failed" && (
+              <p className="connection-failure-body">{t(helpId)}</p>
+            )}
+          </div>
           {retryable && (
             <Button
               autoFocus
@@ -94,11 +94,6 @@ export function ConnectionFailureScreen({
               onClick={onRetry}
             >
               {t(retrying ? "connection.retrying" : "connection.retry")}
-            </Button>
-          )}
-          {onReport && (
-            <Button type="button" variant="secondary" onClick={onReport}>
-              {t("report.report_error")}
             </Button>
           )}
           {(sourceId || diagnostic) && (

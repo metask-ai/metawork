@@ -20,7 +20,8 @@ export function ConfirmationNotice({
   onConfirm,
 }: {
   message: string;
-  detail: string;
+  /** What the action does to what is there. */
+  detail?: string;
   actionLabel: string;
   dialogTitle: string;
   dialogDescription: string;
@@ -64,7 +65,7 @@ export function ConfirmationNotice({
         <Icon name="warning" />
         <div className="confirmation-notice-copy">
           <span>{message}</span>
-          {actionAvailable && <small>{detail}</small>}
+          {actionAvailable && detail && <small>{detail}</small>}
           {error && <small role="status">{error}</small>}
         </div>
         {actionAvailable && (

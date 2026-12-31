@@ -220,6 +220,7 @@ pub const EventPump = struct {
         self.next_order += 1;
         var queued = envelope;
         if (queued.sequence == 0) queued.sequence = self.next_order;
+        queued.queued_boot_ms = std.math.cast(u64, std.Io.Timestamp.now(self.io, .boot).toMilliseconds());
         self.entries[slot] = .{ .envelope = queued, .order = self.next_order, .class = class };
         self.count += 1;
         self.bytes += envelope.ownedBytes();

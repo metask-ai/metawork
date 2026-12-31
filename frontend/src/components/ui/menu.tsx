@@ -1,14 +1,34 @@
 import { Menu as BaseMenu } from "@base-ui/react/menu";
-import type { ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 
+import { useOpenMenu } from "./open-menus.ts";
 import { cn, focusRing } from "./utils.ts";
 
 type MenuItemProps = ComponentProps<typeof BaseMenu.Item> & {
   variant?: "default" | "danger";
 };
 
+function MenuRoot({
+  onOpenChange,
+  ...props
+}: Omit<ComponentProps<typeof BaseMenu.Root>, "actionsRef">) {
+  const actions = useRef<BaseMenu.Root.Actions | null>(null);
+  const [open, setOpen] = useState(props.defaultOpen ?? false);
+  useOpenMenu(props.open ?? open, () => actions.current?.close());
+  return (
+    <BaseMenu.Root
+      {...props}
+      actionsRef={actions}
+      onOpenChange={(next, details) => {
+        setOpen(next);
+        onOpenChange?.(next, details);
+      }}
+    />
+  );
+}
+
 export const Menu = {
-  Root: BaseMenu.Root,
+  Root: MenuRoot,
   SubmenuRoot: BaseMenu.SubmenuRoot,
   SubmenuTrigger: ({
     className,
@@ -60,7 +80,7 @@ export const Menu = {
     <BaseMenu.Popup
       className={cn(
         "ui-popup-motion",
-        "grid min-w-40 rounded-[10px] border border-(--ui-border) bg-(--ui-surface-panel) p-[5px] text-[length:var(--text-label)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
+        "grid min-w-40 rounded-[10px] border border-(--ui-border) bg-(--ui-surface-panel) p-[5px] text-[length:var(--text-control)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}
       {...props}
@@ -84,7 +104,10 @@ export const Menu = {
     ...props
   }: ComponentProps<typeof BaseMenu.GroupLabel>) => (
     <BaseMenu.GroupLabel
-      className={cn("px-2 py-1 text-xs text-(--ui-content-muted)", className)}
+      className={cn(
+        "px-2 py-1 text-[length:var(--text-label)] text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),

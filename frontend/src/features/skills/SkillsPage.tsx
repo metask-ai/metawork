@@ -820,7 +820,10 @@ export function SkillsPage({
               ? t("skills.source_directory_error", {
                   reason: t(`skills.directory_error.${sourceError}`),
                 })
-              : t("skills.catalog_unavailable")}
+              : management.enablementAvailability === "read_failed" ||
+                  management.enablementAvailability === "corrupt"
+                ? t("skills.enablement_read_failed")
+                : t("skills.catalog_unavailable")}
           </p>
         )}
         {enablementError && !detailEnablementFailed && (
@@ -840,7 +843,10 @@ export function SkillsPage({
                 management.availability === "write_failed" ||
                   management.availability === "outcome_unknown"
                   ? "skills.restart_recovery_body"
-                  : "skills.unavailable_body",
+                  : management.availability === "read_failed" ||
+                      management.availability === "corrupt"
+                    ? "skills.read_failed_body"
+                    : "skills.unavailable_body",
               )}
             </p>
           </div>

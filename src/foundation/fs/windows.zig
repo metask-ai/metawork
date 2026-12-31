@@ -121,7 +121,12 @@ pub fn rename(io: Io, from_dir: Io.Dir, from: []const u8, to_dir: Io.Dir, to: []
             .POSIX_SEMANTICS = true,
             .IGNORE_READONLY_ATTRIBUTE = true,
         },
-        .RootDirectory = to_dir.handle,
+        // A rename that stays in its directory names no root, as
+        // FILE_RENAME_INFORMATION documents. With a root the system first
+        // opens that directory to add an entry, sharing read and write only,
+        // so any other handle on it that may delete it, or that refuses
+        // writers, fails the rename with SHARING_VIOLATION.
+        .RootDirectory = if (from_dir.handle == to_dir.handle) null else to_dir.handle,
         .FileNameLength = @intCast(to_w.len * @sizeOf(w.WCHAR)),
         .FileName = undefined,
     };
@@ -390,6 +395,48 @@ pub const testing = if (builtin.is_test) struct {
         if (w.ntdll.NtQueryInformationFile(handle, &iosb, &mode, @sizeOf(w.FILE.MODE), .Mode) != .SUCCESS)
             return error.QueryFailed;
         return mode;
+    }
+
+    pub const Held = struct {
+        handle: w.HANDLE,
+
+        pub fn release(self: Held) void {
+            w.CloseHandle(self.handle);
+        }
+    };
+
+    /// Another handle on `dir` itself that may delete it and shares
+    /// everything, as a second owner of the directory could hold.
+    pub fn holdForDelete(dir: Io.Dir) !Held {
+        const same: [0]u16 = .{};
+        return switch (open(dir.handle, &same, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true }, .SYNCHRONIZE = true } }, .OPEN, .{
+            .DIRECTORY_FILE = true,
+            .IO = .SYNCHRONOUS_NONALERT,
+        })) {
+            .handle => |handle| .{ .handle = handle },
+            .status => error.OpenFailed,
+        };
+    }
+
+    /// Another handle on `dir` itself that lists it and lets others read
+    /// and delete it, but not write: any open for adding entries, such as
+    /// the flush of a parent, then fails with SHARING_VIOLATION.
+    pub fn holdAgainstWriters(dir: Io.Dir) !Held {
+        const same: [0]u16 = .{};
+        var handle: w.HANDLE = undefined;
+        var iosb: w.IO_STATUS_BLOCK = undefined;
+        const attributes: w.OBJECT.ATTRIBUTES = .{
+            .RootDirectory = dir.handle,
+            .Attributes = .{ .INHERIT = false },
+            .ObjectName = @constCast(&w.UNICODE_STRING.init(&same)),
+        };
+        const access: w.ACCESS_MASK = .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true } }, .STANDARD = .{ .SYNCHRONIZE = true } };
+        const status = w.ntdll.NtCreateFile(&handle, access, &attributes, &iosb, null, .{ .NORMAL = true }, .{ .READ = true, .DELETE = true }, .OPEN, .{
+            .DIRECTORY_FILE = true,
+            .IO = .SYNCHRONOUS_NONALERT,
+        }, null, 0);
+        if (status != .SUCCESS) return error.OpenFailed;
+        return .{ .handle = handle };
     }
 
     /// A directory junction `name` to the absolute `target`, which needs no

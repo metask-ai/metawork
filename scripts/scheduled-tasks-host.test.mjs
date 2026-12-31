@@ -128,6 +128,7 @@ function scheduleSnapshot(change = () => undefined) {
         modelRef: { sourceId: "metask", modelId: "old-model" },
         sourceGeneration: "1",
         protocol: "anthropic_messages",
+        reasoningEffort: null,
       },
       input: { kind: "text", text: "Review every line", redacted: false },
       recurrence: {
@@ -288,7 +289,7 @@ test("a failure waits for the committed view too, then shows on the page", async
   );
 });
 
-// Plan §5.2, D9: these results reached the page before the migration.
+// A result of an older generation never reaches the page.
 
 test("a result that arrives in a newer generation is dropped: no refresh, no Task opened", async (ctx) => {
   const reply = deferred();
@@ -370,7 +371,7 @@ test("store recovery confirmed after the session became unavailable is not sent"
   assert.deepEqual(sent, []);
 });
 
-// Run now opens the Task it started (plan §10.8, after migration 1).
+// Run now opens the Task it started.
 
 /** The snapshot after the Host started Task 9 for the schedule. */
 function startedSnapshot(change = () => undefined) {
@@ -495,7 +496,7 @@ test("a Run now the Host refuses opens nothing and says why", async (ctx) => {
 
 // Without the generation key: the page that sent a command stays mounted
 // in the new generation, and its own cleanup must end what it holds in
-// flight once the old result arrives (plan §10.10, the stale rejection).
+// flight once the old result arrives (the stale rejection).
 
 /** The page with the feature's commands, as one generation's page. */
 function UnkeyedScheduledTasksPage({ snapshot }) {

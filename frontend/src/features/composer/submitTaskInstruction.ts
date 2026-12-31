@@ -1,4 +1,5 @@
 import type {
+  InputDelivery,
   TaskCreateResult,
   TaskRunInput,
   SendInputResult,
@@ -33,6 +34,7 @@ type SessionOptions = {
     operationId: string,
     taskId: string,
     input: TaskRunInput,
+    delivery: InputDelivery,
   ) => Promise<SendInputResult>;
   stop: (taskId: string) => Promise<unknown>;
   current: () => boolean;
@@ -98,6 +100,7 @@ export class TaskSubmissionSession {
     input: TaskRunInput,
     onTarget: (taskId: string) => void,
     onCancelled: () => void = () => undefined,
+    delivery: InputDelivery = "next_run",
   ): Promise<TaskSubmissionResult> {
     if (this.pending.size >= maxLocalTaskSubmissions)
       return { kind: "create_rejected", reason: "capacity_reached" };
@@ -123,7 +126,12 @@ export class TaskSubmissionSession {
       onTarget(taskId);
       // Invoked in click/identity-promise registration order, independently
       // of all preceding send responses. The Bridge owns transport ordering.
-      const result = await this.options.send(operationId, taskId, input);
+      const result = await this.options.send(
+        operationId,
+        taskId,
+        input,
+        delivery,
+      );
       if (!this.options.current()) return { kind: "unknown", taskId };
       return result.outcome === "accepted"
         ? { kind: "accepted", taskId }

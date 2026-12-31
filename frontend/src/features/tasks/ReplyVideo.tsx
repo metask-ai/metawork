@@ -1,226 +1,757 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import type {
-  FilePreviewVideo,
+  FilePreviewPlayback,
   FileTarget,
 } from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
+import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { useEventCallback } from "../../components/ui/useEventCallback.ts";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import { fileName } from "./FileCard.tsx";
+import { itemSlots, navigateMedia, type MediaSlot } from "./media-grid.ts";
+import { MediaChoices } from "./MediaChoices.tsx";
+import { MediaStatusTile } from "./MediaStatusTile.tsx";
 import {
   menuFile,
-  previewNotInline,
   type FileDescriber,
   type FilePreviewLoader,
 } from "./reply-files.ts";
+import { playbackId, usePlaybackSource, useVisible } from "./playback.ts";
 
-type Props = {
+export type ReplyVideoItem = {
   target: FileTarget;
   displayPath: string;
   openable?: boolean;
+  /** A new one is other content: the video is read again. */
+  contentVersion?: string | null;
+};
+type Options = {
   load: FilePreviewLoader;
   describe?: FileDescriber;
-  thumbnail?: boolean;
-  onOpen?: (opener: HTMLButtonElement) => void;
 };
+type GroupProps = Options & {
+  items: ReplyVideoItem[];
+  /** The tiles in reading order; by default the items in theirs. */
+  slots?: readonly MediaSlot[];
+  /** What the group stays across new tiles; by default its first video. */
+  identity?: string;
+};
+type Still = HTMLCanvasElement;
+type MediaSize = { width: number; height: number };
 
-/** A video of the reply: one the Host generated, or one that was delivered. */
-export function ReplyVideo(props: Props) {
-  return (
-    <FileMenuScope
-      className="reply-media"
-      resetKey={JSON.stringify(props.target)}
-    >
-      <ReplyVideoContent {...props} />
-    </FileMenuScope>
-  );
-}
-
-function ReplyVideoContent({
-  target,
-  displayPath,
-  openable,
-  load,
-  describe,
-  thumbnail = false,
-  onOpen,
-}: Props) {
-  const { t } = useI18n();
-  const root = useRef<HTMLDivElement>(null);
-  const [near, setNear] = useState(false);
-  const [playable, setPlayable] = useState(false);
-  const identity = JSON.stringify(target);
-  const [notInline, setNotInline] = useState<string | null>(null);
-  const trigger = useFileMenuTrigger(
-    menuFile(target, displayPath, { openable }),
-  );
-  const asCard = notInline === identity;
-  useEffect(() => {
-    const element = root.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      setNear(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => setNear(entries.some((entry) => entry.isIntersecting)),
-      { rootMargin: "240px" },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [asCard]);
-  if (asCard)
-    return (
-      <DescribedFileCard
-        target={target}
-        displayPath={displayPath}
-        openable={openable}
-        describe={describe}
-      />
-    );
+/** The grid of a reply's media: each slot a square tile, in order. */
+function MediaGrid({
+  slots,
+  className,
+  gridRef,
+  tile,
+}: {
+  slots: readonly MediaSlot[];
+  className: string;
+  gridRef?: RefObject<HTMLDivElement | null>;
+  tile: (item: number) => ReactNode;
+}) {
   return (
     <div
-      ref={root}
-      role="group"
-      aria-label={fileName(displayPath)}
-      // The player's own controls take the focus once there are any.
-      tabIndex={thumbnail ? undefined : near && playable ? -1 : 0}
-      className={
-        thumbnail
-          ? "reply-video reply-video-thumbnail"
-          : "reply-video focus-ring"
-      }
-      {...trigger}
+      ref={gridRef}
+      className={`${className} reply-media-grid`}
+      onKeyDown={navigateMedia}
     >
-      {thumbnail ? (
-        <button
-          type="button"
-          className="reply-video-thumbnail-open focus-ring"
-          aria-label={t("file_preview.open", { path: displayPath })}
-          onClick={(event) => onOpen?.(event.currentTarget)}
-          disabled={!onOpen}
-        >
-          {near && (
-            <VideoPlayer
-              key={identity}
-              identity={identity}
-              load={load}
-              onPlayable={setPlayable}
-              onNotInline={() => setNotInline(identity)}
-              thumbnail
-            />
-          )}
-          <span className="reply-video-play-mark">
-            <Icon name="play" />
-          </span>
-        </button>
-      ) : (
-        near && (
-          <VideoPlayer
-            key={identity}
-            identity={identity}
-            load={load}
-            onPlayable={setPlayable}
-            onNotInline={() => setNotInline(identity)}
-          />
-        )
+      {slots.map((slot) =>
+        "item" in slot ? (
+          <div
+            key={slot.key}
+            className="reply-media-tile"
+            data-media-item={slot.item}
+          >
+            {tile(slot.item)}
+          </div>
+        ) : (
+          <div key={slot.key} className="reply-media-tile">
+            <MediaStatusTile kind="video" call={slot.call} />
+          </div>
+        ),
       )}
     </div>
   );
 }
 
-function VideoPlayer({
-  identity,
+function capture(video: HTMLVideoElement, cover = false) {
+  const { videoWidth, videoHeight } = video;
+  if (!videoWidth || !videoHeight) return;
+  const frame = document.createElement("canvas");
+  const scale = Math.min(1, 768 / Math.max(videoWidth, videoHeight));
+  frame.width = cover ? Math.max(1, Math.round(videoWidth * scale)) : 120;
+  frame.height = cover ? Math.max(1, Math.round(videoHeight * scale)) : 120;
+  const ctx = frame.getContext("2d");
+  if (!ctx) return;
+  if (cover) {
+    ctx.drawImage(video, 0, 0, frame.width, frame.height);
+    return frame;
+  }
+  const side = Math.min(videoWidth, videoHeight);
+  ctx.drawImage(
+    video,
+    (videoWidth - side) / 2,
+    (videoHeight - side) / 2,
+    side,
+    side,
+    0,
+    0,
+    120,
+    120,
+  );
+  return frame;
+}
+
+/**
+ * Reads a video once it has loaded and has a frame, or has loaded without a
+ * picture. `loadeddata` alone may come before the frame: a draw then leaves the
+ * canvas clear, and in WebKit holds the window for a second. The frame is asked
+ * for as the video mounts, as Chromium no longer answers a paused one later.
+ * `fail` is called when neither comes in 15 seconds in view.
+ */
+function useFirstFrame(
+  read: (video: HTMLVideoElement) => void,
+  fail?: () => void,
+) {
+  const onRead = useEventCallback(read);
+  const onFail = useEventCallback(fail);
+  return useCallback(
+    (video: HTMLVideoElement | null) => {
+      if (!video) return;
+      let loaded = false;
+      let drawn = false;
+      const settle = () => {
+        if (loaded && (drawn || !video.videoWidth)) onRead(video);
+      };
+      const onLoaded = () => {
+        loaded = true;
+        settle();
+      };
+      const frame = video.requestVideoFrameCallback(() => {
+        drawn = true;
+        settle();
+      });
+      video.addEventListener("loadeddata", onLoaded);
+      // Only time in view counts: out of view the page may stand still, and
+      // as it goes on a timer can be due before the frame.
+      let timer: number | undefined;
+      const watch = () => {
+        window.clearTimeout(timer);
+        if (document.visibilityState === "visible")
+          timer = window.setTimeout(() => onFail?.(), 15000);
+      };
+      if (onFail) {
+        watch();
+        document.addEventListener("visibilitychange", watch);
+      }
+      return () => {
+        window.clearTimeout(timer);
+        document.removeEventListener("visibilitychange", watch);
+        video.removeEventListener("loadeddata", onLoaded);
+        video.cancelVideoFrameCallback(frame);
+        video.pause();
+      };
+    },
+    [onRead, onFail],
+  );
+}
+
+function CoverFrame({ frame }: { frame: Still }) {
+  const draw = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      canvas?.getContext("2d")?.drawImage(frame, 0, 0);
+    },
+    [frame],
+  );
+  return (
+    <canvas
+      ref={draw}
+      width={frame.width}
+      height={frame.height}
+      aria-hidden="true"
+    />
+  );
+}
+
+function VideoStill({
+  id,
   load,
-  onPlayable,
-  onNotInline,
-  thumbnail = false,
+  frame,
+  stale = false,
+  publish,
+  index,
 }: {
-  identity: string;
+  id: string;
+  load?: FilePreviewLoader;
+  frame?: Still;
+  /** The frame is of earlier content, and stays until this one's is read. */
+  stale?: boolean;
+  publish?: (frame: Still) => void;
+  index?: number;
+}) {
+  const root = useRef<HTMLSpanElement>(null);
+  const visible = useVisible(root, "0px");
+  const source = usePlaybackSource(
+    "video",
+    id,
+    visible && (!frame || stale) ? load : undefined,
+  );
+  const shown = stale && source.failed ? undefined : frame;
+  const video = useFirstFrame((el) => {
+    const still = capture(el);
+    if (still) publish?.(still);
+    else source.fail?.();
+  }, source.fail);
+  return (
+    <span className="reply-video-still" ref={root} aria-hidden="true">
+      {shown && <CoverFrame frame={shown} />}
+      {source.media ? (
+        <video
+          ref={video}
+          hidden={!!shown}
+          muted
+          playsInline
+          preload="auto"
+          disablePictureInPicture
+          src={source.media.src}
+          onError={source.fail}
+        />
+      ) : (
+        !shown && index
+      )}
+      <span className="reply-video-play-mark">
+        <Icon name="play" />
+      </span>
+    </span>
+  );
+}
+
+function VideoRow({
+  item,
+  load,
+  onOpen,
+}: {
+  item: ReplyVideoItem;
   load: FilePreviewLoader;
-  onPlayable: (playable: boolean) => void;
-  onNotInline: () => void;
-  thumbnail?: boolean;
+  onOpen?: (opener: HTMLButtonElement) => void;
 }) {
   const { t } = useI18n();
-  const [resource, setResource] = useState<FilePreviewVideo | null>(null);
-  const [decoded, setDecoded] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const video = useRef<HTMLVideoElement | null>(null);
-  const release = useRef<(() => void) | undefined>(undefined);
-  const callbacks = useRef({ onPlayable, onNotInline });
-  callbacks.current = { onPlayable, onNotInline };
-  const attach = useCallback((element: HTMLVideoElement | null) => {
-    if (!element) video.current?.pause();
-    video.current = element;
-  }, []);
-
+  const root = useRef<HTMLDivElement>(null);
+  const near = useVisible(root, "240px");
+  const id = playbackId(item);
+  const [still, setStill] = useState<{ id: string; frame: Still }>();
   useEffect(() => {
-    const controller = new AbortController();
-    let unsubscribe: (() => void) | undefined;
-    void load(JSON.parse(identity) as FileTarget, {
-      signal: controller.signal,
-      priority: "prefetch",
-    }).then(
-      (result) => {
-        if (controller.signal.aborted || !result.video?.valid()) {
-          result.release?.();
-          if (controller.signal.aborted) return;
-          if (previewNotInline(result)) callbacks.current.onNotInline();
-          else setFailed(true);
-          return;
-        }
-        release.current = result.release;
-        unsubscribe = result.video.subscribe(() => {
-          video.current?.pause();
-          setResource(null);
-          setFailed(true);
-        });
-        setResource(result.video);
-      },
-      () => {
-        if (!controller.signal.aborted) setFailed(true);
-      },
+    if (!near) setStill(undefined);
+  }, [near]);
+  const trigger = useFileMenuTrigger(
+    menuFile(item.target, item.displayPath, { openable: item.openable }),
+  );
+  return (
+    <div
+      ref={root}
+      className="reply-video reply-video-thumbnail"
+      role="group"
+      aria-label={fileName(item.displayPath)}
+      {...trigger}
+    >
+      <button
+        type="button"
+        className="reply-video-thumbnail-open focus-ring"
+        aria-label={t("file_preview.open", { path: item.displayPath })}
+        onClick={(event) => onOpen?.(event.currentTarget)}
+        disabled={!onOpen}
+      >
+        {near && (
+          <VideoStill
+            id={id}
+            load={load}
+            frame={still?.frame}
+            stale={still?.id !== id}
+            publish={(frame) => setStill({ id, frame })}
+          />
+        )}
+      </button>
+    </div>
+  );
+}
+
+export function ReplyVideo({
+  load,
+  describe,
+  thumbnail,
+  onOpen,
+  ...item
+}: ReplyVideoItem &
+  Options & {
+    thumbnail?: boolean;
+    onOpen?: (opener: HTMLButtonElement) => void;
+  }) {
+  if (!thumbnail)
+    return <ReplyVideoGroup items={[item]} load={load} describe={describe} />;
+  const id = JSON.stringify(item.target);
+  return (
+    <FileMenuScope className="reply-media" resetKey={id}>
+      <VideoRow key={id} item={item} load={load} onOpen={onOpen} />
+    </FileMenuScope>
+  );
+}
+
+/**
+ * The videos of a reply, whatever made them: square tiles that wrap, one
+ * alone too, with a turn's generations among them (`slots`).
+ */
+export function ReplyVideoGroup(props: GroupProps) {
+  if (!props.items.length && !props.slots?.length) return null;
+  return (
+    <VideoGroup
+      key={props.identity ?? JSON.stringify(props.items[0]?.target ?? null)}
+      {...props}
+    />
+  );
+}
+
+function VideoGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
+  const root = useRef<HTMLDivElement>(null);
+  const near = useVisible(root, "240px");
+  const [choice, setChoice] = useState<string>();
+  const ids = items.map((item) => JSON.stringify(item.target));
+  const slots = givenSlots ?? itemSlots(ids);
+  const index = Math.max(0, ids.indexOf(choice ?? ""));
+  const id = ids[index];
+  return (
+    <FileMenuScope
+      className="reply-media"
+      resetKey={id ?? slots.map((slot) => slot.key).join("\n")}
+    >
+      <div ref={root}>
+        {near && items.length > 0 ? (
+          <VideoGallery
+            items={items}
+            slots={slots}
+            ids={items.map(playbackId)}
+            selected={index}
+            load={load}
+            describe={describe}
+            select={(next) => setChoice(ids[next])}
+          />
+        ) : (
+          // Tiles keep their places until the covers are near.
+          <MediaGrid
+            slots={slots}
+            className="reply-video-group"
+            tile={() => <div className="reply-video reply-video-placeholder" />}
+          />
+        )}
+      </div>
+    </FileMenuScope>
+  );
+}
+
+type Cover = { frame: Still; size: MediaSize } | "file" | "error";
+const defaultSize = { width: 16, height: 9 };
+
+function videoSize(video: HTMLVideoElement): MediaSize {
+  const { videoWidth: width, videoHeight: height } = video;
+  return width && height ? { width, height } : defaultSize;
+}
+
+// Watch actual tiles, including those scrolled into the viewer's navigation.
+// Decode one cover at a time so an entire row never pins four video blobs.
+// A video has one cover, with the read (`ids`) it came from: that of earlier
+// content stays until the new one is read.
+function useVideoCovers(
+  keys: string[],
+  ids: string[],
+  row: RefObject<HTMLDivElement | null>,
+  rail: HTMLDivElement | null,
+  load: FilePreviewLoader,
+  layout: string,
+  playingId?: string,
+) {
+  const [covers, setCovers] = useState<
+    ReadonlyMap<string, { id: string; cover: Cover }>
+  >(() => new Map());
+  const [visible, setVisible] = useState<Set<number>>(() => new Set());
+  const count = ids.length;
+  useEffect(() => {
+    const list = rail ?? row.current;
+    // A video alone keeps its own source for its cover: no stills to read.
+    if (count < 2 || !list || typeof IntersectionObserver === "undefined")
+      return;
+    // The viewer lists the videos alone; the reply's grid has generations
+    // among them, and each video's tile names it.
+    const positions = new Map<Element, number>(
+      rail
+        ? Array.from(rail.children, (el, index) => [el, index])
+        : Array.from(list.children).flatMap((el): [Element, number][] => {
+            const item = el.getAttribute("data-media-item");
+            return item === null ? [] : [[el, Number(item)]];
+          }),
     );
-    return () => {
-      controller.abort();
-      unsubscribe?.();
-      release.current?.();
-      release.current = undefined;
-      callbacks.current.onPlayable(false);
-    };
-  }, [identity, load]);
+    const observer = new IntersectionObserver((entries) => {
+      setVisible((previous) => {
+        const next = new Set(previous);
+        for (const entry of entries) {
+          const index = positions.get(entry.target);
+          if (index === undefined) continue;
+          if (entry.isIntersecting) next.add(index);
+          else next.delete(index);
+        }
+        return next;
+      });
+    });
+    for (const element of positions.keys()) observer.observe(element);
+    return () => observer.disconnect();
+  }, [count, row, rail, layout]);
 
-  const shown = Boolean(resource?.valid()) && !failed;
+  const pending =
+    count > 1
+      ? ids.find(
+          (id, index) =>
+            id !== playingId &&
+            covers.get(keys[index])?.id !== id &&
+            (typeof IntersectionObserver === "undefined" || visible.has(index)),
+        )
+      : undefined;
+  const source = usePlaybackSource(
+    "video",
+    pending ?? "",
+    pending ? load : undefined,
+  );
+  const remember = useCallback((id: string, cover: Cover) => {
+    const [target] = JSON.parse(id) as [FileTarget];
+    setCovers((previous) =>
+      new Map(previous).set(JSON.stringify(target), { id, cover }),
+    );
+  }, []);
+  const snapshot = (id: string, el: HTMLVideoElement) => {
+    const frame = capture(el, true);
+    if (frame) remember(id, { frame, size: videoSize(el) });
+    // One that plays itself has no need of a still.
+    else if (count > 1) remember(id, "error");
+  };
   useEffect(() => {
-    callbacks.current.onPlayable(shown && decoded);
-  }, [shown, decoded]);
+    if (pending && source.failed)
+      remember(pending, source.asCard ? "file" : "error");
+  }, [pending, source.failed, source.asCard, remember]);
 
+  return {
+    covers,
+    snapshot,
+    pending,
+    source,
+  };
+}
+
+function playSelected(el: HTMLVideoElement | null) {
+  if (!el) return;
+  for (const other of el.ownerDocument.querySelectorAll<HTMLMediaElement>(
+    "video[controls], audio",
+  )) {
+    if (other !== el && !other.paused) other.pause();
+  }
+  // Native controls remain available if the webview disallows autoplay.
+  void el.play().catch(() => {});
+  return () => el.pause();
+}
+
+function VideoCover({
+  item,
+  strip,
+  opener,
+  size,
+  frame,
+  source,
+  failed,
+  onReady,
+  onFrame,
+  onOpen,
+}: {
+  item: ReplyVideoItem;
+  strip: boolean;
+  opener?: RefObject<HTMLButtonElement | null>;
+  size?: MediaSize;
+  frame?: Still;
+  source?: ReturnType<typeof usePlaybackSource>;
+  failed: boolean;
+  onReady: (el: HTMLVideoElement) => void;
+  onFrame: (el: HTMLVideoElement) => void;
+  onOpen: () => void;
+}) {
+  const { t } = useI18n();
+  const trigger = useFileMenuTrigger(
+    menuFile(item.target, item.displayPath, { openable: item.openable }),
+  );
+  // A damaged file must not prevent later covers from loading.
+  const video = useFirstFrame(onFrame, strip ? source?.fail : undefined);
+  const ratio = size ? size.width / size.height : 16 / 9;
+  // The player can request a grouped video before its lazy cover is ready.
+  const canOpen = !failed && (strip || !!size);
+  return (
+    <div
+      role="group"
+      aria-label={fileName(item.displayPath)}
+      tabIndex={canOpen ? -1 : 0}
+      className="reply-video reply-video-cover focus-ring"
+      {...trigger}
+    >
+      <button
+        type="button"
+        className="reply-video-open focus-ring"
+        ref={opener}
+        aria-label={t("file_preview.open", { path: item.displayPath })}
+        disabled={!canOpen}
+        style={{ "--video-ratio": ratio } as CSSProperties}
+        onClick={onOpen}
+      >
+        {frame && <CoverFrame frame={frame} />}
+        {source?.media && (
+          <video
+            ref={video}
+            muted
+            playsInline
+            preload="auto"
+            aria-hidden="true"
+            disablePictureInPicture
+            src={source.media.src}
+            hidden={!size || !!frame}
+            onLoadedData={(event) => onReady(event.currentTarget)}
+            onError={source.fail}
+          />
+        )}
+        {canOpen && (
+          <span className="reply-video-play-mark">
+            <Icon name="play" />
+          </span>
+        )}
+      </button>
+      {failed && <p role="status">{t("video_preview.failed")}</p>}
+    </div>
+  );
+}
+
+function VideoGallery({
+  items,
+  slots,
+  load,
+  describe,
+  selected,
+  select,
+  ids,
+}: GroupProps & {
+  slots: readonly MediaSlot[];
+  selected: number;
+  select: (index: number) => void;
+  ids: string[];
+}) {
+  const { t } = useI18n();
+  const item = items[selected];
+  // Several videos keep stills only; one keeps its source to play.
+  const strip = items.length > 1;
+  const keys = items.map((item) => JSON.stringify(item.target));
+  const id = ids[selected];
+  const layout = slots.map((slot) => slot.key).join("\n");
+  const row = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const [rail, setRail] = useState<HTMLDivElement | null>(null);
+  const [viewer, setViewer] = useState<"open" | "close" | null>(null);
+  const trigger = useFileMenuTrigger(
+    menuFile(item.target, item.displayPath, { openable: item.openable }),
+  );
+  // One video keeps its cover source for playback. Groups keep only stills
+  // and request the selected file at interactive priority on demand.
+  const source = usePlaybackSource(
+    "video",
+    id,
+    !strip || viewer ? load : undefined,
+    !!viewer,
+  );
+  const { media: video } = source;
+  const [ready, setReady] = useState<{
+    video: FilePreviewPlayback;
+    size: MediaSize;
+  }>();
+  // The player has a frame of its own to show.
+  const [drawn, setDrawn] = useState<FilePreviewPlayback>();
+  const {
+    covers,
+    pending,
+    snapshot,
+    source: coverSource,
+  } = useVideoCovers(
+    keys,
+    ids,
+    row,
+    rail,
+    load,
+    layout,
+    viewer ? id : undefined,
+  );
+  function coverOf(index: number): Cover | undefined {
+    const known = covers.get(keys[index]);
+    // Of earlier content only a still is worth showing.
+    return known?.id === ids[index] || typeof known?.cover === "object"
+      ? known?.cover
+      : undefined;
+  }
+  const selectedCover = coverOf(selected);
+  const size = video && ready?.video === video ? ready.size : undefined;
+  const playerSize =
+    size ??
+    (typeof selectedCover === "object" ? selectedCover.size : defaultSize);
+  const playing = !!video && drawn === video;
+  // The cover stands in for the player until then, unless it is of earlier
+  // content.
+  const standIn =
+    !playing &&
+    !source.failed &&
+    typeof selectedCover === "object" &&
+    covers.get(keys[selected])?.id === id
+      ? selectedCover
+      : undefined;
+  function coverFor(index: number) {
+    const key = ids[index];
+    const cover = coverOf(index);
+    // A video alone shows itself, once it can.
+    const still =
+      typeof cover === "object" && (strip || !(size || source.failed))
+        ? cover
+        : undefined;
+    if (strip ? cover === "file" : source.asCard && !viewer)
+      return <DescribedFileCard {...items[index]} describe={describe} />;
+    return (
+      <VideoCover
+        item={items[index]}
+        strip={strip}
+        opener={index === selected ? opener : undefined}
+        size={still ? still.size : size}
+        frame={still?.frame}
+        source={strip ? (pending === key ? coverSource : undefined) : source}
+        failed={strip ? cover === "error" : source.failed}
+        onReady={(el) => {
+          if (!strip && video) setReady({ video, size: videoSize(el) });
+        }}
+        onFrame={(el) => snapshot(key, el)}
+        onOpen={() => {
+          select(index);
+          setDrawn(undefined);
+          setViewer("open");
+        }}
+      />
+    );
+  }
   return (
     <>
-      {shown && resource && (
-        <video
-          ref={attach}
-          src={resource.src}
-          aria-label={t("video_preview.label")}
-          controls={!thumbnail}
-          aria-hidden={thumbnail || undefined}
-          playsInline
-          preload={thumbnail ? "metadata" : "auto"}
-          disablePictureInPicture
-          controlsList="nodownload noremoteplayback"
-          hidden={!decoded}
-          onLoadedData={() => setDecoded(true)}
-          onError={() => {
-            release.current?.();
-            setFailed(true);
+      <MediaGrid
+        gridRef={row}
+        slots={slots}
+        className="reply-video-group"
+        tile={coverFor}
+      />
+      {viewer && (
+        <Dialog.Root
+          open={viewer === "open"}
+          onOpenChange={(open) => {
+            if (!open) setViewer("close");
           }}
-        />
+          onOpenChangeComplete={(open) => {
+            if (!open) setViewer(null);
+          }}
+        >
+          <MediaLightboxPopup
+            name={fileName(item.displayPath)}
+            identity={id}
+            motion={viewer}
+            finalFocus={opener}
+            navigation={
+              strip && (
+                <MediaChoices
+                  items={items}
+                  selected={selected}
+                  select={select}
+                  onRailChange={setRail}
+                  disabled={viewer === "close"}
+                  render={(_, index) => {
+                    const cover = coverOf(index);
+                    return (
+                      <VideoStill
+                        id={ids[index]}
+                        index={index + 1}
+                        frame={
+                          typeof cover === "object" ? cover.frame : undefined
+                        }
+                      />
+                    );
+                  }}
+                />
+              )
+            }
+            video={
+              video || standIn
+                ? {
+                    ...playerSize,
+                    content: (
+                      <>
+                        {video && (
+                          <video
+                            key={id}
+                            ref={viewer === "open" ? playSelected : undefined}
+                            src={video.src}
+                            controls
+                            playsInline
+                            aria-label={t("video_preview.label")}
+                            disablePictureInPicture
+                            controlsList="nodownload noremoteplayback"
+                            onLoadedMetadata={(event) =>
+                              setReady({
+                                video,
+                                size: videoSize(event.currentTarget),
+                              })
+                            }
+                            onLoadedData={() => setDrawn(video)}
+                            onError={source.fail}
+                            {...trigger}
+                          />
+                        )}
+                        {standIn && <CoverFrame frame={standIn.frame} />}
+                      </>
+                    ),
+                  }
+                : undefined
+            }
+          >
+            {/* Loading shows no text: only screen readers hear it. */}
+            {!playing && (
+              <p
+                className={source.failed ? "media-lightbox-state" : "sr-only"}
+                role="status"
+              >
+                {t(
+                  source.failed
+                    ? "video_preview.failed"
+                    : "file_preview.loading",
+                )}
+              </p>
+            )}
+          </MediaLightboxPopup>
+        </Dialog.Root>
       )}
-      {failed && <p role="status">{t("video_preview.failed")}</p>}
     </>
   );
 }

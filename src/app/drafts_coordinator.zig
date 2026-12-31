@@ -10,6 +10,7 @@ const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const fs = @import("metawork_fs_contract");
 const drafts = @import("metawork_product_drafts");
+const data_directories = @import("data_directories.zig");
 
 const format = drafts.format;
 const legacy = drafts.legacy_handoff_import;
@@ -126,14 +127,15 @@ pub const Coordinator = struct {
     /// Each handoff record's Renderer encoding.
     handoffs: std.AutoArrayHashMapUnmanaged(format.OperationId, []u8) = .empty,
 
-    /// Opens the store of the history read at startup, removes what the
-    /// history no longer reaches, takes stock and starts the thread. Called
-    /// before Bridge ingress opens. Leaves the coordinator unavailable when
-    /// the history or the directory is not usable.
-    pub fn start(self: *Coordinator, files: fs.Files, data_root: std.Io.Dir, live: ?drafts.store.Store.Live) void {
+    /// Opens the store of the history read at startup in the absolute
+    /// `directory`, the drafts' own, removes what the history no longer
+    /// reaches, takes stock and starts the thread. Called before Bridge
+    /// ingress opens. Leaves the coordinator unavailable when the history or
+    /// the directory is not usable.
+    pub fn start(self: *Coordinator, files: fs.Files, directory: []const u8, live: ?drafts.store.Store.Live) void {
         std.debug.assert(self.store == null and self.thread == null);
         const identity = self.history.identity_fn(self.history.context) orelse return;
-        self.store = drafts.Store.open(self.allocator, self.io, files, data_root, identity, self.log_sink);
+        self.store = drafts.Store.open(self.allocator, self.io, files, data_directories.open(self.io, files, directory, .{}), identity, self.log_sink);
         const store = &self.store.?;
         if (!store.available()) return;
         if (live) |value| _ = store.prune(value);
@@ -603,6 +605,12 @@ const fs_engine = @import("metawork_fs_engine");
 const test_identity = "00112233445566778899aabbccddeeff".*;
 const test_op = "0123456789abcdef0123456789abcdef".*;
 
+const test_directory = data_directories.Directory.drafts.name();
+
+fn openTestStore(files: fs.Files, data_root: std.Io.Dir) drafts.Store {
+    return drafts.Store.open(testing.allocator, testing.io, files, files.ensureDir(testing.io, data_root, test_directory, null), test_identity, null);
+}
+
 const Fixture = struct {
     tmp: testing.TmpDir,
     engine: fs_engine.Engine,
@@ -618,18 +626,18 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture) drafts.Store {
-        return drafts.Store.open(testing.allocator, testing.io, self.engine.files(0), self.tmp.dir, test_identity, null);
+        return openTestStore(self.engine.files(0), self.tmp.dir);
     }
 
     fn writeRaw(self: *Fixture, name: []const u8, bytes: []const u8) !void {
-        try self.tmp.dir.createDirPath(testing.io, drafts.store.directory_name ++ "/" ++ test_identity);
-        var dir = try self.tmp.dir.openDir(testing.io, drafts.store.directory_name ++ "/" ++ test_identity, .{});
+        try self.tmp.dir.createDirPath(testing.io, test_directory ++ "/" ++ test_identity);
+        var dir = try self.tmp.dir.openDir(testing.io, test_directory ++ "/" ++ test_identity, .{});
         defer dir.close(testing.io);
         try dir.writeFile(testing.io, .{ .sub_path = name, .data = bytes });
     }
 
     fn count(self: *Fixture, suffix: []const u8) !usize {
-        var dir = try self.tmp.dir.openDir(testing.io, drafts.store.directory_name ++ "/" ++ test_identity, .{ .iterate = true });
+        var dir = try self.tmp.dir.openDir(testing.io, test_directory ++ "/" ++ test_identity, .{ .iterate = true });
         defer dir.close(testing.io);
         var it = dir.iterate();
         var n: usize = 0;
@@ -665,7 +673,7 @@ test "drafts store: slots survive a reopen and list by kind" {
             .{ .{ .new = .unscoped }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "u" } } } } },
             .{ .{ .new = .{ .workspace = 3 } }, .{ .new = .{ .directory = .{ .explicit = null }, .draft = .{ .text = .{ .text = "" } } } } },
             .{ .{ .handoff = test_op }, .{ .handoff = sample_record } },
-            .{ .{ .new = .{ .handoff = test_op } }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "h" } }, .original_message = .{ .quote = "> q", .included = false } } } },
+            .{ .{ .new = .{ .handoff = test_op } }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "h" } }, .original_message = .{ .text = "q", .included = false } } } },
         }) |case| {
             const bytes = try encoded(case[1]);
             defer testing.allocator.free(bytes);
@@ -765,17 +773,42 @@ test "drafts store: prune removes drafts the history no longer reaches" {
     try testing.expect(!store.contains(.{ .new = .{ .handoff = ("1" ** 32).* } }));
 }
 
+test "drafts store: a set-aside copy stays as long as its Task, however many there are" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    const ids = [_]u64{ 1, 1, 1, 1, 1, 2 };
+    for (ids) |id| {
+        var name: [16]u8 = undefined;
+        try fixture.writeRaw(try std.fmt.bufPrint(&name, "task-{d}.json", .{id}), "not json");
+        var store = fixture.open();
+        defer store.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expect(store.read(arena.allocator(), .{ .task = id }) == .missing);
+    }
+    try fixture.writeRaw(".notes.0123456789abcdef.quarantine", "theirs");
+    var store = fixture.open();
+    defer store.deinit();
+    _ = store.prune(.{ .tasks = &.{ 1, 2 }, .workspaces = &.{} });
+    try testing.expectEqual(ids.len + 1, try fixture.count(".quarantine"));
+    _ = store.prune(.{ .tasks = &.{1}, .workspaces = &.{} });
+    try testing.expectEqual(ids.len, try fixture.count(".quarantine"));
+    _ = store.prune(.{ .tasks = &.{}, .workspaces = &.{} });
+    try testing.expectEqual(@as(usize, 1), try fixture.count(".quarantine"));
+}
+
 test "drafts store: another history's directory is neither read nor touched" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, drafts.store.directory_name ++ "/ffffffffffffffffffffffffffffffff");
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = drafts.store.directory_name ++ "/ffffffffffffffffffffffffffffffff/task-1.json", .data = "x" });
+    try fixture.tmp.dir.createDirPath(testing.io, test_directory ++ "/ffffffffffffffffffffffffffffffff");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = test_directory ++ "/ffffffffffffffffffffffffffffffff/task-1.json", .data = "x" });
     var store = fixture.open();
     defer store.deinit();
     try testing.expect(!store.contains(.{ .task = 1 }));
     _ = store.prune(.{ .tasks = &.{}, .workspaces = &.{} });
-    const kept = try fixture.tmp.dir.readFileAlloc(testing.io, drafts.store.directory_name ++ "/ffffffffffffffffffffffffffffffff/task-1.json", testing.allocator, .limited(16));
+    const kept = try fixture.tmp.dir.readFileAlloc(testing.io, test_directory ++ "/ffffffffffffffffffffffffffffffff/task-1.json", testing.allocator, .limited(16));
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("x", kept);
 }
@@ -784,7 +817,7 @@ test "drafts store: an unusable directory leaves the store unavailable" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = drafts.store.directory_name, .data = "" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = test_directory, .data = "" });
     var store = fixture.open();
     defer store.deinit();
     try testing.expect(!store.available());
@@ -797,12 +830,12 @@ test "legacy handoff import fills only what the store does not have" {
     var engine: fs_engine.Engine = undefined;
     engine.init(testing.io);
     defer engine.deinit();
-    var store = drafts.Store.open(testing.allocator, testing.io, engine.files(0), tmp.dir, "00112233445566778899aabbccddeeff".*, null);
+    var store = openTestStore(engine.files(0), tmp.dir);
     defer store.deinit();
     const item: legacy.Item = .{
         .operation = test_op,
         .record = .{ .source = .{ .account = "b" ** 64, .referenced = "T-2", .canonical = "T-2" }, .title = null, .aliases = &.{"T-2"}, .model = null, .pending_workspace = 4 },
-        .content = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "old" } }, .original_message = .{ .quote = "> q", .included = true } },
+        .content = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "old" } }, .original_message = .{ .text = "q", .included = true } },
     };
     const prepared = (try legacy.prepare(testing.allocator, item)).?;
     defer {
@@ -817,7 +850,7 @@ test "legacy handoff import fills only what the store does not have" {
     try testing.expect((try legacy.prepare(testing.allocator, invalid)) == null);
     var quoting = item;
     quoting.operation = "ffffffffffffffffffffffffffffffff".*;
-    quoting.content.?.original_message = .{ .quote = "\xff", .included = false };
+    quoting.content.?.original_message = .{ .text = "\xff", .included = false };
     try testing.expect((try legacy.prepare(testing.allocator, quoting)) == null);
 }
 
@@ -852,7 +885,11 @@ const CoordinatorFixture = struct {
     }
 
     fn start(self: *CoordinatorFixture, live: ?drafts.store.Store.Live) void {
-        self.coordinator.start(self.engine.files(1), self.tmp.dir, live);
+        const root = self.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator) catch unreachable;
+        defer testing.allocator.free(root);
+        const directory = data_directories.path(testing.allocator, root, .drafts) catch unreachable;
+        defer testing.allocator.free(directory);
+        self.coordinator.start(self.engine.files(1), directory, live);
     }
 
     fn wake(context: ?*anyopaque) anyerror!void {
@@ -914,7 +951,7 @@ test "drafts coordinator writes, reads and lists through its own thread" {
     try testing.expect(contains(fixture.last(), "{\"requestId\":\"1\",\"outcome\":\"saved\"}"));
     try testing.expect(fixture.coordinator.read(r, "r1", 2, .{ .task = 1 }));
     try fixture.await(2);
-    try testing.expect(contains(fixture.last(), "{\"requestId\":\"2\",\"state\":\"ready\",\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}"));
+    try testing.expect(contains(fixture.last(), "{\"requestId\":\"2\",\"state\":\"ready\",\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"quotes\":[],\"attachmentsReloadRequired\":false}}}"));
     try testing.expect(fixture.coordinator.write(r, "w2", 3, .{ .handoff = test_op }, .{ .handoff = sample_record }));
     try fixture.await(3);
     var buffer: [4096]u8 = undefined;

@@ -14,13 +14,12 @@ pub const window_chrome_refresh = "metawork.host.windowChrome.refresh";
 pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
+pub const web_page_open = "metawork.host.webPages.open";
+pub const web_page_open_file = "metawork.host.webPages.openFile";
+pub const web_page_place = "metawork.host.webPages.place";
+pub const web_page_act = "metawork.host.webPages.act";
+pub const web_page_close = "metawork.host.webPages.close";
 pub const register_notification_text = "metawork.host.notifications.registerText";
-pub const updates_check = "metawork.updates.check";
-pub const updates_open_download = "metawork.updates.openDownload";
-pub const updates_open_website = "metawork.updates.openWebsite";
-pub const updates_prepare_install = "metawork.updates.prepareInstall";
-pub const updates_cancel_install = "metawork.updates.cancelInstall";
-pub const updates_restart_to_install = "metawork.updates.restartToInstall";
 pub const inbox_retry = "metawork.inbox.retry";
 pub const inbox_load_earlier = "metawork.inbox.loadEarlier";
 pub const inbox_mark_read = "metawork.inbox.markRead";
@@ -36,6 +35,8 @@ pub const feedback_stage = "metawork.feedback.stage";
 pub const settings_describe = "metawork.settings.describe";
 pub const settings_update = "metawork.settings.update";
 pub const settings_import_legacy = "metawork.settings.importLegacy";
+pub const config_recovery_describe = "metawork.configRecovery.describe";
+pub const config_recovery_acknowledge = "metawork.configRecovery.acknowledge";
 pub const drafts_describe = "metawork.drafts.describe";
 pub const drafts_read = "metawork.drafts.read";
 pub const drafts_write = "metawork.drafts.write";
@@ -53,6 +54,8 @@ pub const reset_automatic_workspace_root = "metawork.workspaces.resetAutomaticRo
 pub const retry_automatic_workspace_root = "metawork.workspaces.retryAutomaticRoot";
 pub const read_global_instructions = "metawork.instructions.readGlobal";
 pub const save_global_instructions = "metawork.instructions.saveGlobal";
+pub const read_memory = "metawork.memory.read";
+pub const set_memory_enabled = "metawork.memory.setEnabled";
 pub const refresh_workspace_skill_catalog = "metawork.workspaces.refreshSkillCatalog";
 pub const read_skill_scope = "metawork.skills.readScope";
 pub const refresh_skill_catalog = "metawork.skills.refreshCatalog";
@@ -67,6 +70,7 @@ pub const retry_skill = "metawork.skills.retry";
 pub const export_skill = "metawork.skills.export";
 pub const skill_detail = "metawork.skills.detail";
 pub const mcp_cancel_installation = "metawork.mcp.cancelInstallation";
+pub const office_answer_request = "metawork.office.answerRequest";
 pub const mcp_create_stdio_server = "metawork.mcp.createStdioServer";
 pub const mcp_create_http_server = "metawork.mcp.createHttpServer";
 pub const mcp_probe_http_draft = "metawork.mcp.probeHttpDraft";
@@ -90,15 +94,16 @@ pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
 pub const read_run_process = "metawork.tasks.process";
+/// What others wrote into the conversation a Task shares, page by page.
+pub const read_shared_messages = "metawork.tasks.sharedMessages";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
 pub const list_directory = "metawork.files.listDirectory";
-pub const read_preview_image = "metawork.files.preview.readImageChunk";
-pub const read_preview_video = "metawork.files.preview.readVideoChunk";
 pub const release_preview = "metawork.files.preview.release";
 pub const media_thumbnail = "metawork.media.thumbnail";
 pub const media_preview = "metawork.media.preview";
 pub const diff_file = "metawork.files.diff";
+pub const file_changes = "metawork.files.changes";
 pub const begin_attachment_add = "metawork.attachments.beginAdd";
 pub const append_attachment_add = "metawork.attachments.appendAdd";
 pub const finish_attachment_add = "metawork.attachments.finishAdd";
@@ -115,8 +120,11 @@ pub const account_cancel_operation = "metawork.account.cancelOperation";
 pub const account_retry_refresh = "metawork.account.retryRefresh";
 pub const account_refresh_summary = "metawork.account.refreshSummary";
 pub const account_open_recharge = "metawork.account.openRecharge";
+pub const account_open_account_page = "metawork.account.openAccountPage";
+pub const account_open_membership = "metawork.account.openMembership";
 pub const models_refresh_catalog = "metawork.models.refreshCatalog";
-pub const models_reset_store = "metawork.models.resetStore";
+pub const models_read_load = "metawork.models.readLoad";
+pub const models_read_ratios = "metawork.models.readRatios";
 pub const models_set_reasoning_effort = "metawork.models.setReasoningEffort";
 pub const custom_provider_create = "metawork.models.customProviders.create";
 pub const builtin_provider_create = "metawork.models.builtinProviders.create";
@@ -136,9 +144,19 @@ pub const send_input = "metawork.tasks.sendInput";
 pub const retry_input = "metawork.tasks.retryInput";
 pub const edit_input = "metawork.tasks.editInput";
 pub const discard_input_retry = "metawork.tasks.discardInputRetry";
+pub const insert_input = "metawork.tasks.insertInput";
+pub const interrupt_with_input = "metawork.tasks.interruptWithInput";
+pub const withdraw_input = "metawork.tasks.withdrawInput";
+pub const stop_input = "metawork.tasks.stopInput";
+pub const answer_turn_start = "metawork.tasks.answerTurnStart";
+pub const delete_input = "metawork.tasks.deleteInput";
+pub const recover_run = "metawork.tasks.recover";
+pub const restart_execution = "metawork.execution.restart";
 pub const stop = "metawork.tasks.stop";
+pub const control_goal = "metawork.tasks.controlGoal";
 pub const set_approval_mode = "metawork.tasks.setApprovalMode";
 pub const select_task_model = "metawork.tasks.selectModel";
+pub const set_task_reasoning_effort = "metawork.tasks.setReasoningEffort";
 pub const restore_task = "metawork.tasks.restore";
 pub const retry_session_close = "metawork.tasks.retrySessionClose";
 pub const compact = "metawork.tasks.compact";
@@ -151,7 +169,13 @@ pub const set_task_pinned = "metawork.tasks.setPinned";
 pub const rename_task = "metawork.tasks.rename";
 pub const archive_task = "metawork.tasks.archive";
 pub const mark_task_completion_seen = "metawork.tasks.markCompletionSeen";
+/// Which shared conversations are in sight, so that those are watched.
+pub const watch_shared_tasks = "metawork.tasks.watchShared";
+/// What the user does about one another application has.
+pub const act_on_shared_task = "metawork.tasks.actOnShared";
 pub const delete_task = "metawork.tasks.delete";
+pub const retry_shared_deletion = "metawork.tasks.retrySharedDeletion";
+pub const keep_task_unshared = "metawork.tasks.keepUnshared";
 pub const recover_task_history = "metawork.tasks.recoverHistory";
 pub const create_scheduled_task = "metawork.scheduledTasks.create";
 pub const update_scheduled_task = "metawork.scheduledTasks.update";
@@ -170,13 +194,12 @@ pub const product = [_][]const u8{
     window_chrome_control,
     window_chrome_disconnect,
     open_external_link,
+    web_page_open,
+    web_page_open_file,
+    web_page_place,
+    web_page_act,
+    web_page_close,
     register_notification_text,
-    updates_check,
-    updates_open_download,
-    updates_open_website,
-    updates_prepare_install,
-    updates_cancel_install,
-    updates_restart_to_install,
     inbox_retry,
     inbox_load_earlier,
     inbox_mark_read,
@@ -191,6 +214,8 @@ pub const product = [_][]const u8{
     settings_describe,
     settings_update,
     settings_import_legacy,
+    config_recovery_describe,
+    config_recovery_acknowledge,
     drafts_describe,
     drafts_read,
     drafts_write,
@@ -208,6 +233,8 @@ pub const product = [_][]const u8{
     retry_automatic_workspace_root,
     read_global_instructions,
     save_global_instructions,
+    read_memory,
+    set_memory_enabled,
     refresh_workspace_skill_catalog,
     read_skill_scope,
     refresh_skill_catalog,
@@ -226,6 +253,7 @@ pub const product = [_][]const u8{
     mcp_probe_http_draft,
     mcp_verify_add_http_draft,
     mcp_cancel_installation,
+    office_answer_request,
     mcp_update_stdio_connection,
     mcp_update_http_connection,
     mcp_rename_server,
@@ -245,15 +273,15 @@ pub const product = [_][]const u8{
     cancel_file_action,
     register_output,
     read_run_process,
+    read_shared_messages,
     preview_file,
     describe_file,
     list_directory,
-    read_preview_image,
-    read_preview_video,
     release_preview,
     media_thumbnail,
     media_preview,
     diff_file,
+    file_changes,
     begin_attachment_add,
     append_attachment_add,
     finish_attachment_add,
@@ -270,8 +298,11 @@ pub const product = [_][]const u8{
     account_retry_refresh,
     account_refresh_summary,
     account_open_recharge,
+    account_open_account_page,
+    account_open_membership,
     models_refresh_catalog,
-    models_reset_store,
+    models_read_load,
+    models_read_ratios,
     models_set_reasoning_effort,
     custom_provider_create,
     builtin_provider_create,
@@ -291,9 +322,19 @@ pub const product = [_][]const u8{
     retry_input,
     edit_input,
     discard_input_retry,
+    insert_input,
+    interrupt_with_input,
+    withdraw_input,
+    stop_input,
+    answer_turn_start,
+    delete_input,
+    recover_run,
+    restart_execution,
     stop,
+    control_goal,
     set_approval_mode,
     select_task_model,
+    set_task_reasoning_effort,
     restore_task,
     retry_session_close,
     compact,
@@ -306,7 +347,11 @@ pub const product = [_][]const u8{
     set_task_pinned,
     archive_task,
     mark_task_completion_seen,
+    watch_shared_tasks,
+    act_on_shared_task,
     delete_task,
+    retry_shared_deletion,
+    keep_task_unshared,
     recover_task_history,
     create_scheduled_task,
     update_scheduled_task,

@@ -28,9 +28,12 @@ pub const metask_default_vision_model = "DeepSeek-V4.1-Flash-1017";
 pub const metask_default_image_model = "qwen-image-3.0-pro";
 pub const metask_images_generations_url =
     "https://www.metask-ai.com/v1/images/generations";
-pub const metask_default_video_model = "wan3.0-video-prime";
+pub const metask_default_video_model = "seedance-2.0-fast";
 pub const metask_videos_url = "https://www.metask-ai.com/v1/videos";
-pub const MediaKind = enum { image, video };
+pub const metask_default_audio_model = "seed-audio-1.5";
+pub const metask_audio_generations_url =
+    "https://www.metask-ai.com/v1/audio/generations";
+pub const MediaKind = enum { image, video, audio };
 
 pub fn metaskEndpoint(protocol: Protocol) ?[]const u8 {
     return switch (protocol) {
@@ -50,6 +53,10 @@ pub const ModelRef = struct {
             self.model_id.len != 0 and self.model_id.len <= Limits.model_id_bytes and
             std.unicode.utf8ValidateSlice(self.source_id) and std.unicode.utf8ValidateSlice(self.model_id);
     }
+
+    pub fn eql(self: ModelRef, other: ModelRef) bool {
+        return std.mem.eql(u8, self.source_id, other.source_id) and std.mem.eql(u8, self.model_id, other.model_id);
+    }
 };
 
 pub const Source = enum {
@@ -63,6 +70,19 @@ pub const Protocol = enum {
     anthropic_messages,
     openai_chat_completions,
     gemini_native,
+};
+
+/// The route a binding was made on: the source identity and the wire
+/// dialect. Models answers whether a model still serves it.
+pub const Route = struct {
+    source_generation: u64,
+    protocol: Protocol,
+};
+
+/// A model as a binding names it, for Models to answer about.
+pub const BoundModel = struct {
+    target: ModelRef,
+    route: Route,
 };
 
 /// Stable identity for a MetaWork-maintained official Provider recipe. This
@@ -94,9 +114,14 @@ pub const CatalogState = enum {
     unavailable,
 };
 
+/// Whether models.json can be trusted. Damage never shows here: a damaged
+/// file is set aside and the store is ready, empty.
 pub const PersistenceHealth = enum {
     ready,
-    recovery_required,
+    /// It could not be read at start and was left as it was.
+    read_failed,
+    /// Whether the last write landed is not known.
+    outcome_unknown,
     unavailable,
 };
 
@@ -118,9 +143,6 @@ pub const ModelsError = enum {
     no_models,
     operation_in_progress,
     local_resource_exhausted,
-    /// An explicit reset set a file aside; the keys it names stay in the
-    /// credential store.
-    credentials_retained,
 };
 
 /// Provider declarations, not MetaWork feature gates. null means unknown.
@@ -168,8 +190,8 @@ pub const ModelMetadata = struct {
     capabilities: ModelCapabilities = .{},
 };
 
-/// A reasoning effort the person may choose for a model. AgentCore also takes
-/// `none`; MetaWork never offers turning reasoning off.
+/// A reasoning effort the person may choose for a model, weakest first.
+/// AgentCore also takes `none`; MetaWork never offers turning reasoning off.
 pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
 
 /// The efforts a Metask dialogue model offers, in the catalog's order, as
@@ -177,6 +199,9 @@ pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
 /// two distinct efforts or more; otherwise `len` is 0 and nothing is offered.
 pub const ReasoningEffortChoices = struct {
     pub const capacity = std.enums.values(ReasoningEffort).len;
+
+    /// Nearest `medium` first; of two as near, the stronger first.
+    const nearest_medium = [capacity]ReasoningEffort{ .medium, .high, .low, .xhigh, .minimal, .max };
 
     /// Unused places stay filled, so two equal declarations compare equal.
     efforts: [capacity]ReasoningEffort = @splat(.minimal),
@@ -209,22 +234,47 @@ pub const ReasoningEffortChoices = struct {
         return std.mem.indexOfScalar(ReasoningEffort, self.slice(), effort) != null;
     }
 
-    /// What the menu shows chosen: the effort remembered for the model while
-    /// it is offered, else the model's default, else nothing.
-    pub fn selected(self: *const ReasoningEffortChoices, remembered: ?ReasoningEffort) ?ReasoningEffort {
-        if (remembered) |effort| if (self.offers(effort)) return effort;
-        return self.default_effort;
-    }
-
-    /// What a Run asks AgentCore for: the remembered effort while it is
-    /// offered; otherwise none, leaving the model's own default.
-    pub fn toApply(self: *const ReasoningEffortChoices, remembered: ?ReasoningEffort) ?ReasoningEffort {
-        const effort = remembered orelse return null;
-        return if (self.offers(effort)) effort else null;
+    /// The effort the menu shows selected and a Run asks AgentCore for, one
+    /// answer for both: the effort a person chose while it is offered, else
+    /// the model's default, else the offered effort nearest `medium`, the
+    /// stronger of two as near. Null only when nothing is offered.
+    pub fn selected(self: *const ReasoningEffortChoices, chosen: ?ReasoningEffort) ?ReasoningEffort {
+        if (chosen) |effort| if (self.offers(effort)) return effort;
+        if (self.default_effort) |effort| return effort;
+        for (nearest_medium) |effort| if (self.offers(effort)) return effort;
+        return null;
     }
 };
 
-/// The effort last chosen for one Metask model, shared by every Task.
+/// What a Task or a plan keeps of the effort for its own model: the one a
+/// person chose, or that nobody chose any. What the rules select by
+/// themselves is never kept, so it follows the catalog. The names are the
+/// stored ones.
+pub const KeptReasoningEffort = enum {
+    unset,
+    minimal,
+    low,
+    medium,
+    high,
+    xhigh,
+    max,
+
+    pub fn of(chosen_effort: ?ReasoningEffort) KeptReasoningEffort {
+        return switch (chosen_effort orelse return .unset) {
+            inline else => |effort| @field(KeptReasoningEffort, @tagName(effort)),
+        };
+    }
+
+    pub fn chosen(self: KeptReasoningEffort) ?ReasoningEffort {
+        return switch (self) {
+            .unset => null,
+            inline else => |kept| @field(ReasoningEffort, @tagName(kept)),
+        };
+    }
+};
+
+/// The effort last chosen for one Metask model: what a new Task on it, a Task
+/// switched to it and a new plan on it start with.
 pub const RememberedReasoningEffort = struct {
     model_id: []const u8,
     effort: ReasoningEffort,
@@ -239,12 +289,14 @@ pub fn rememberedReasoningEffort(entries: []const RememberedReasoningEffort, mod
 /// the rest of the view.
 pub const ReasoningEffortView = struct {
     efforts: []const ReasoningEffort,
-    selected: ?ReasoningEffort,
+    selected: ReasoningEffort,
 };
 
 /// How setting a model's effort ended: it is not offered now, or it was
 /// offered and could not be saved.
-pub const ReasoningEffortResult = enum { accepted, unavailable, persistence_failed };
+/// `read_failed`: the efforts saved before could not be read at start, so
+/// nothing is written over them.
+pub const ReasoningEffortResult = enum { accepted, unavailable, read_failed, persistence_failed };
 
 test "a model offers only its declared efforts, in order, with two distinct ones at least" {
     const Case = struct { supported: ?bool, efforts: []const []const u8, default_effort: ?[]const u8, offered: []const ReasoningEffort, default: ?ReasoningEffort };
@@ -257,7 +309,7 @@ test "a model offers only its declared efforts, in order, with two distinct ones
         .{ .supported = true, .efforts = &.{ "low", "high", "max" }, .default_effort = "max", .offered = &.{ .low, .high, .max }, .default = .max },
         // Turning reasoning off, unknown efforts and repeats are no choices.
         .{ .supported = true, .efforts = &.{ "none", "low", "turbo", "low", "high" }, .default_effort = "none", .offered = &.{ .low, .high }, .default = null },
-        // A default the model does not offer is not preselected.
+        // A default the model does not offer is no default.
         .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = "medium", .offered = &.{ .low, .high }, .default = null },
         .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = null, .offered = &.{ .low, .high }, .default = null },
         // Fewer than two distinct efforts, or no reasoning: nothing to choose.
@@ -278,30 +330,85 @@ test "a model offers only its declared efforts, in order, with two distinct ones
     ));
 }
 
-test "the menu shows the remembered effort while offered, and a Run asks for nothing else" {
+test "what is kept of an effort is what a person chose, or that nobody did" {
+    try std.testing.expectEqual(KeptReasoningEffort.unset, KeptReasoningEffort.of(null));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), KeptReasoningEffort.unset.chosen());
+    for (std.enums.values(ReasoningEffort)) |effort| {
+        const kept: KeptReasoningEffort = .of(effort);
+        try std.testing.expectEqualStrings(@tagName(effort), @tagName(kept));
+        try std.testing.expectEqual(effort, kept.chosen().?);
+    }
+}
+
+test "one effort is selected: the chosen one while offered, else the default, else the nearest medium" {
     const with_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high", "max" }, "max");
     const without_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high" }, null);
     const none: ReasoningEffortChoices = .{};
-    const Case = struct { choices: ReasoningEffortChoices, remembered: ?ReasoningEffort, selected: ?ReasoningEffort, apply: ?ReasoningEffort };
+    // Turning reasoning off by default is no effort to select.
+    const off_by_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "medium", "high" }, "none");
+    const Case = struct { choices: ReasoningEffortChoices, chosen: ?ReasoningEffort, selected: ?ReasoningEffort };
     const cases = [_]Case{
-        .{ .choices = with_default, .remembered = .low, .selected = .low, .apply = .low },
-        // Never chosen: the default shows, and AgentCore is told nothing.
-        .{ .choices = with_default, .remembered = null, .selected = .max, .apply = null },
-        // Remembered, but no longer offered: as if never chosen.
-        .{ .choices = with_default, .remembered = .medium, .selected = .max, .apply = null },
-        .{ .choices = without_default, .remembered = null, .selected = null, .apply = null },
-        .{ .choices = without_default, .remembered = .max, .selected = null, .apply = null },
-        .{ .choices = without_default, .remembered = .high, .selected = .high, .apply = .high },
-        .{ .choices = none, .remembered = .high, .selected = null, .apply = null },
+        .{ .choices = with_default, .chosen = .low, .selected = .low },
+        .{ .choices = with_default, .chosen = null, .selected = .max },
+        // Chosen, but no longer offered: as if never chosen.
+        .{ .choices = with_default, .chosen = .medium, .selected = .max },
+        .{ .choices = without_default, .chosen = null, .selected = .high },
+        .{ .choices = without_default, .chosen = .max, .selected = .high },
+        .{ .choices = without_default, .chosen = .low, .selected = .low },
+        .{ .choices = off_by_default, .chosen = null, .selected = .medium },
+        .{ .choices = none, .chosen = .high, .selected = null },
     };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.selected, case.choices.selected(case.remembered));
-        try std.testing.expectEqual(case.apply, case.choices.toApply(case.remembered));
-    }
+    for (cases) |case| try std.testing.expectEqual(case.selected, case.choices.selected(case.chosen));
     const remembered = [_]RememberedReasoningEffort{ .{ .model_id = "kimi", .effort = .max }, .{ .model_id = "hy4", .effort = .low } };
     try std.testing.expectEqual(@as(?ReasoningEffort, .low), rememberedReasoningEffort(&remembered, "hy4"));
     try std.testing.expectEqual(@as(?ReasoningEffort, null), rememberedReasoningEffort(&remembered, "glm"));
 }
+
+test "without a choice or a default, any two efforts or more select the nearest medium, the stronger of two as near" {
+    const Distance = struct {
+        fn of(effort: ReasoningEffort) u8 {
+            const place: i8 = @intFromEnum(effort);
+            return @abs(place - @as(i8, @intFromEnum(ReasoningEffort.medium)));
+        }
+    };
+    const all = std.enums.values(ReasoningEffort);
+    var combinations: usize = 0;
+    for (0..@as(usize, 1) << all.len) |mask| {
+        if (@popCount(mask) < 2) continue;
+        combinations += 1;
+        // The declared order does not matter: weakest first, then strongest first.
+        for ([_]bool{ false, true }) |reversed| {
+            var names: [all.len][]const u8 = undefined;
+            var count: usize = 0;
+            for (0..all.len) |place| {
+                const index = if (reversed) all.len - 1 - place else place;
+                if (mask >> @intCast(index) & 1 == 0) continue;
+                names[count] = @tagName(all[index]);
+                count += 1;
+            }
+            const choices = ReasoningEffortChoices.fromDeclaration(true, names[0..count], null);
+            try std.testing.expectEqual(count, choices.len);
+            const chosen = choices.selected(null).?;
+            try std.testing.expect(choices.offers(chosen));
+            for (choices.slice()) |other| if (other != chosen) {
+                try std.testing.expect(Distance.of(chosen) <= Distance.of(other));
+                if (Distance.of(chosen) == Distance.of(other)) try std.testing.expect(@intFromEnum(chosen) > @intFromEnum(other));
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 57), combinations);
+}
+
+/// A Metask model the account's VIP level is too low for, as the catalog
+/// says. The interface offers no choice of it and nothing picks it by itself;
+/// a Task already on it still sends, and the gateway decides.
+pub const VipLock = struct {
+    /// The highest level taken for one: two digits, far above any Metask has.
+    pub const max_level: u8 = 99;
+
+    /// The level that opens the model; null when the catalog names none.
+    min_level: ?u8 = null,
+};
 
 pub const ModelMetadataProvenance = enum {
     unknown,
@@ -317,6 +424,8 @@ pub const ModelView = struct {
     metadata_provenance: ModelMetadataProvenance = .provider_declared,
     /// Null when the model offers no effort to choose.
     reasoning_effort: ?ReasoningEffortView = null,
+    /// Null when the account may use the model.
+    vip_lock: ?VipLock = null,
 };
 
 pub const ProviderView = struct {
@@ -404,6 +513,50 @@ pub const CatalogFailure = struct {
     retryable: bool,
 };
 
+/// What the model menu asks the gateway of the Metask models each time it
+/// opens, each by itself. The menu shows it as advice: nothing is chosen,
+/// refused, charged or sent by it, and it is kept in no file and no snapshot.
+pub const MenuFact = enum {
+    load,
+    ratio,
+
+    /// What an answer says of one model.
+    pub fn Model(comptime self: MenuFact) type {
+        return switch (self) {
+            .load => ModelLoad,
+            .ratio => ModelRatio,
+        };
+    }
+};
+
+/// How busy the gateway says one Metask model is now.
+pub const ModelLoadLevel = enum { normal, busy, congested, recovering, unavailable };
+
+pub const ModelLoad = struct {
+    model_id: []const u8,
+    level: ModelLoadLevel,
+};
+
+/// How fast one Metask model uses up quota at this hour, a finite positive
+/// number. It is shown, never calculated with.
+pub const ModelRatio = struct {
+    model_id: []const u8,
+    ratio: f64,
+};
+
+/// Where one read of a menu fact is answered, on the main thread. The models
+/// are lent for the call; null when the fact could not be learned.
+pub fn MenuSink(comptime fact: MenuFact) type {
+    return struct {
+        context: *anyopaque,
+        answer_fn: *const fn (*anyopaque, ?[]const fact.Model()) void,
+
+        pub fn answer(self: @This(), models: ?[]const fact.Model()) void {
+            self.answer_fn(self.context, models);
+        }
+    };
+}
+
 /// Whether the Metask source can resolve now, for the account it follows.
 pub const MetaskCatalogAvailability = enum { ready, loading, failed, absent };
 
@@ -487,6 +640,11 @@ pub const Target = struct {
     protocol: Protocol,
     model: []const u8,
     base_url: []const u8,
+
+    /// What the route states about its own model's execution.
+    pub fn declared(self: Target) ModelFacts {
+        return declaredFacts(self.model_declarations, self.model);
+    }
 };
 
 pub const ConfigInput = struct {
@@ -586,6 +744,29 @@ pub const CustomModelTestStatus = enum {
     failed,
 };
 
+/// What a custom model's test came to, as Application reports it. The
+/// person sees only whether it connected; the failure's detail is for its
+/// one record.
+pub const CustomModelTestResult = union(enum) {
+    connected,
+    failed: CustomModelTestFailure,
+};
+
+pub const CustomModelTestFailure = struct {
+    reason: Reason,
+    /// What the Provider answered when it refused the request.
+    http_status: ?u16 = null,
+    category: ?Category = null,
+    /// Where a request that got no answer failed.
+    transport: ?Transport = null,
+    /// Why the test could not start on this computer.
+    err: ?anyerror = null,
+
+    pub const Reason = enum { invalid_input, run_failed, provider_rejected, timed_out, invalid_result, cancelled, not_started };
+    pub const Category = enum { invalid_request, unauthorized, forbidden, not_found, rate_limited, provider_failure, other };
+    pub const Transport = enum { dns, connect, tls, write, read, invalid_http, other };
+};
+
 pub const CustomProviderCredentialStatus = enum {
     missing,
     ready,
@@ -680,6 +861,11 @@ pub const CustomModelRemoveCommand = struct {
     expected_catalog_generation: u64,
 };
 
+/// The shortest and the longest of each stretch of lengths a video model
+/// makes, in whole seconds; a length on its own is both. Zeros follow the
+/// last. All zeros: the model list does not say.
+pub const VideoLengths = [32][2]u16;
+
 /// A prepared media target. Its bearer was read through Models' Metask
 /// credential port for this preparation; Models keeps no copy of it.
 pub const MediaCandidateInput = struct {
@@ -687,6 +873,8 @@ pub const MediaCandidateInput = struct {
     endpoint: []const u8,
     bearer: []const u8,
     catalog_generation: u64,
+    /// Null when the model list does not say.
+    video_lengths: ?*const VideoLengths,
 };
 
 pub const MediaPreparation = union(enum) {
@@ -723,9 +911,41 @@ pub const ManagementError = enum {
     local_resource_exhausted,
 };
 
+/// The source an accepted create committed, as the Models view publishes it.
+/// Held by value: Models generated the identity, so the command holds none.
+pub const CreatedProvider = struct {
+    id_bytes: [Limits.instance_id_bytes]u8,
+    id_len: u8,
+    provider_revision: u64,
+    source_generation: u64,
+    catalog_generation: u64,
+
+    pub fn of(view: CustomProviderView) CreatedProvider {
+        std.debug.assert(view.id.len != 0 and view.id.len <= Limits.instance_id_bytes);
+        var created: CreatedProvider = .{
+            .id_bytes = undefined,
+            .id_len = @intCast(view.id.len),
+            .provider_revision = view.provider_revision,
+            .source_generation = view.source_generation,
+            .catalog_generation = view.catalog_generation,
+        };
+        @memcpy(created.id_bytes[0..view.id.len], view.id);
+        return created;
+    }
+
+    pub fn id(self: *const CreatedProvider) []const u8 {
+        return self.id_bytes[0..self.id_len];
+    }
+};
+
 pub const CommandResult = struct {
     accepted: bool,
     error_code: ?ManagementError = null,
+    /// The source whose identity an accepted command may have changed:
+    /// what was bound to it is judged again. Borrowed from the command.
+    authority_changed: ?[]const u8 = null,
+    /// The source an accepted create committed; null for every other result.
+    created: ?CreatedProvider = null,
 
     pub fn acceptedResult() CommandResult {
         return .{ .accepted = true };
@@ -793,30 +1013,30 @@ pub const SecretBuffer = struct {
     }
 };
 
+/// Owns its bytes for as long as it holds any.
 const OwnedBuffer = struct {
     allocator: std.mem.Allocator = undefined,
     bytes: []u8 = &.{},
-    owned: bool = false,
 
     fn initOwned(allocator: std.mem.Allocator, bytes: []u8) OwnedBuffer {
         std.debug.assert(bytes.len > 0);
-        return .{ .allocator = allocator, .bytes = bytes, .owned = true };
+        return .{ .allocator = allocator, .bytes = bytes };
     }
 
     fn take(self: *OwnedBuffer) OwnedBuffer {
-        std.debug.assert(self.owned);
+        std.debug.assert(self.bytes.len > 0);
         const result = self.*;
         self.* = .{};
         return result;
     }
 
     fn view(self: *const OwnedBuffer) []const u8 {
-        std.debug.assert(self.owned);
+        std.debug.assert(self.bytes.len > 0);
         return self.bytes;
     }
 
     fn deinit(self: *OwnedBuffer) void {
-        if (!self.owned) return;
+        if (self.bytes.len == 0) return;
         self.allocator.free(self.bytes);
         self.* = .{};
     }
@@ -832,6 +1052,9 @@ pub const OwnedMediaCandidate = struct {
     secret: SecretBuffer,
     catalog_generation: u64,
     credential_generation: u64 = 0,
+    /// Apart from the candidate, and only when the model list says them: every
+    /// Run's record has room for a candidate of each kind.
+    video_lengths: ?*const VideoLengths = null,
 
     pub fn copy(
         allocator: std.mem.Allocator,
@@ -855,29 +1078,44 @@ pub const OwnedMediaCandidate = struct {
         };
     }
 
+    /// Once, on a new candidate. It is still the caller's when this fails.
+    pub fn keepVideoLengths(self: *OwnedMediaCandidate, lengths: VideoLengths) std.mem.Allocator.Error!void {
+        std.debug.assert(self.video_lengths == null);
+        if (lengths[0][0] == 0) return;
+        const kept = try self.model.allocator.create(VideoLengths);
+        kept.* = lengths;
+        self.video_lengths = kept;
+    }
+
     pub fn input(self: *const OwnedMediaCandidate) MediaCandidateInput {
         return .{
             .selection = .{ .source_id = metask_source_id, .model_id = self.model.view() },
             .endpoint = switch (self.kind) {
                 .image => metask_images_generations_url,
                 .video => metask_videos_url,
+                .audio => metask_audio_generations_url,
             },
             .bearer = self.secret.view(),
             .catalog_generation = self.catalog_generation,
+            .video_lengths = self.video_lengths,
         };
     }
 
     pub fn take(self: *OwnedMediaCandidate) OwnedMediaCandidate {
+        defer self.video_lengths = null;
         return .{
             .kind = self.kind,
             .model = self.model.take(),
             .secret = self.secret.take(),
             .catalog_generation = self.catalog_generation,
             .credential_generation = self.credential_generation,
+            .video_lengths = self.video_lengths,
         };
     }
 
     pub fn deinit(self: *OwnedMediaCandidate) void {
+        if (self.video_lengths) |lengths| self.model.allocator.destroy(lengths);
+        self.video_lengths = null;
         self.secret.deinit();
         self.model.deinit();
         self.catalog_generation = 0;
@@ -1515,6 +1753,12 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
     var bearer = "lease-secret".*;
     var candidate = try OwnedMediaCandidate.copy(observing.allocator(), .image, &model, &bearer, 7);
     candidate.credential_generation = 9;
+    var lengths: VideoLengths = @splat(@splat(0));
+    // A model list that does not say takes no room.
+    try candidate.keepVideoLengths(lengths);
+    try std.testing.expectEqual(null, candidate.input().video_lengths);
+    lengths[0] = .{ 4, 15 };
+    try candidate.keepVideoLengths(lengths);
     observing.observe(candidate.secret.bytes);
     @memset(&model, 'x');
     @memset(&bearer, 0);
@@ -1522,6 +1766,8 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
     candidate.deinit();
     // The credential's Account generation moves with it.
     try std.testing.expectEqual(@as(u64, 9), moved.credential_generation);
+    try std.testing.expectEqual(null, candidate.video_lengths);
+    try std.testing.expectEqual(lengths, moved.input().video_lengths.?.*);
     try std.testing.expectEqualStrings("image-model", moved.input().selection.model_id);
     try std.testing.expectEqualStrings(metask_source_id, moved.input().selection.source_id);
     try std.testing.expectEqualStrings(metask_images_generations_url, moved.input().endpoint);
@@ -1536,6 +1782,7 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
         fn run(allocator: std.mem.Allocator) !void {
             var owned = try OwnedMediaCandidate.copy(allocator, .image, "image", "secret", 7);
             defer owned.deinit();
+            try owned.keepVideoLengths(@splat(.{ 5, 5 }));
         }
     }.run, .{});
 }

@@ -36,7 +36,7 @@ export async function runAutomaticFirstSkillVertical({
   assert.equal(before.state.workspaces.length, 0);
   assert.ok(
     before.catalog.skills.some(
-      (skill) => skill.invocationName === "docx" && skill.enabled,
+      (skill) => skill.invocationName === "office" && skill.enabled,
     ),
   );
   const catalog = before.catalog;
@@ -58,13 +58,13 @@ export async function runAutomaticFirstSkillVertical({
   });
   assert.equal(stale.reason, "stale_catalog");
   assert.equal((await snapshot()).workspaces.length, 0);
-  const docx = catalog.skills.find(
-    (candidate) => candidate.invocationName === "docx",
+  const office = catalog.skills.find(
+    (candidate) => candidate.invocationName === "office",
   );
   for (const [selected, expectedInstructions, message] of [
     [
-      docx,
-      "DOCX creation, editing, and analysis",
+      office,
+      "These calls silently lose content",
       "帮我把这些要点整理成 Word 周报。\n- 梳理本周交付",
     ],
     [skill, marker, "Review the complete first message.\nCheck the evidence."],

@@ -20,3 +20,11 @@ pub const Runtime = struct {
         self.next_task_id = 0;
     }
 };
+
+/// Task's own function another owner may be lent: it changes Task's state
+/// through the context it is given.
+pub fn scrubRetained(context: ?*anyopaque, id: u64) bool {
+    const self: *Runtime = @ptrCast(@alignCast(context.?));
+    self.scrub(id);
+    return true;
+}

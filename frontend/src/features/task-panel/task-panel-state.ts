@@ -1,40 +1,27 @@
 import type {
-  FileReferenceView,
   FileTarget,
   TaskView,
   RunManifest,
 } from "../../contracts/contracts.ts";
-import { findRunFileReference } from "../../stores/run-file-references.ts";
+import { isHtmlFile, isPdfFile } from "./web-pages.ts";
 
-type RunTarget = { taskId: string; runId: string };
+/** The changes of one turn, or of every turn without a Run. */
+type ReviewTarget = { kind: "review"; taskId: string; runId: string | null };
 
 export type TaskPanelTarget =
   | { kind: "empty" }
   | { kind: "outputs"; taskId: string }
-  | {
-      kind: "workspace";
-      taskId: string;
-      workspaceId: string;
-      workspaceEpoch: string;
-      path: string;
-    }
-  | (RunTarget & { kind: "preview"; referenceId: string })
-  | (RunTarget & { kind: "review" });
+  | { kind: "web"; taskId: string; pageId: string }
+  | Extract<FileTarget, { kind: "workspace" }>
+  | ReviewTarget;
 
-export type TaskPanelPreviewTab = RunTarget & {
-  kind: "preview";
-  tabId: string;
-  referenceId: string;
-  title: string;
-  displayPath: string;
-};
+export type TaskPanelReviewTab = ReviewTarget & { tabId: string };
 
-export type TaskPanelReviewTab = RunTarget & {
-  kind: "review";
-  tabId: string;
-};
-
-export type TaskPanelWorkspaceTab = {
+/**
+ * A tab that shows one file of the Task's Workspace. Its path is what it is:
+ * wherever the file was opened from, it has the one tab.
+ */
+export type TaskPanelFileTab = {
   kind: "workspace";
   tabId: string;
   taskId: string;
@@ -44,37 +31,59 @@ export type TaskPanelWorkspaceTab = {
   title: string;
   displayPath: string;
 };
+/** A web page (web-pages.ts); its address and title are the page's own. */
+export type TaskPanelWebTab = {
+  kind: "web";
+  tabId: string;
+  taskId: string;
+  pageId: string;
+};
 export type TaskPanelTab =
-  | TaskPanelPreviewTab
+  | TaskPanelFileTab
   | TaskPanelReviewTab
-  | TaskPanelWorkspaceTab
+  | TaskPanelWebTab
   | { kind: "outputs"; taskId: string; tabId: string };
 
-/** The file a tab shows; a review and the outputs list are of no one file. */
-export function taskPanelFileTarget(tab: TaskPanelTab): FileTarget | null {
-  switch (tab.kind) {
-    case "preview":
-      return {
-        kind: "reference",
-        taskId: tab.taskId,
-        runId: tab.runId,
-        fileReferenceId: tab.referenceId,
-      };
-    case "workspace":
-      return {
-        kind: "workspace",
-        taskId: tab.taskId,
-        workspaceId: tab.workspaceId,
-        workspaceEpoch: tab.workspaceEpoch,
-        path: tab.path,
-      };
-    default:
-      return null;
-  }
+/**
+ * The tab, when what it shows is an HTML file: the web page it is, or its
+ * source.
+ */
+export function htmlFileTab(
+  tab: TaskPanelTab | null | undefined,
+): TaskPanelFileTab | null {
+  return tab && "displayPath" in tab && isHtmlFile(tab.displayPath)
+    ? tab
+    : null;
+}
+
+/** The tab, when a page shows its file: an HTML file, or a PDF. */
+export function pageFileTab(
+  tab: TaskPanelTab | null | undefined,
+): TaskPanelFileTab | null {
+  return tab && "displayPath" in tab && isPdfFile(tab.displayPath)
+    ? tab
+    : htmlFileTab(tab);
+}
+
+export function taskPanelFileTarget({
+  kind,
+  taskId,
+  workspaceId,
+  workspaceEpoch,
+  path,
+}: TaskPanelFileTab): FileTarget {
+  return { kind, taskId, workspaceId, workspaceEpoch, path };
 }
 
 export function createTaskPanelOutputsTab(taskId: string): TaskPanelTab {
   return { kind: "outputs", taskId, tabId: tabId(["outputs", taskId]) };
+}
+
+export function createTaskPanelWebTab(
+  taskId: string,
+  pageId: string,
+): TaskPanelWebTab {
+  return { kind: "web", tabId: tabId(["web", taskId, pageId]), taskId, pageId };
 }
 
 export function createTaskPanelWorkspaceTab(
@@ -82,7 +91,7 @@ export function createTaskPanelWorkspaceTab(
   workspaceId: string,
   workspaceEpoch: string,
   path: string,
-): TaskPanelWorkspaceTab {
+): TaskPanelFileTab {
   return {
     kind: "workspace",
     tabId: tabId(["workspace", taskId, workspaceId, workspaceEpoch, path]),
@@ -112,25 +121,9 @@ function tabId(parts: string[]): string {
   return JSON.stringify(parts);
 }
 
-export function createTaskPanelPreviewTab(
-  taskId: string,
-  runId: string,
-  reference: FileReferenceView,
-): TaskPanelPreviewTab {
-  return {
-    kind: "preview",
-    tabId: tabId(["preview", taskId, runId, reference.id]),
-    taskId,
-    runId,
-    referenceId: reference.id,
-    title: reference.title,
-    displayPath: reference.displayPath,
-  };
-}
-
 export function createTaskPanelReviewTab(
   taskId: string,
-  runId: string,
+  runId: string | null,
 ): TaskPanelReviewTab {
   return {
     kind: "review",
@@ -138,26 +131,6 @@ export function createTaskPanelReviewTab(
     taskId,
     runId,
   };
-}
-
-export function taskPanelTabTarget(tab: TaskPanelTab): TaskPanelTarget {
-  if (tab.kind === "outputs") return { kind: "outputs", taskId: tab.taskId };
-  if (tab.kind === "workspace")
-    return {
-      kind: "workspace",
-      taskId: tab.taskId,
-      workspaceId: tab.workspaceId,
-      workspaceEpoch: tab.workspaceEpoch,
-      path: tab.path,
-    };
-  return tab.kind === "preview"
-    ? {
-        kind: "preview",
-        taskId: tab.taskId,
-        runId: tab.runId,
-        referenceId: tab.referenceId,
-      }
-    : { kind: "review", taskId: tab.taskId, runId: tab.runId };
 }
 
 export function activeTaskPanelTab(
@@ -174,47 +147,24 @@ function resolveTaskPanelTab(
 ): TaskPanelTab | null {
   if (!task || tab.taskId !== task.id) return null;
   if (tab.kind === "outputs") return task.conversationOutputs ? tab : null;
+  if (tab.kind === "web") return tab;
   if (tab.kind === "workspace")
     return task.workspaceId === tab.workspaceId ? tab : null;
+  if (!typedFileChanges) return null;
+  if (tab.runId === null) return tab;
   const run = task.runs.find((candidate) => candidate.id === tab.runId);
-  if (tab.kind === "review" && !typedFileChanges) return null;
   if (!run)
     return manifest?.some((entry) => entry.id === tab.runId) ? tab : null;
-  if (tab.kind === "preview") {
-    // A reference read from a Tool page is not in the snapshot. The tab keeps
-    // what it showed, and the Host decides on each read whether it still exists.
-    const reference = findRunFileReference(run, tab.referenceId);
-    return reference
-      ? createTaskPanelPreviewTab(task.id, run.id, reference)
-      : tab;
-  }
-  if (!typedFileChanges || !run.fileChanges?.changes.length) return null;
+  if (!run.fileChanges?.changes.length) return null;
   return createTaskPanelReviewTab(task.id, run.id);
 }
 
+/** A tab's id says all it shows, but for the turn a review is of. */
 function sameTaskPanelTab(left: TaskPanelTab, right: TaskPanelTab): boolean {
-  if (left.kind === "outputs" || right.kind === "outputs")
-    return left.tabId === right.tabId;
-  if (left.kind === "workspace" || right.kind === "workspace")
-    return (
-      left.kind === "workspace" &&
-      right.kind === "workspace" &&
-      left.tabId === right.tabId &&
-      left.taskId === right.taskId &&
-      left.workspaceId === right.workspaceId &&
-      left.workspaceEpoch === right.workspaceEpoch &&
-      left.path === right.path
-    );
   return (
-    left.kind === right.kind &&
     left.tabId === right.tabId &&
-    left.taskId === right.taskId &&
-    left.runId === right.runId &&
-    (left.kind === "review" ||
-      (right.kind === "preview" &&
-        left.referenceId === right.referenceId &&
-        left.title === right.title &&
-        left.displayPath === right.displayPath))
+    (left.kind === "review" ? left.runId : null) ===
+      (right.kind === "review" ? right.runId : null)
   );
 }
 
@@ -271,7 +221,9 @@ export function openTaskPanelTab(
   typedFileChanges: boolean,
   manifest?: readonly RunManifest[],
 ): TaskPanelSession {
-  const resolved = resolveTaskPanelTab(next, task, typedFileChanges);
+  // A list of the whole conversation opens tabs for Runs outside the loaded
+  // history too: the manifest says such a Run exists.
+  const resolved = resolveTaskPanelTab(next, task, typedFileChanges, manifest);
   if (!resolved)
     return reconcileTaskPanelSession(session, task, typedFileChanges, manifest);
   const current =
@@ -327,6 +279,8 @@ export function targetToTaskPanelTab(
 ): TaskPanelTab | null {
   if (!task || task.id !== target.taskId) return null;
   if (target.kind === "outputs") return createTaskPanelOutputsTab(task.id);
+  if (target.kind === "web")
+    return createTaskPanelWebTab(task.id, target.pageId);
   if (target.kind === "workspace")
     return target.workspaceId === task.workspaceId
       ? createTaskPanelWorkspaceTab(
@@ -336,24 +290,8 @@ export function targetToTaskPanelTab(
           target.path,
         )
       : null;
-  const run = task.runs.find((candidate) => candidate.id === target.runId);
-  if (!run) return null;
-  if (target.kind === "review")
-    return createTaskPanelReviewTab(target.taskId, target.runId);
-  const reference = findRunFileReference(run, target.referenceId);
-  return reference
-    ? createTaskPanelPreviewTab(target.taskId, target.runId, reference)
+  return target.runId === null ||
+    task.runs.some((candidate) => candidate.id === target.runId)
+    ? createTaskPanelReviewTab(target.taskId, target.runId)
     : null;
-}
-
-export function resolveTaskPanelTarget(
-  target: TaskPanelTarget,
-  task: TaskView | null,
-  typedFileChanges: boolean,
-): TaskPanelTarget {
-  if (target.kind === "empty") return target;
-  const tab = targetToTaskPanelTab(target, task);
-  return tab && resolveTaskPanelTab(tab, task, typedFileChanges)
-    ? target
-    : emptyTaskPanelTarget;
 }

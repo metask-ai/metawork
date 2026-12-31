@@ -4,17 +4,17 @@
 //! never retain a composition aggregate or Task runtime pointer.
 
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
-const execution_binding = @import("product_task_execution_binding");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
 const terminal_rules = @import("product_task_terminal");
 const worker_lease = @import("product_task_worker_lease");
-const agent_protocol = @import("product_agent_protocol_adapter");
+pub const missing_outputs = @import("missing_outputs.zig");
 
 pub const Notifier = struct {
     context: ?*anyopaque = null,
@@ -46,25 +46,6 @@ pub const RunTrace = struct {
         const value = claim orelse return;
         const finish_fn = self.finish_fn orelse return;
         finish_fn(self.context, value, task_id, run_id);
-    }
-};
-
-pub const CompletionFactory = struct {
-    context: ?*anyopaque = null,
-    create_fn: ?*const fn (
-        ?*anyopaque,
-        std.mem.Allocator,
-        agent.ModelBinding,
-    ) anyerror!*agent.Completion = null,
-
-    fn create(
-        self: CompletionFactory,
-        allocator: std.mem.Allocator,
-        binding: agent.ModelBinding,
-    ) anyerror!*agent.Completion {
-        if (self.create_fn) |create_fn|
-            return create_fn(self.context, allocator, binding);
-        return error.CompletionUnavailable;
     }
 };
 
@@ -162,15 +143,16 @@ pub const RunJob = struct {
     /// Owning Task, copied for the fault breadcrumb: the Run record alone does
     /// not carry its Task identity, and a fault handler cannot go looking.
     task_id: u64,
+    workspace_id: u64,
+    log_sink: ?log.Sink,
     run_trace: RunTrace,
     lease: worker_lease.WorkerLease,
     checkpoint_lease: ?worker_lease.WorkerLease,
     notifier: Notifier,
     projector: TextProjector,
-    completion_factory: CompletionFactory,
     checkpoint: CheckpointResources,
-    title_execution: ?execution_binding.OwnedTaskExecution = null,
-    title_credential: ?*execution_binding.credential.Source = null,
+    /// The application exits: the check of the Run's files is cut short.
+    exiting: *const std.atomic.Value(bool),
     access: ?agent_session.Access = null,
 
     pub fn sessionAccess(self: *RunJob) *agent_session.Access {
@@ -191,10 +173,6 @@ pub const RunJob = struct {
 
     pub fn destroy(self: *RunJob) void {
         self.releaseSessionAccess();
-        if (self.title_execution) |*execution| execution.deinit();
-        self.title_execution = null;
-        if (self.title_credential) |reader| reader.release();
-        self.title_credential = null;
         if (self.checkpoint_lease) |*lease| lease.deinit();
         self.checkpoint_lease = null;
         self.lease.deinit();
@@ -234,45 +212,6 @@ pub const CompactJob = struct {
     }
 };
 
-const automatic_title_result_capacity = state.automatic_title_result_capacity;
-const automatic_title_timeout_ms: u32 = 15_000;
-/// DNS, TCP and TLS share at most 15 s of the title budget.
-const automatic_title_connect_timeout_ms: u32 = @min(automatic_title_timeout_ms, 15_000);
-const automatic_title_watchdog_poll_ms: u32 = 10;
-const automatic_title_system_prompt =
-    "Generate a concise title for this task. Return only one plain-text title " ++
-    "in the user's language, without quotes or Markdown. Use at most 32 Unicode characters.";
-
-const AutomaticTitleWatchdog = struct {
-    io: std.Io,
-    title: *state.AutomaticTitle,
-    request_cancellation: *agent.CompletionCancellation,
-    finished: std.atomic.Value(bool) = .init(false),
-    timed_out: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *AutomaticTitleWatchdog) void {
-        var elapsed_ms: u32 = 0;
-        while (elapsed_ms < automatic_title_timeout_ms) : (elapsed_ms += automatic_title_watchdog_poll_ms) {
-            if (self.finished.load(.acquire)) return;
-            if (self.title.cancel_requested.load(.acquire)) {
-                self.request_cancellation.request();
-                return;
-            }
-            std.Io.Timeout.sleep(.{ .duration = .{
-                .raw = std.Io.Duration.fromMilliseconds(automatic_title_watchdog_poll_ms),
-                .clock = .awake,
-            } }, self.io) catch break;
-        }
-        if (self.finished.load(.acquire)) return;
-        if (self.title.cancel_requested.load(.acquire)) {
-            self.request_cancellation.request();
-            return;
-        }
-        self.timed_out.store(true, .release);
-        self.request_cancellation.request();
-    }
-};
-
 pub fn executeRun(context: *anyopaque) void {
     const job: *RunJob = @ptrCast(@alignCast(context));
     defer job.finish();
@@ -287,14 +226,17 @@ pub fn executeRun(context: *anyopaque) void {
     var agent_run = switch (job.sessionAccess().beginRunOutcome(run.id)) {
         .run => |value| value,
         .failure => |failure| {
+            _ = run.core_handoff.cmpxchgStrong(.unknown, .not_handed, .acq_rel, .acquire);
             run.agent_handoff.store(.finishing, .release);
             commitBeginFailure(job.projector, run, failure);
-            publishAutomaticTitleFallback(run);
             job.notifier.notify();
             return;
         },
     };
     run.execution.?.run_control = agent_run.control();
+    // The Agent began the Run: its input is Core's from here, whatever ends
+    // it, a lost process included (#701). Published with the handoff below.
+    run.core_handoff.store(.handed, .release);
     // Pair with requestRunTermination so both sides cannot miss the handoff.
     run.agent_handoff.store(.running, .seq_cst);
     if (run.pending_termination.load(.seq_cst) != .none) {
@@ -314,12 +256,31 @@ pub fn executeRun(context: *anyopaque) void {
             );
         }
     }
-    observeOutputs(run, .before);
+    // Control reads the handoff on a lifecycle pass: the Run's phase, and
+    // what waits for a running Run (queued input, an approval change). The
+    // Session's begin wake came before the store and Core may say nothing
+    // until it ends, so the pass that sees the Run running needs this wake.
+    job.notifier.notify();
+    observeOutputs(run, .before, &.{}, job.exiting);
     var terminal = agent_run.execute();
-    if (terminal.coreWasInvoked()) observeOutputs(run, .after);
+    if (terminal.coreWasInvoked()) {
+        findMissingOutputs(job.checkpoint.io, run, terminal.receipts.shown.items, job.exiting, job.workspace_id, job.task_id, job.log_sink);
+        refreshShownOutputs(run, terminal.receipts.shown.items, job.exiting);
+        observeOutputs(run, .after, terminal.receipts.shown.items, job.exiting);
+        if (job.exiting.load(.acquire) or run.pending_termination.load(.acquire) != .none)
+            run.execution.?.missing_outputs.deinit();
+    }
     run.agent_handoff.store(.finishing, .release);
+    // Core had nothing to retry: the Conversation never held this Run, so
+    // no checkpoint can be taken that ends with it.
+    if (terminal.refused_before_admission) run.core_handoff.store(.not_handed, .release);
+    run.background_commands = terminal.background_commands;
     _ = commitAgentTerminal(job.projector, run, &terminal);
-    const checkpoint_eligible = terminal.coreWasInvoked() and
+    // A message Core took nothing in of leaves the Conversation the last
+    // checkpoint has. Where an edit took a turn back first, that checkpoint is
+    // the only place the turn still is.
+    const nothing_taken_in = if (terminal.model_error) |*failure| failure.inputRefusal() != null else false;
+    const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and !nothing_taken_in and
         terminal.session_disposition_at_completion == .reusable;
     terminal.deinit();
     agent_run.deinit();
@@ -332,33 +293,120 @@ pub fn executeRun(context: *anyopaque) void {
     );
     job.releaseSessionAccess();
     job.notifier.notify();
-    generateAutomaticTitle(job);
-    job.notifier.notify();
 }
 
-fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }) void {
+/// Finds where the files of the Task's outputs went that are no longer at
+/// their paths, or have another file there, by the file each was when it was
+/// shown: so before the files this Run showed are read again. Cut short, it
+/// says nothing of any.
+fn findMissingOutputs(io: std.Io, run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool), workspace_id: u64, task_id: u64, log_sink: ?log.Sink) void {
     const delivery = run.file_delivery orelse return;
     const execution = run.execution orelse return;
-    const cancelled: std.atomic.Value(bool) = .init(false);
-    for (execution.tracked_outputs) |*output| {
-        if (run.pending_termination.load(.acquire) != .none) return;
-        if (phase == .after and output.before == null) continue;
-        const observation = delivery.input.inspect_fn(delivery.input.context, output.locator, &cancelled);
-        if (observation != .verified) continue;
-        if (phase == .before) {
-            output.before = observation.verified.sha256;
-        } else {
-            output.changed = !std.mem.eql(u8, &output.before.?, &observation.verified.sha256);
+    const missing = &execution.missing_outputs;
+    var capacity_waited_ms: ?u64 = null;
+    const found = missing_outputs.findBounded(io, workspace_id, &delivery, shown, execution.tracked_outputs, &run.pending_termination, exiting, &capacity_waited_ms) orelse {
+        if (capacity_waited_ms) |waited_ms| if (log_sink) |sink| sink.record(.info, .@"run.output_rename_capacity_timeout", .{
+            .task_id = task_id,
+            .run_id = run.id,
+            .workspace_id = workspace_id,
+            .waited_ms = waited_ms,
+            .capacity = missing_outputs.max_inflight_rename_scans,
+        });
+        return;
+    };
+    if (exiting.load(.acquire) or run.pending_termination.load(.acquire) != .none) {
+        var arena = found.arena;
+        arena.deinit();
+        return;
+    }
+    missing.arena = found.arena;
+    missing.items = found.result.items;
+    missing.settled_ids = found.result.settled_ids;
+    missing.recovered_ids = found.result.recovered_ids;
+}
+
+/// Reads every file this Run showed once more as it ended, so its record
+/// holds what the file is when the turn is over: a file shown early and
+/// changed later needs no second showing. One that cannot be read now (in
+/// use, changing, the check cut short) keeps the facts it was shown with, and
+/// one that is gone is `findMissingOutputs`'s.
+fn refreshShownOutputs(run: *state.RunRecord, shown: []agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
+    const delivery = run.file_delivery orelse return;
+    for (shown) |*receipt| {
+        if (endCheckCut(run, exiting)) return;
+        if (!mayHaveChanged(&delivery, receipt.pathView(), receipt.size_bytes, receipt.modified_ns, exiting)) continue;
+        switch (delivery.input.inspect_fn(delivery.input.context, receipt.pathView(), exiting)) {
+            .verified => |facts| {
+                receipt.size_bytes = facts.size_bytes;
+                receipt.sha256 = facts.sha256;
+                receipt.kind = facts.kind;
+                receipt.modified_ns = facts.modified_ns;
+            },
+            .failed => {},
         }
     }
 }
+
+/// Whether a file was updated during the Run, for every path an earlier Run
+/// showed. A path this Run showed again is this Run's own output, as it was
+/// when the Run ended, so it is not said to have been updated.
+fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
+    const delivery = run.file_delivery orelse return;
+    const execution = run.execution orelse return;
+    for (execution.tracked_outputs) |*output| {
+        if (phase == .before) {
+            // Stopped before it began, a Run changes nothing.
+            if (run.pending_termination.load(.acquire) != .none) return;
+            output.before = switch (delivery.input.inspect_fn(delivery.input.context, output.locator, exiting)) {
+                .verified => |facts| facts,
+                .failed => null,
+            };
+            continue;
+        }
+        if (endCheckCut(run, exiting)) return;
+        const before = output.before orelse continue;
+        // Its file is elsewhere now: another one is at its path.
+        if (for (execution.missing_outputs.items) |*entry| {
+            if (entry.of == .earlier_runs and std.mem.eql(u8, entry.path, output.locator)) break true;
+        } else false) continue;
+        if (for (shown) |*receipt| {
+            if (std.mem.eql(u8, receipt.pathView(), output.locator)) break true;
+        } else false) continue;
+        if (!mayHaveChanged(&delivery, output.locator, before.size_bytes, before.modified_ns, exiting)) continue;
+        switch (delivery.input.inspect_fn(delivery.input.context, output.locator, exiting)) {
+            .verified => |facts| if (!std.mem.eql(u8, &before.sha256, &facts.sha256)) {
+                output.after = .{ .size_bytes = facts.size_bytes, .sha256 = facts.sha256 };
+            },
+            .failed => {},
+        }
+    }
+}
+
+/// The other end-of-Run observations still run on a stopped Run; only exit
+/// cuts them short. Rename searching has its own stop gate.
+fn endCheckCut(run: *const state.RunRecord, exiting: *const std.atomic.Value(bool)) bool {
+    return exiting.load(.acquire) or run.pending_termination.load(.acquire) == .app_shutdown;
+}
+
+/// Whether a file has to be read again to say what it holds. One with the size
+/// and modification time it was last read with has not changed, and one that
+/// cannot be located has nothing to say.
+fn mayHaveChanged(delivery: *const state.OwnedFileDelivery, path: []const u8, size_bytes: u64, modified_ns: i96, exiting: *const std.atomic.Value(bool)) bool {
+    const stamp = delivery.stamp_fn orelse return true;
+    return switch (stamp(delivery.input.context, path, exiting)) {
+        .file => |now| now.size_bytes != size_bytes or now.modified_ns != modified_ns,
+        .gone, .unknown => false,
+    };
+}
+
+const never_exiting: std.atomic.Value(bool) = .init(false);
 
 test "Run output observation compares against bytes at execution start" {
     const Source = struct {
         byte: u8,
         fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
             const self: *@This() = @ptrCast(@alignCast(context));
-            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte) } };
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte), .kind = .file, .modified_ns = 0 } };
         }
         fn release(_: *anyopaque) void {}
     };
@@ -369,12 +417,186 @@ test "Run output observation compares against bytes at execution start" {
     run.execution = &execution;
     run.pending_termination = .init(.none);
     run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release };
-    observeOutputs(&run, .before);
-    observeOutputs(&run, .after);
-    try std.testing.expect(!artifacts[0].changed);
+    observeOutputs(&run, .before, &.{}, &never_exiting);
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expect(artifacts[0].after == null);
     source.byte = 3;
-    observeOutputs(&run, .after);
-    try std.testing.expect(artifacts[0].changed);
+    var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })};
+    observeOutputs(&run, .after, &shown, &never_exiting);
+    try std.testing.expect(artifacts[0].after == null);
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expectEqual(state.OutputRecord.Digest{ .size_bytes = 4, .sha256 = @splat(3) }, artifacts[0].after.?);
+}
+
+test "an earlier output that moved is not said to hold what the file at its old path does" {
+    const Source = struct {
+        byte: u8 = 1,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte), .kind = .file, .modified_ns = 0 } };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var source: Source = .{};
+    var tracked = [_]state.TrackedOutput{.{ .id = ("01" ** 16).*, .locator = @constCast("quote.md") }};
+    var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+    var run: state.RunRecord = undefined;
+    run.execution = &execution;
+    run.pending_termination = .init(.none);
+    run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release };
+    observeOutputs(&run, .before, &.{}, &never_exiting);
+    source.byte = 2;
+    execution.missing_outputs.items = &.{.{ .path = "quote.md", .now = "quote-a.md", .of = .earlier_runs }};
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expect(tracked[0].after == null);
+    execution.missing_outputs.items = &.{};
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expect(tracked[0].after != null);
+}
+
+test "the end of a Run reads a shown file again only when its size or modification time moved" {
+    const Source = struct {
+        size: u64 = 4,
+        modified_ns: i96 = 10,
+        byte: u8 = 2,
+        reads: usize = 0,
+        unreadable: ?state.OwnedFileDelivery.OutputStamp = null,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reads += 1;
+            return .{ .verified = .{ .size_bytes = self.size, .sha256 = @splat(self.byte), .kind = .image, .modified_ns = self.modified_ns } };
+        }
+        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return if (self.unreadable) |answer| answer else .{ .file = .{ .size_bytes = self.size, .modified_ns = self.modified_ns } };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var source: Source = .{};
+    var run: state.RunRecord = undefined;
+    run.pending_termination = .init(.none);
+    run.file_delivery = .{
+        .input = .{ .context = &source, .inspect_fn = Source.inspect },
+        .release_fn = Source.release,
+        .stamp_fn = Source.stamp,
+    };
+    var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(2), .kind = .file, .modified_ns = 10 })};
+
+    refreshShownOutputs(&run, &shown, &never_exiting);
+    try std.testing.expectEqual(@as(usize, 0), source.reads);
+    try std.testing.expectEqual(agent.OutputKind.file, shown[0].kind);
+
+    source.byte = 3;
+    source.modified_ns = 11;
+    refreshShownOutputs(&run, &shown, &never_exiting);
+    try std.testing.expectEqual(@as(usize, 1), source.reads);
+    try std.testing.expectEqual(@as(u8, 3), shown[0].sha256[0]);
+    try std.testing.expectEqual(agent.OutputKind.image, shown[0].kind);
+    try std.testing.expectEqualStrings("report.docx", shown[0].pathView());
+
+    // What cannot be read now, or is gone, keeps the facts it was read with.
+    source.modified_ns = 12;
+    for ([_]state.OwnedFileDelivery.OutputStamp{ .unknown, .gone }) |answer| {
+        source.unreadable = answer;
+        refreshShownOutputs(&run, &shown, &never_exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+        try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
+    }
+}
+
+test "a restored settled output remains tracked for a later content update" {
+    const Source = struct {
+        byte: u8 = 1,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte), .kind = .file, .modified_ns = self.byte } };
+        }
+        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .file = .{ .size_bytes = 4, .modified_ns = self.byte } };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var source: Source = .{};
+    var tracked = [_]state.TrackedOutput{.{ .id = @splat('a'), .locator = @constCast("restored.txt"), .rename_settled = true }};
+    var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+    var run: state.RunRecord = undefined;
+    run.execution = &execution;
+    run.pending_termination = .init(.none);
+    run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release, .stamp_fn = Source.stamp };
+    observeOutputs(&run, .before, &.{}, &never_exiting);
+    source.byte = 2;
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expectEqual(@as(u8, 2), tracked[0].after.?.sha256[0]);
+}
+
+test "a Run is checked as it ends whatever stopped it, except the exit" {
+    const Source = struct {
+        modified_ns: i96 = 10,
+        reads: usize = 0,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reads += 1;
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(@intCast(self.modified_ns)), .kind = .file, .modified_ns = self.modified_ns } };
+        }
+        fn stamp(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return if (std.mem.eql(u8, path, "deleted.docx")) .gone else .{ .file = .{ .size_bytes = 4, .modified_ns = self.modified_ns } };
+        }
+        fn filesOfSize(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u64, _: *const std.atomic.Value(bool)) ?[]const []const u8 {
+            return &.{};
+        }
+        fn inodeOf(_: *anyopaque, _: []const u8, _: *const state.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+            return null;
+        }
+        fn release(_: *anyopaque) void {}
+        fn retain(_: *anyopaque) void {}
+    };
+    for (std.enums.values(state.PendingInterruption)) |reason| for ([_]bool{ false, true }) |exits| {
+        errdefer std.debug.print("{t}, exits {}\n", .{ reason, exits });
+        var source: Source = .{};
+        var tracked = [_]state.TrackedOutput{.{ .id = ("01" ** 16).*, .locator = @constCast("earlier.docx") }};
+        var execution: state.RunExecution = .{ .allocator = std.testing.allocator, .tracked_outputs = &tracked };
+        var run: state.RunRecord = undefined;
+        run.execution = &execution;
+        run.pending_termination = .init(.none);
+        run.file_delivery = .{
+            .input = .{ .context = &source, .inspect_fn = Source.inspect },
+            .release_fn = Source.release,
+            .stamp_fn = Source.stamp,
+            .rename_search = .{
+                .retain_fn = Source.retain,
+                .files_of_size_fn = Source.filesOfSize,
+                .inode_fn = Source.inodeOf,
+            },
+        };
+        var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
+        observeOutputs(&run, .before, &.{}, &never_exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+
+        run.pending_termination = .init(reason);
+        const exiting: std.atomic.Value(bool) = .init(exits);
+        // Nothing moved, nothing is read.
+        refreshShownOutputs(&run, &shown, &exiting);
+        observeOutputs(&run, .after, &shown, &exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+
+        source.modified_ns = 11;
+        refreshShownOutputs(&run, &shown, &exiting);
+        observeOutputs(&run, .after, &shown, &exiting);
+        const checked = !exits and reason != .app_shutdown;
+        try std.testing.expectEqual(@as(usize, if (checked) 3 else 1), source.reads);
+        try std.testing.expectEqual(@as(u8, if (checked) 11 else 10), shown[0].sha256[0]);
+        try std.testing.expectEqual(checked, tracked[0].after != null);
+
+        // Nothing is given up by a rename search that stop or exit cut short.
+        const deleted = [_]agent.OutputReceipt{try .init(("03" ** 8).*, "deleted.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
+        findMissingOutputs(std.testing.io, &run, &deleted, &exiting, 1, 1, null);
+        defer execution.missing_outputs.deinit();
+        const search_checked = !exits and reason == .none;
+        try std.testing.expectEqual(@as(usize, if (search_checked) 1 else 0), execution.missing_outputs.items.len);
+        if (search_checked) try std.testing.expect(execution.missing_outputs.items[0].now == null);
+    };
 }
 
 pub fn cancelRun(context: *anyopaque) void {
@@ -382,6 +604,8 @@ pub fn cancelRun(context: *anyopaque) void {
     defer job.finish();
     const run = job.run;
     _ = run.pending_termination.cmpxchgStrong(.none, .app_shutdown, .acq_rel, .acquire);
+    // Stopped before it began: Core never had its input.
+    _ = run.core_handoff.cmpxchgStrong(.unknown, .not_handed, .acq_rel, .acquire);
     const signal = policy.pendingTerminationSignal(run);
     const decision = policy.decisionForSignal(signal);
     const interruption = switch (signal) {
@@ -406,7 +630,6 @@ pub fn cancelRun(context: *anyopaque) void {
         null,
         false,
     );
-    publishAutomaticTitleFallback(run);
     job.notifier.notify();
 }
 
@@ -414,9 +637,10 @@ pub fn executeCompact(context: *anyopaque) void {
     const job: *CompactJob = @ptrCast(@alignCast(context));
     defer job.finish();
     const compact = job.compact;
-    compact.agent_handoff.store(.starting, .release);
-    job.notifier.notify();
     compact.agent_handoff.store(.running, .release);
+    // Control reads the handoff on a lifecycle pass, and nothing else wakes
+    // it until the compaction ends: the wake follows the store.
+    job.notifier.notify();
     var terminal = job.sessionAccess().executePreparedCompact(compact.id) catch |err| {
         compact.agent_handoff.store(.finishing, .release);
         _ = commitCompactProductTerminal(
@@ -473,139 +697,6 @@ pub fn cancelCompact(context: *anyopaque) void {
     job.notifier.notify();
 }
 
-fn generateAutomaticTitle(job: *RunJob) void {
-    const run = job.run;
-    const claimed = run.execution.?.automatic_title.state.cmpxchgStrong(.pending, .running, .acq_rel, .acquire);
-    if (claimed != null) return;
-    defer run.execution.?.automatic_title.state.store(.ready, .release);
-    if (run.execution.?.automatic_title.cancel_requested.load(.acquire)) return;
-    const source = automaticTitleCompletionInput(&run.input) orelse return;
-    const execution = &(job.title_execution orelse return);
-    const config = execution.input();
-    var credential = (job.title_credential orelse return).copy(std.heap.c_allocator) catch return;
-    defer credential.deinit();
-    const owner = job.completion_factory.create(std.heap.c_allocator, .{
-        .target = .{
-            .provider_id = config.target.provider_id,
-            .protocol = agent_protocol.toAgent(config.target.protocol),
-            .base_url = config.target.base_url,
-            .model = config.target.model,
-        },
-        .credential = credential.bytes,
-    }) catch return;
-    defer owner.deinit();
-    const messages = [_]agent.CompletionMessage{.{ .role = .user, .text = source }};
-    var request_cancellation = owner.newCancellation();
-    var watchdog = AutomaticTitleWatchdog{
-        .io = job.checkpoint.io,
-        .title = &run.execution.?.automatic_title,
-        .request_cancellation = &request_cancellation,
-    };
-    const watchdog_thread = std.Thread.spawn(.{}, AutomaticTitleWatchdog.run, .{&watchdog}) catch {
-        return;
-    };
-    var completion_outcome = owner.complete(.{
-        .system = automatic_title_system_prompt,
-        .messages = &messages,
-        .max_output_tokens = 4096,
-        .connect_timeout_ms = automatic_title_connect_timeout_ms,
-        .idle_timeout_ms = automatic_title_timeout_ms,
-    }, &request_cancellation);
-    watchdog.finished.store(true, .release);
-    watchdog_thread.join();
-    if (watchdog.timed_out.load(.acquire) or
-        run.execution.?.automatic_title.cancel_requested.load(.acquire) or
-        request_cancellation.isRequested())
-    {
-        switch (completion_outcome) {
-            .result => |*result| result.deinit(),
-            .failure => {},
-        }
-        return;
-    }
-    var result = switch (completion_outcome) {
-        .result => |value| value,
-        .failure => return,
-    };
-    defer result.deinit();
-    if (result.stop_reason != .end_turn or
-        result.text.len > automatic_title_result_capacity)
-        return;
-    storeAutomaticTitle(
-        job.projector,
-        &run.execution.?.automatic_title,
-        run.initialRedactionSecrets(),
-        execution,
-        credential.bytes,
-        result.text,
-    );
-}
-
-/// Keeps a generated title, masked with the Run's initial credentials and the
-/// title request's own key. The request sends that key either way; it masks
-/// the title only where it is a secret, not where it is a Custom Provider
-/// placeholder.
-fn storeAutomaticTitle(
-    projector: TextProjector,
-    title: *state.AutomaticTitle,
-    initial: [3][]const u8,
-    execution: *const execution_binding.OwnedTaskExecution,
-    credential: []const u8,
-    text: []const u8,
-) void {
-    const projected = projector.project(
-        &title.result,
-        text,
-        &.{ initial[0], initial[1], execution.projectedCredential(credential) },
-    );
-    title.result_len = projected.len;
-    title.generated_redacted = projected.redacted;
-    title.generated = true;
-}
-
-test "an automatic title keeps a word that is only a Custom Provider placeholder key" {
-    const projector: TextProjector = .{ .project_fn = projectSanitized };
-    for ([_]struct { key: []const u8, kept: bool }{
-        .{ .key = "ollama", .kept = true },
-        .{ .key = "local-service-key-0001", .kept = false },
-    }) |case| {
-        var execution = try execution_binding.OwnedTaskExecution.cloneTarget(std.testing.allocator, .{
-            .provider_id = "custom_provider:local",
-            .protocol = .openai_chat_completions,
-            .model = "model",
-            .base_url = "http://127.0.0.1:11434/v1/chat/completions",
-        }, 7);
-        defer execution.deinit();
-        var title: state.AutomaticTitle = .{};
-        var storage: [64]u8 = undefined;
-        const text = try std.fmt.bufPrint(&storage, "Fix the {s} setup", .{case.key});
-        storeAutomaticTitle(projector, &title, .{ "", "", "" }, &execution, case.key, text);
-        try std.testing.expect(title.generated);
-        try std.testing.expectEqual(!case.kept, title.generated_redacted);
-        try std.testing.expectEqual(case.kept, std.mem.eql(u8, title.result[0..title.result_len], text));
-    }
-}
-
-fn automaticTitleCompletionInput(input: *const state.RunInputRecord) ?[]const u8 {
-    const value = switch (input.*) {
-        .text => |text| text.value,
-        .multimodal => |multimodal| multimodal.text orelse
-            if (multimodal.attachments.len != 0)
-                multimodal.attachments[0].display_name
-            else
-                "",
-        .skill => |skill| skill.display_name,
-    };
-    const trimmed = std.mem.trim(u8, value, " \t\r\n");
-    if (trimmed.len == 0 or !std.unicode.utf8ValidateSlice(trimmed)) return null;
-    return trimmed;
-}
-
-pub fn publishAutomaticTitleFallback(run: *state.RunRecord) void {
-    const execution = run.execution orelse return;
-    _ = execution.automatic_title.state.cmpxchgStrong(.pending, .ready, .acq_rel, .acquire);
-}
-
 pub fn commitRunTerminal(
     projector: TextProjector,
     run: *state.RunRecord,
@@ -653,10 +744,20 @@ pub fn commitRunTerminal(
 }
 
 fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: *const agent.TerminalResult) bool {
-    if (!result.receipts.isEmpty() and state.terminalPayload(run) == null)
-        run.execution.?.terminal_receipts = result.receipts;
+    if (!result.receipts.isEmpty() and state.terminalPayload(run) == null) {
+        // The Agent's lists go with its result; the Run keeps its own copy.
+        const execution = run.execution.?;
+        execution.terminal_receipts.vision_usage = result.receipts.vision_usage;
+        execution.terminal_receipts.unsent.appendSlice(execution.allocator, result.receipts.unsent.items) catch {
+            _ = state.recordEventProjectionFailure(run);
+        };
+        // A copy that cannot be made leaves the facts the files were shown
+        // with: the record is still true of the turn, only earlier in it.
+        execution.terminal_receipts.shown.appendSlice(execution.allocator, result.receipts.shown.items) catch {};
+    }
     run.completed_input_counts = result.input_counts;
     run.permission_verification = result.permission_verification;
+    run.saved_copy = result.saved_copy;
     if (result.file_changes_lost and run.file_change_observation != null) {
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;
@@ -720,7 +821,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         result.session_disposition_at_completion,
         diagnostic,
         truncated,
-        false,
+        result.refused_before_admission or (if (result.model_error) |*detail| detail.inputRefusal() != null else false),
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
         observed.environment_fault,
         result.event_delivery_lost,
@@ -771,6 +872,7 @@ fn commitCompactTerminal(
     result: *const agent.CompactTerminalResult,
 ) void {
     const decision = policy.classifyCompactTerminal(result);
+    compact.saved_copy = result.saved_copy;
     _ = commitCompactProductTerminal(
         projector,
         compact,
@@ -855,8 +957,8 @@ fn postprocessCheckpoint(
     context: state.CheckpointExportContext,
     checkpoint_lease: *?worker_lease.WorkerLease,
 ) bool {
-    if (resources.store_health.load(.acquire) != .ready) return false;
-    const store = resources.store orelse return false;
+    const usable = if (resources.store_health.load(.acquire) == .ready) resources.store else null;
+    if (usable == null and !context.shared) return false;
     std.debug.assert(postprocess.lease == null);
     if (checkpoint_lease.*) |*lease| {
         postprocess.lease = lease.take();
@@ -868,7 +970,14 @@ fn postprocessCheckpoint(
         publishCheckpointFailure(postprocess, .cancelled);
         return true;
     }
+    const store = usable orelse {
+        tellUnstoredCopy(resources, access, postprocess, context);
+        postprocess.payload = .none;
+        postprocess.state.store(.failure_ready, .release);
+        return true;
+    };
     var writer = store.begin(context.task_id, resources.limits.hard_bytes) catch {
+        if (context.shared) tellUnstoredCopy(resources, access, postprocess, context);
         publishCheckpointFailure(postprocess, .io_failed);
         return true;
     };
@@ -882,11 +991,7 @@ fn postprocessCheckpoint(
         context.last_compact_id,
         context.model,
     ) catch {
-        postprocess.session_disposition = switch (access.sessionState()) {
-            .poisoned => .poisoned,
-            .closing, .closed => .closing,
-            else => .reusable,
-        };
+        postprocess.session_disposition = dispositionNow(access);
         publishCheckpointFailure(postprocess, .export_failed);
         return true;
     };
@@ -895,6 +1000,8 @@ fn postprocessCheckpoint(
     switch (outcome) {
         .failure => |failure| {
             const attempt = policy.checkpointFailureAttempt(failure);
+            if (failure.saved_version) |*version|
+                postprocess.shared_copy = .from(resources.allocator, version.content_id.slice(), version.count);
             postprocess.session_disposition = switch (failure.disposition) {
                 .reusable => .reusable,
                 .poisoned => .poisoned,
@@ -906,7 +1013,12 @@ fn postprocessCheckpoint(
         .success => |*success| {
             postprocess.session_disposition = .reusable;
             const chunk_count = success.checkpoint.chunk_count;
+            const context_usage = success.description.context;
+            const compact_boundary = success.description.compact_boundary;
+            const copy_is_large = success.copy_is_large;
             var candidate = state.CheckpointCandidate{
+                .context = context_usage,
+                .shared_copy = .from(resources.allocator, success.description.content_id, success.description.message_count),
                 .record = takeCheckpointRecord(
                     success,
                     context.task_id,
@@ -914,6 +1026,8 @@ fn postprocessCheckpoint(
                     context.terminal_id,
                     context.binding_epoch,
                 ),
+                .compact_boundary = compact_boundary,
+                .copy_is_large = copy_is_large,
                 .metrics = .{ .chunk_count = chunk_count, .export_duration_ns = duration_ns },
             };
             outcome = undefined;
@@ -922,13 +1036,15 @@ fn postprocessCheckpoint(
                 candidate.record.blob.digest,
                 candidate.record.blob.byte_size,
             ) catch |err| {
+                postprocess.shared_copy = candidate.shared_copy;
+                candidate.shared_copy = null;
                 if (err == error.PersistenceOutcomeUnknown) {
                     resources.store_health.store(.outcome_unknown, .release);
-                    candidate.record.deinit(resources.allocator);
+                    candidate.deinit(resources.allocator);
                     publishCheckpointFailure(postprocess, .outcome_unknown);
                     return true;
                 }
-                candidate.record.deinit(resources.allocator);
+                candidate.deinit(resources.allocator);
                 publishCheckpointFailure(postprocess, .io_failed);
                 return true;
             };
@@ -938,6 +1054,42 @@ fn postprocessCheckpoint(
             return true;
         },
     }
+}
+
+/// What the Session is good for after a call on it that came to nothing.
+fn dispositionNow(access: *agent_session.Access) agent.SessionDisposition {
+    return switch (access.sessionState()) {
+        .poisoned => .poisoned,
+        .closing, .closed => .closing,
+        else => .reusable,
+    };
+}
+
+/// Takes down what the shared copy holds after an operation no checkpoint of
+/// which can be stored. The Session tells it as it does where storing one
+/// fails, and what became of the Session itself is taken down as it is there.
+fn tellUnstoredCopy(resources: CheckpointResources, access: *agent_session.Access, postprocess: *state.CheckpointPostprocess, context: state.CheckpointExportContext) void {
+    const nowhere = struct {
+        fn write(_: ?*anyopaque, _: []const u8) agent.CheckpointSinkWriteResult {
+            return .io_failed;
+        }
+    }.write;
+    var outcome = access.exportCheckpoint(
+        resources.limits,
+        .{ .context = null, .write_fn = nowhere },
+        context.last_run_id,
+        context.last_compact_id,
+        context.model,
+    ) catch {
+        postprocess.session_disposition = dispositionNow(access);
+        return;
+    };
+    defer outcome.deinit();
+    postprocess.session_disposition = .reusable;
+    if (outcome != .failure) return;
+    if (outcome.failure.disposition == .poisoned) postprocess.session_disposition = .poisoned;
+    if (outcome.failure.saved_version) |*version|
+        postprocess.shared_copy = .from(resources.allocator, version.content_id.slice(), version.count);
 }
 
 fn publishCheckpointFailure(postprocess: *state.CheckpointPostprocess, attempt: state.CheckpointAttempt) void {
@@ -955,6 +1107,7 @@ fn takeCheckpointRecord(
     const description = &success.description;
     if (description.skill_catalog_revision) |value| description.allocator.free(value);
     description.allocator.free(description.mcp_selection_fingerprint);
+    if (description.content_id) |value| description.allocator.free(value);
     const terminal: checkpoint_record.Terminal = switch (terminal_kind) {
         .run => .{ .run = terminal_id },
         .compact => .{ .compact = terminal_id },
@@ -972,6 +1125,8 @@ fn takeCheckpointRecord(
             .last_run_id = description.last_run_id,
             .last_compact_id = description.last_compact_id,
             .model = description.model,
+            .message_count = description.message_count,
+            .told = .of(description.told.last_run_id, description.told.last_compact_id, description.last_run_id, description.last_compact_id),
         },
         .anchor = .{ .terminal = terminal, .binding_epoch = binding_epoch },
     };
@@ -1081,7 +1236,7 @@ test "callback diagnostic enrichment preserves terminal decisions and bounded cr
                 .commentary_ends = &.{},
                 .tools = &.{},
                 .terminal_diagnostic = storage[0..capacity],
-                .initial_credentials = .{ "SECRET-KEY", &.{}, &.{} },
+                .initial_credentials = .{ "SECRET-KEY", &.{}, &.{}, &.{} },
             };
             const run = &record;
             var result: agent.TerminalResult = .{
@@ -1174,7 +1329,7 @@ test "model error publication owns sanitized fields and preserves primary and su
             .tools = &.{},
             .terminal_diagnostic = &storage,
             .model_error_storage = &model_error_storage,
-            .initial_credentials = .{ "SECRET", "SECRET-LONG", &.{} },
+            .initial_credentials = .{ "SECRET", "SECRET-LONG", &.{}, &.{} },
         };
         var result: agent.TerminalResult = .{
             .allocator = std.testing.allocator,

@@ -3,9 +3,11 @@
  * docs/transition-compatibility.md: the one-time import of the inbox handoff
  * drafts that releases from 0.3.0 up to the one before Host drafts kept in
  * this WebView's localStorage: each handoff's record and its New task slot.
- * Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
- * the release that switches to the release identity.
- * Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+ * Remove when: 90 days have passed since <V>, the release that switches
+ * to the release identity, and at least two public releases have shipped
+ * after it.
+ * Upgrading from 0.3.x after removal: install the last release before the
+ * removal and open it once first.
  * Remove together: this file and its call in frontend/src/app/host-drafts.ts;
  * the Host side
  * (src/product/drafts/legacy_handoff_import.zig, whose comment lists the
@@ -78,6 +80,7 @@ function legacyDraft(value: unknown): WireDraft | null {
     return {
       kind: "text",
       text: draft.text,
+      quotes: [],
       attachmentsReloadRequired: reload,
     };
   }
@@ -122,8 +125,14 @@ function legacyDraft(value: unknown): WireDraft | null {
     argumentNames: draft.argumentNames as string[],
     argumentValues: draft.argumentValues as string[],
     maxValues: draft.maxValues as number,
+    quotes: [],
     attachmentsReloadRequired: reload,
   };
+}
+
+/** A quoted message was kept with `> ` before each of its lines. */
+function withoutQuoteMarks(marked: string) {
+  return marked.replace(/^> /gm, "");
 }
 
 /** One old handoff: its record and its slot, read as the release that wrote them did. */
@@ -218,10 +227,11 @@ function readLegacy(target: Storage, operationId: string): Legacy {
       draft: content?.draft ?? {
         kind: "text",
         text: "",
+        quotes: [],
         attachmentsReloadRequired: false,
       },
       originalMessage: {
-        quote: original.quote as string,
+        text: withoutQuoteMarks(original.quote as string),
         included: original.included as boolean,
       },
     };

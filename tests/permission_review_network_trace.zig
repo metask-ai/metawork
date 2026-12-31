@@ -96,6 +96,13 @@ pub const Trace = struct {
         self.prepared = true;
     }
 
+    /// Reads in flight and bytes read so far, while a request runs: for a
+    /// case that acts once its request is waiting on the server.
+    pub fn reading(self: *const Trace) struct { pending: u64, bytes: u64 } {
+        const counts = &self.counts[@intFromEnum(Stage.read)];
+        return .{ .pending = counts.pending.load(.acquire), .bytes = counts.bytes.load(.acquire) };
+    }
+
     pub fn report(self: *const Trace) struct { finished: ?Snapshot, at_cancel: ?Snapshot, cancelled_before_transport: bool } {
         std.debug.assert(!self.running);
         return .{ .finished = self.finished, .at_cancel = self.at_cancel, .cancelled_before_transport = self.cancelled_before_transport };

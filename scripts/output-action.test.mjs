@@ -5,6 +5,7 @@ import { BridgeClient } from "../frontend/src/services/client.ts";
 import {
   decodeFileActionResult,
   decodeFileActionCancel,
+  decodeFileChangesPage,
 } from "../frontend/src/contracts/decode-contracts.ts";
 const fixture = JSON.parse(
   readFileSync(
@@ -44,10 +45,59 @@ test("Output registration sends only its recorded change identity", async () => 
   });
   await client.connect();
   const register = () =>
-    client.registerOutput("3", "7", changeId, new AbortController().signal);
+    client.outputs.register("3", "7", changeId, new AbortController().signal);
   assert.equal(await register(), "registered");
   state = "ready";
   await assert.rejects(register);
+});
+
+test("what a Task's turns changed is asked for a page at a time and comes in order", async () => {
+  const page = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/file-changes.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const asked = [];
+  const client = new BridgeClient({
+    bridge: bridge(async (command, payload) => {
+      assert.equal(command, "metawork.files.changes");
+      asked.push(payload);
+      return page;
+    }),
+  });
+  assert.deepEqual(await client.files.changes("3", null), page);
+  const after = { runId: "6", order: "9" };
+  await client.files.changes("3", after);
+  assert.deepEqual(asked, [
+    { taskId: "3", after: null },
+    { taskId: "3", after },
+  ]);
+  const [run] = page.runs;
+  const [first, second] = run.changes;
+  const next = { runId: "7", order: "2" };
+  assert.deepEqual(decodeFileChangesPage({ ...page, next }).next, next);
+  assert.deepEqual(decodeFileChangesPage({ runs: [], next: null }).runs, []);
+  for (const bad of [
+    {},
+    { ...page, total: 2 },
+    { runs: [], next },
+    { ...page, next: { runId: "7", order: "1" } },
+    { ...page, runs: [{ runId: "7", changes: [] }] },
+    { ...page, runs: [{ runId: "7", changes: [second, first] }] },
+    { ...page, runs: [run, { ...run, runId: "6" }] },
+    { ...page, runs: [run, run] },
+    { ...page, runs: [{ ...run, runId: "0" }] },
+    { ...page, runs: [{ ...run, changes: [{ ...first, content: "x" }] }] },
+    {
+      ...page,
+      runs: [{ ...run, changes: [{ ...first, fromDisplayPath: "a" }] }],
+    },
+  ])
+    assert.throws(() => decodeFileChangesPage(bad), JSON.stringify(bad));
 });
 
 test("Output action shared Host fixture is exact and malformed or authoritative extras fail", () => {
@@ -121,7 +171,7 @@ test("File actions address every identity by the same command and carry no path 
   for (const target of targets)
     for (const action of Object.keys(done)) {
       assert.equal(
-        await client.fileAction(target, action, new AbortController().signal),
+        await client.files.action(target, action, new AbortController().signal),
         done[action],
       );
       const call = calls.at(-1);
@@ -171,7 +221,7 @@ test("A file action accepts only its own success and the failures it can have", 
         state === done[action] ||
         shared.includes(state) ||
         (action === "save" && saveOnly.includes(state));
-      const run = client.fileAction(
+      const run = client.files.action(
         fixture.request.target,
         action,
         new AbortController().signal,
@@ -196,7 +246,7 @@ test("Output client submits scoped ID intent and checks result identity and acti
   });
   await client.connect();
   assert.equal(
-    await client.fileAction(
+    await client.files.action(
       fixture.request.target,
       "check",
       new AbortController().signal,
@@ -208,7 +258,7 @@ test("Output client submits scoped ID intent and checks result identity and acti
     payload: fixture.request,
   });
   assert.equal(
-    await client.fileAction(
+    await client.files.action(
       fixture.request.target,
       "reveal",
       new AbortController().signal,
@@ -230,7 +280,7 @@ test("Output client submits scoped ID intent and checks result identity and acti
     });
     await broken.connect();
     await assert.rejects(
-      broken.fileAction(
+      broken.files.action(
         fixture.request.target,
         "check",
         new AbortController().signal,
@@ -254,7 +304,7 @@ test("Output client cancellation is scoped and issued once, and ignores late suc
   });
   await client.connect();
   const abort = new AbortController();
-  const result = client.fileAction(
+  const result = client.files.action(
     fixture.request.target,
     "reveal",
     abort.signal,
@@ -290,7 +340,7 @@ test("Output client rejects an old connection response and never cancels in the 
     }),
   });
   await client.connect();
-  const pending = client.fileAction(
+  const pending = client.files.action(
     fixture.request.target,
     "check",
     new AbortController().signal,
@@ -325,7 +375,7 @@ test("Save results remain truthful after a cancellation request is too late", as
     });
     await client.connect();
     const abort = new AbortController();
-    const pending = client.fileAction(
+    const pending = client.files.action(
       fixture.request.target,
       "save",
       abort.signal,
@@ -361,10 +411,88 @@ test("Save shared fixture is strict and cannot masquerade as a read or reveal re
   });
   await client.connect();
   await assert.rejects(
-    client.fileAction(
+    client.files.action(
       fixture.request.target,
       "check",
       new AbortController().signal,
     ),
+  );
+});
+
+test("Output registration and file actions take one connection's operation identities and cancellation", async () => {
+  let generation = "1";
+  const calls = [];
+  const answers = [];
+  const client = new BridgeClient({
+    bridge: bridge(async (command, payload) => {
+      if (command === "metawork.events.connect") return connect(generation);
+      calls.push({ command, payload });
+      if (command === "metawork.files.cancelAction")
+        return { ...payload, cancelled: true };
+      return new Promise((resolve) => answers.push(resolve));
+    }),
+  });
+  const identities = () =>
+    calls.map(({ command, payload }) => [
+      command,
+      payload.generation,
+      payload.operationId,
+    ]);
+  await client.connect();
+  const registering = new AbortController();
+  const registration = client.outputs.register(
+    "3",
+    "7",
+    "change-1",
+    registering.signal,
+  );
+  const action = client.files.action(
+    fixture.request.target,
+    "check",
+    new AbortController().signal,
+  );
+  // One sequence for both: the registration is operation 1, the action 2.
+  assert.deepEqual(identities(), [
+    ["metawork.outputs.register", "1", "1"],
+    ["metawork.files.action", "1", "2"],
+  ]);
+  // A registration in flight is cancelled like an action: by its identity,
+  // in its connection, through metawork.files.cancelAction.
+  registering.abort();
+  answers[0]({ generation: "1", operationId: "1", state: "registered" });
+  await assert.rejects(registration, { name: "AbortError" });
+  assert.deepEqual(identities().slice(2), [
+    ["metawork.files.cancelAction", "1", "1"],
+  ]);
+  // A new connection starts the one sequence again, for both.
+  generation = "2";
+  await client.connect();
+  const next = client.outputs.register(
+    "3",
+    "7",
+    "change-2",
+    new AbortController().signal,
+  );
+  const nextAction = client.files.action(
+    fixture.request.target,
+    "check",
+    new AbortController().signal,
+  );
+  assert.deepEqual(identities().slice(3), [
+    ["metawork.outputs.register", "2", "1"],
+    ["metawork.files.action", "2", "2"],
+  ]);
+  // The older connection's action answering now is dropped, and nothing is
+  // cancelled in the new connection for it.
+  answers[1]({ generation: "1", operationId: "2", state: "ready" });
+  await assert.rejects(action, { name: "AbortError" });
+  answers[2]({ generation: "2", operationId: "1", state: "registered" });
+  answers[3]({ generation: "2", operationId: "2", state: "ready" });
+  assert.equal(await next, "registered");
+  assert.equal(await nextAction, "ready");
+  assert.equal(
+    calls.filter(({ command }) => command === "metawork.files.cancelAction")
+      .length,
+    1,
   );
 });

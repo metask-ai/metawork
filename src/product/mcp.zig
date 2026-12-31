@@ -11,7 +11,6 @@ pub const contract = @import("product_mcp_configuration");
 
 pub const Runtime = runtime_module.Runtime;
 pub const InstallationObservation = Runtime.InstallationObservation;
-pub const InstallationRetryCandidate = Runtime.InstallationRetryCandidate;
 pub const NewTaskAdmission = runtime_module.NewTaskAdmission;
 pub const TaskTarget = runtime_module.Runtime.TaskTarget;
 pub const TaskPlan = runtime_module.Runtime.TaskPlan;
@@ -52,7 +51,7 @@ pub const McpRuntimeAuthorizationFailure = runtime_module.McpRuntimeAuthorizatio
 pub const McpRuntimeAuthorizationFailureOutcome = runtime_module.McpRuntimeAuthorizationFailureOutcome;
 pub const McpAuthorizationPhase = runtime_module.McpAuthorizationPhase;
 pub const McpAuthorizationFailure = runtime_module.McpAuthorizationFailure;
-pub const McpConnectionTestOutcome = runtime_module.McpConnectionTestOutcome;
+pub const McpConnectionTestResult = runtime_module.McpConnectionTestResult;
 pub const McpConfigurationApplyState = runtime_module.McpConfigurationApplyState;
 pub const McpAuthorizationOperationView = runtime_module.McpAuthorizationOperationView;
 pub const McpAuthorizationStart = runtime_module.McpAuthorizationStart;

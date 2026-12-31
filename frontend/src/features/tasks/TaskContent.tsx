@@ -1,27 +1,41 @@
+import { isInputMethodKey } from "../../platform/keyboard.ts";
 import { useEventCallback } from "../../components/ui/useEventCallback.ts";
-import type { FeedbackRequest } from "../../contracts/feedback.ts";
-import { ReplyImage } from "./ReplyImage.tsx";
-import { ReplyVideo } from "./ReplyVideo.tsx";
-import { RunFiles } from "./RunFiles.tsx";
 import {
+  runDiagnostics,
+  type FeedbackRequest,
+} from "../../contracts/feedback.ts";
+import { RunFiles } from "./RunFiles.tsx";
+import { RunMedia } from "./RunMedia.tsx";
+import {
+  currentContents,
   menuFile,
+  withCurrentContents,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 import {
   ReplyMarkdown,
+  type ReplyFileLink,
   type ReplyLocalLinks,
-  type ReplyReference,
 } from "./ReplyMarkdown.tsx";
-import { RunDiagnostics } from "./RunDiagnostics.tsx";
-import { SkillMessageBody, UserInputMessage } from "./UserInputMessage.tsx";
+import { useSelectionQuoteMenu } from "./SelectionQuoteMenu.tsx";
+import {
+  MessageText,
+  SkillMessageBody,
+  UserInputMessage,
+} from "./UserInputMessage.tsx";
 import { AdditionalInput } from "./AdditionalInput.tsx";
 import { MessageInfoBar } from "./MessageInfoBar.tsx";
 import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { runFileReferenceLinks } from "../../stores/run-file-references.ts";
+import {
+  replyFilePath,
+  replyOutput,
+  runFileReferenceLinks,
+} from "../../stores/run-file-references.ts";
 import { runMessage } from "../../stores/run-input.ts";
 import { resolveWorkspaceFileLink } from "../../stores/workspace-file-links.ts";
 import {
@@ -36,28 +50,39 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
+import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
+import {
+  goalNoteMessageId,
+  parseGoalCommand,
+} from "../../contracts/goal-command.ts";
+import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
+import { TurnStartCard } from "./TurnStartCard.tsx";
 import {
   createRailPosition,
   pendingRailJumpValid,
   railCurrentRun,
   railEntries,
+  railLoadedFrom,
   railScrollBehavior,
   railVisible,
   runMessageReadingId,
 } from "./conversation-rail.ts";
 import type {
-  FileReferenceView,
+  WaitingInputView,
+  RunFileLink,
   MediaTarget,
   MessageIdentity,
   PendingUi,
   RunInputView,
+  SentInputView,
   RunEnvironmentFault,
+  ExecutionStatus,
   RunManifest,
   RunOutcome,
   RunView,
   TaskView,
+  TurnStartView,
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
 import {
@@ -67,19 +92,34 @@ import {
   type MarkdownWebLink,
   Message,
 } from "../../components/ai/index.ts";
+import {
+  noConnectorNames,
+  type ConnectorNames,
+} from "../../components/connector-tool-name.ts";
 import { FileMenuScope } from "../../components/FileMenu.tsx";
+import { DraftQuoteCard, MessageQuotes } from "../../components/QuoteCard.tsx";
+import { CopyButton } from "../../components/ui/CopyButton.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { Menu } from "../../components/ui/menu.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
+import { writePlainClipboard } from "../../platform/clipboard.ts";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
+import { isRunInFlight, startingInput } from "../../stores/selectors.ts";
 import {
   RunProcess,
   RunStage,
+  RunStageAnnouncement,
   RunElapsed,
-  formatElapsedDuration,
+  StartingLine,
 } from "./RunProcess.tsx";
-import { RunToolsCache, type RunToolsLoader } from "./run-tools.ts";
+import { liveTarget } from "./live-line.ts";
+import {
+  RunToolsCache,
+  type RunToolSource,
+  type RunToolsLoader,
+} from "./run-tools.ts";
 import { RunFileChangesSummary } from "./RunFileChanges.tsx";
 import {
   deriveTaskReadingPlan,
@@ -90,15 +130,30 @@ import {
   type RunReadingPlan,
   type ProcessFold,
   type RunReadingEntry,
+  type HandledOperation,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
-import { formatRunTimestamp } from "./run-presentation.ts";
+import { compactionLine, type CompactionLine } from "./compaction-line.ts";
+import {
+  formatElapsedDuration,
+  formatModelErrorDetailsText,
+  formatRunTimestamp,
+  modelErrorDetailFields,
+  modelErrorMessageVisible,
+  type ModelErrorDetailField,
+  type ModelErrorDetailFieldKey,
+} from "./run-presentation.ts";
+import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
+import { placeAmongRuns } from "./shared-task.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
   responseCopyEligible,
   runInputCopyAction,
 } from "./response-copy.ts";
+const interactiveEnterSelector =
+  'button, a[href], summary, input, textarea, select, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="listbox"], [role="textbox"], [role="searchbox"], [role="treeitem"], [role="dialog"], [role="menu"], [role="alertdialog"]';
+
 type ReadingState = {
   scrollTop: number;
   followingLatest: boolean;
@@ -109,6 +164,50 @@ type ReadingState = {
     neighbors?: { id: string; offset: number }[];
   };
 };
+/** An input the user sent to a Task that its conversation has not shown yet. */
+type SentInput = {
+  operationId: string;
+  /**
+   * Sent into the Run that was going. Should that Run not take it, it waits
+   * in the queue and later starts a turn by itself, which is not the user
+   * sending it.
+   */
+  intoRun: boolean;
+};
+/** Whether an input the user sent reads at the end of the conversation now. */
+function sentInputShown(
+  task: TaskView,
+  local: readonly LocalReadingInput[] | undefined,
+  { operationId, intoRun }: SentInput,
+) {
+  const latest = task.runs.at(-1);
+  if (intoRun)
+    return latest?.additionalInputs.some(
+      (input) => input.operationId === operationId,
+    );
+  return (
+    latest?.submission?.operationId === operationId ||
+    local?.some((input) => input.operationId === operationId)
+  );
+}
+/** What opens, closes or reloads content in place; a menu opens elsewhere. */
+const disclosureSelector =
+  "summary, [aria-expanded]:not([aria-haspopup]), [aria-controls]:not([aria-haspopup])";
+function disclosureOpen(control: Element) {
+  return control.matches("summary")
+    ? control.parentElement?.hasAttribute("open") === true
+    : control.getAttribute("aria-expanded") === "true";
+}
+/** Whether records shown in `root` are still being read: it will grow. */
+function recordsLoading(root: Element) {
+  const loading = "[data-records-loading]";
+  return root.matches(loading) || root.querySelector(loading) !== null;
+}
+function viewportOffset(viewport: Element, element: Element) {
+  return (
+    element.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+  );
+}
 function readingAnchor(viewport: HTMLDivElement): ReadingState["anchor"] {
   const bounds = viewport.getBoundingClientRect();
   const entries = [
@@ -170,9 +269,20 @@ function restoreReadingAnchor(viewport: HTMLDivElement, saved: ReadingState) {
     anchor.offset;
   return true;
 }
+/** An edit as the user wrote it. The Host may show less of it. */
+type SentEdit = {
+  operationId: string;
+  runId: string;
+  text: string;
+  quotes: readonly MessageQuote[];
+};
 export function createTaskReadingMemory() {
   const memory = {
     reading: new Map<string, ReadingState>(),
+    /** The last input the user sent to each Task, until it shows there. */
+    sent: new Map<string, SentInput>(),
+    /** The last edit each Task took, for its editor should it be stopped. */
+    edits: new Map<string, SentEdit>(),
     processDisclosure: new Map<string, boolean>(),
     toolDisclosure: new Map<string, ReadonlySet<string>>(),
   };
@@ -185,8 +295,9 @@ export function createTaskReadingMemory() {
         runIds: ReadonlySet<string>;
       },
     ) {
-      for (const taskId of memory.reading.keys())
-        if (!taskIds.has(taskId)) memory.reading.delete(taskId);
+      for (const entries of [memory.reading, memory.sent, memory.edits])
+        for (const taskId of entries.keys())
+          if (!taskIds.has(taskId)) entries.delete(taskId);
       for (const entries of [memory.processDisclosure, memory.toolDisclosure]) {
         for (const key of entries.keys()) {
           const [taskId, runId] = key.split(":");
@@ -221,6 +332,13 @@ const viewportScrollKeys = new Set([
   "End",
   " ",
 ]);
+/** Within this distance of the bottom the conversation follows the latest output. */
+const followDistance = 24;
+/** The reader's scrolling changes following once it has paused this long or ended. */
+const readerScrollSettleMs = 500;
+function scrollFloor(viewport: HTMLElement) {
+  return Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+}
 function formatAttachmentSize(value: string) {
   const bytes = Number(value);
   if (!Number.isSafeInteger(bytes) || bytes <= 0) return value;
@@ -264,20 +382,20 @@ function terminalMessage(
  * Connectors page still knows its namespace, else the namespace itself. */
 function faultConnectorName(
   fault: RunEnvironmentFault,
-  connectorName: ((namespace: string) => string | null) | undefined,
+  connectorNames: ConnectorNames,
 ): string {
   const namespace = fault.connectorNamespace ?? fault.tool;
-  return connectorName?.(namespace) ?? namespace;
+  return connectorNames.get(namespace) ?? namespace;
 }
 function environmentFaultLabel(
   fault: RunEnvironmentFault,
   t: I18nValue["t"],
-  connectorName: ((namespace: string) => string | null) | undefined,
+  connectorNames: ConnectorNames,
 ): string {
   switch (fault.kind) {
     case "connector":
       return t("run.environment_fault.connector", {
-        name: faultConnectorName(fault, connectorName),
+        name: faultConnectorName(fault, connectorNames),
       });
     case "working_directory":
       return t("run.environment_fault.working_directory");
@@ -290,16 +408,85 @@ function environmentFaultLabel(
       });
   }
 }
+/** A text another sentence follows: what joins them closes it, so one that
+ * brings its own full stop does not end twice. */
+function openSentence(text: string): string {
+  return text.replace(/[.。]$/u, "");
+}
+function ModelErrorTechnicalDetails({
+  fields,
+}: {
+  fields: readonly ModelErrorDetailField[];
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const labels: Record<ModelErrorDetailFieldKey, string> = {
+    message: t("run.model_error.detail.message"),
+    code: t("run.model_error.detail.code"),
+    httpStatus: t("run.model_error.detail.http_status"),
+    requestId: t("run.model_error.detail.request_id"),
+    attempts: t("run.model_error.detail.attempts"),
+  };
+  const copyText = formatModelErrorDetailsText(fields, labels);
+
+  return (
+    <details
+      className="run-error-details mt-1.5 min-w-0"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="focus-ring inline-flex min-h-11 cursor-pointer select-none items-center gap-1.5 rounded-md py-2.5 pr-2 font-medium text-(--ui-content-muted) hover:text-(--ui-content-primary)">
+        <span
+          className="run-error-details-chevron inline-flex size-3.5 items-center justify-center"
+          aria-hidden="true"
+        >
+          <Icon name="chevron-right" />
+        </span>
+        <span>{t("run.model_error.details")}</span>
+      </summary>
+      {expanded && (
+        <div className="run-error-details-panel mt-1.5 grid min-w-0 gap-2 rounded-lg border border-(--ui-border) bg-(--ui-surface-panel-2) px-3 py-2.5">
+          <dl className="m-0 grid min-w-0 gap-1.5">
+            {fields.map((field) => (
+              <div key={field.key} className="grid min-w-0 gap-0.5">
+                <dt className="text-[length:var(--text-micro)] font-medium text-(--ui-content-muted)">
+                  {labels[field.key]}
+                </dt>
+                <dd className="m-0 min-w-0 select-text font-mono text-(--ui-content-primary) [overflow-wrap:anywhere]">
+                  {field.key === "message" ? (
+                    <span className="run-service-message">{field.value}</span>
+                  ) : (
+                    <code className="whitespace-pre-wrap">{field.value}</code>
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <CopyButton
+            variant="secondary"
+            size="lg"
+            className="run-error-details-copy justify-self-start px-3 text-[length:var(--text-label)]"
+            copyLabel={t("run.model_error.copy_details")}
+            copiedLabel={t("copy.copied")}
+            failedLabel={t("copy.failed")}
+            onCopy={() => writePlainClipboard(copyText)}
+          />
+        </div>
+      )}
+    </details>
+  );
+}
+
 function terminalNoticeLabel(
   run: RunView,
   t: I18nValue["t"],
-  connectorName?: (namespace: string) => string | null,
+  connectorNames: ConnectorNames = noConnectorNames,
 ): string {
   const terminal = run.terminal;
   if (!terminal) return "";
   const { modelError, feedback, environmentFault } = terminal;
-  const reason =
-    terminal.cause === "provider_failure"
+  const reason = run.refusedInput
+    ? t(`run.refused_input.${run.refusedInput.kind}`)
+    : terminal.cause === "provider_failure"
       ? t(
           feedback.reason
             ? `run.model_error.reason.${feedback.reason}`
@@ -308,22 +495,37 @@ function terminalNoticeLabel(
               : "run.provider_failure.title",
         )
       : terminal.cause === "environment_unavailable" && environmentFault
-        ? environmentFaultLabel(environmentFault, t, connectorName)
-        : terminal.cause
-          ? t(`cause.${terminal.cause}`)
-          : null;
+        ? environmentFaultLabel(environmentFault, t, connectorNames)
+        : terminal.outcome === "stopped" && terminal.cause === "tool_failure"
+          ? t("run.stopped.tool_loop")
+          : terminal.cause === "session_close"
+            ? // Why its process went, as recorded for this turn when the
+              // loss was noticed, never the process's state now. A Session
+              // that closed otherwise is no reason the user can use: the
+              // outcome says it (#694).
+              terminal.executionLoss
+              ? t(`run.execution_loss.${terminal.executionLoss}`)
+              : null
+            : terminal.cause
+              ? t(`cause.${terminal.cause}`)
+              : null;
   const outcomeLabel = reason
     ? run.output.responseKind === "partial"
-      ? t("run.terminal.partial_reason", { reason })
+      ? t("run.terminal.partial_reason", { reason: openSentence(reason) })
       : reason
     : terminal.outcome === "completed" && run.output.responseKind !== "partial"
       ? t("run.no_final_response")
       : t(terminalMessage(run.output.responseKind, terminal.outcome));
-  const terminalLabel = terminal.recordingIncomplete
-    ? terminal.outcome === "completed"
-      ? t("run.recording_incomplete")
-      : `${outcomeLabel} ${t("run.recording_incomplete")}`
-    : outcomeLabel;
+  // An interrupted turn already says it did not finish.
+  const terminalLabel =
+    terminal.recordingIncomplete && terminal.outcome !== "interrupted"
+      ? terminal.outcome === "completed"
+        ? t("run.recording_incomplete")
+        : t("run.terminal.with_reason", {
+            outcome: openSentence(outcomeLabel),
+            reason: t("run.recording_incomplete"),
+          })
+      : outcomeLabel;
   return terminal.outcome === "stopped" && reason
     ? t("run.terminal.with_reason", {
         outcome: t("run.terminal.stopped"),
@@ -331,6 +533,46 @@ function terminalNoticeLabel(
       })
     : terminalLabel;
 }
+
+/** Capture the target when the dialog opens. Never reach past a newer Run. */
+export function taskProblemRequest(
+  task: TaskView,
+  t: I18nValue["t"],
+  connectorNames: ConnectorNames = noConnectorNames,
+): FeedbackRequest {
+  const currentRunId =
+    task.currentRunId !== "0" ? task.currentRunId : undefined;
+  const last = currentRunId ? undefined : task.runs.at(-1);
+  const target = {
+    sessions: [task.id],
+    taskId: task.id,
+    runId: currentRunId ?? last?.id,
+  };
+  if (last?.phase !== "failed" || !last.terminal)
+    return { ...target, kind: "bug", model: task.binding.model };
+  return {
+    ...target,
+    ...runErrorRequest(last, terminalNoticeLabel(last, t, connectorNames)),
+  };
+}
+
+function runErrorRequest(run: RunView, summary: string): FeedbackRequest {
+  // A supplemental model error must not replace the primary failure.
+  const cause = run.terminal?.cause;
+  const modelDiagnostics =
+    cause === "provider_failure" ? runDiagnostics(run) : undefined;
+  return {
+    kind: "error",
+    runId: run.id,
+    errorSummary: summary,
+    model: run.execution.model,
+    diagnostics: modelDiagnostics ?? {
+      source: "run",
+      category: cause ?? undefined,
+    },
+  };
+}
+
 function outcomeState(
   outcome: RunOutcome,
 ): "completed" | "stopped" | "failed" | "interrupted" {
@@ -364,18 +606,56 @@ function editableRunText(input: RunInputView): string | null {
   return input.kind === "text" && !input.redacted ? input.text : null;
 }
 
+/** Cancels a message that waits. One that begins within a second shows none. */
+function CancelWaiting({
+  disabled,
+  onCancel,
+}: {
+  disabled: boolean;
+  onCancel: () => void;
+}) {
+  const { t } = useI18n();
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWaited(true), 1000);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    waited && (
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="starting-line-cancel"
+        disabled={disabled}
+        onClick={onCancel}
+      >
+        {t("turn_start.cancel")}
+      </Button>
+    )
+  );
+}
+
 function RunInputEditor({
   readingId,
   text,
+  quotes,
   disabled,
+  sendDisabled,
   onChange,
+  onRemoveQuote,
   onCancel,
   onSend,
 }: {
   readingId: string;
   text: string;
+  /** What the message quotes, less what the user took off. */
+  quotes: readonly MessageQuote[];
   disabled: boolean;
+  /** Only sending has to wait. */
+  sendDisabled: boolean;
   onChange: (text: string) => void;
+  onRemoveQuote: (index: number) => void;
   onCancel: () => void;
   onSend: (text: string) => Promise<void>;
 }) {
@@ -393,6 +673,9 @@ function RunInputEditor({
   const noticeId = useId();
   useAutosizeTextarea(editInput, text);
   const trimmed = text.trim();
+  // `/goal` is no command here, but a message that sets one reads the same.
+  const goal = parseGoalCommand(trimmed);
+  const message = goal?.kind === "set" ? goal.text : goal ? "" : trimmed;
   const locked = disabled || sending;
   return (
     <form
@@ -400,16 +683,35 @@ function RunInputEditor({
       data-reading-id={readingId}
       onSubmit={async (event) => {
         event.preventDefault();
-        if (locked || !trimmed) return;
+        if (locked || sendDisabled || !message) return;
         setSending(true);
         try {
-          await onSend(trimmed);
+          await onSend(message);
         } finally {
           setSending(false);
         }
       }}
     >
       <Composer>
+        {quotes.length > 0 && (
+          <div
+            className="composer-attachments"
+            role="list"
+            aria-label={t("quote.list")}
+          >
+            {quotes.map((quote, index) => (
+              <DraftQuoteCard
+                key={index}
+                quote={quote}
+                disabled={locked}
+                onRemove={() => {
+                  onRemoveQuote(index);
+                  editInput.current?.focus({ preventScroll: true });
+                }}
+              />
+            ))}
+          </div>
+        )}
         <textarea
           ref={focusEditInput}
           value={text}
@@ -428,14 +730,18 @@ function RunInputEditor({
             size="sm"
             variant="primary"
             className="run-input-edit-send"
-            disabled={locked || !trimmed}
+            disabled={locked || sendDisabled || !message}
           >
             {t("run.submit")}
           </Button>
         </div>
       </Composer>
       <p id={noticeId} className="run-input-edit-notice">
-        {t("input.edit_notice")}
+        {t(
+          goal && goal.kind !== "set"
+            ? goalNoteMessageId(goal.kind)
+            : "input.edit_notice",
+        )}
       </p>
     </form>
   );
@@ -447,7 +753,7 @@ function TaskInput({
   loadThumbnail,
   onOpenAttachment,
 }: {
-  input: RunInputView;
+  input: Exclude<SentInputView, { kind: "retry" }>;
   /// Absent for a message Product cannot address media for, which keeps every
   /// chip in it at the metadata form it has always had.
   media?: SentInputMedia;
@@ -461,7 +767,7 @@ function TaskInput({
   const { t } = useI18n();
   const content =
     input.kind === "text" ? (
-      <p className="task-input-copy">{input.text}</p>
+      <MessageText>{input.text}</MessageText>
     ) : input.kind === "skill" ? (
       <SkillMessageBody skill={input} />
     ) : (
@@ -474,7 +780,7 @@ function TaskInput({
             }}
           />
         ) : (
-          input.text && <p className="task-input-copy">{input.text}</p>
+          input.text && <MessageText>{input.text}</MessageText>
         )}
         <div className="task-input-attachments" role="list">
           {input.attachments.map((attachment, index) => {
@@ -504,7 +810,7 @@ function TaskInput({
                     onOpen={
                       onOpenAttachment &&
                       BigInt(attachment.sizeBytes) <=
-                        BigInt(maxPreviewImageBytes)
+                        BigInt(maxDerivedSourceBytes)
                         ? (opener) =>
                             onOpenAttachment(
                               target,
@@ -538,6 +844,7 @@ function TaskInput({
     );
   return (
     <>
+      <MessageQuotes quotes={input.quotes} />
       {content}
       {input.redacted && (
         <p className="projection-note">{t("privacy.sensitive_hidden")}</p>
@@ -551,8 +858,20 @@ type TaskContentProps = {
   /** A Run of this Task ended with a model error. */
   onRunError?: (task: TaskView, run: RunView) => void;
   task: TaskView | null;
+  turnStart?: TurnStartView | null;
+  onAnswerTurnStart?: (
+    operationId: string,
+    revision: string,
+    answer: "retry" | "continue_without",
+  ) => Promise<boolean>;
+  onCancelTurnStart?: (operationId: string) => void;
   /** Every projected Run of `task`, loaded or not, in Run order. */
   runManifest?: readonly RunManifest[];
+  /**
+   * What other features show under a Run, above its reply's status bar.
+   * Returns null for a Run they show nothing under: the status bar then
+   * stays in the reply's last message.
+   */
   renderRunSupplement?: (props: {
     taskId: string;
     runId: string;
@@ -569,21 +888,42 @@ type TaskContentProps = {
     onRelease?: (taskId: string, runId: string) => void;
   };
   localSubmissions?: readonly (LocalReadingInput & { content: ReactNode })[];
+  /** What other applications wrote, in order, and the Run each part follows. */
+  writtenElsewhere?: readonly {
+    key: string;
+    afterRunId: string | null;
+    content: ReactNode;
+  }[];
   snapshotReceivedAt: number | null;
   synchronized: boolean;
   requestingStop: boolean;
   revision: string;
-  composerHasDraft: boolean;
-  retryAvailable: boolean;
   responseDisabled: boolean;
+  /** What starting the execution process meets now (#701). */
+  execution?: ExecutionStatus;
+  /** Nobody can tell yet whether the last change of the history was saved: no
+   * message begins a turn before that. */
+  historyUnconfirmed?: boolean;
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
   webLink: MarkdownWebLink;
   onCompact?: () => void;
   onInspectDraft?: () => void;
-  onPrepareRetry: (input: RunInputView, taskId: string, runId: string) => void;
+  /** Sends the failed request of an ended turn again, with no message. */
+  onRetryRun?: (taskId: string, runId: string) => void;
+  /**
+   * Continues an ended turn the Host offers to continue (#701); `text` is
+   * the message the user sees.
+   */
+  onContinueRun?: (taskId: string, runId: string, text: string) => void;
+  /** Lets the execution process start again after its losses paused it. */
+  onRestartExecution?: (taskId: string) => void;
   onRetryInput?: (taskId: string, operationId: string) => void;
   onDiscardInputRetry?: (taskId: string, operationId: string) => void;
+  /** Deletes a message the user stopped before it started. */
+  onDeleteInput?: (taskId: string, operationId: string) => void;
+  /** What can be done about a message that waits for the history. */
+  renderWaitingActions?: (input: WaitingInputView) => ReactNode;
   /**
    * Replaces one earlier message and reruns the conversation from it. The
    * text is this run's own recorded input as the user edited it; nothing here
@@ -593,27 +933,37 @@ type TaskContentProps = {
     taskId: string,
     runId: string,
     text: string,
+    quotes: readonly MessageQuote[],
   ) => Promise<boolean>;
+  /** Whether the Composer takes a quote of this conversation now. */
+  quotesAvailable?: boolean;
+  /** Adds selected text to the message being written. */
+  onAddQuotes?: (quotes: MessageQuote[]) => void;
   onOpenSettings?: (target: "account" | "models") => void;
   /** Opens the Connectors page, for a Run a connector fault ended. */
   onOpenConnectors?: () => void;
-  /** The display name of the connector with this MCP namespace, if known. */
-  connectorName?: (namespace: string) => string | null;
-  /** Current Account recharge eligibility; never inherited from Run history. */
-  recharge?: { available: boolean; busy: boolean; onOpen: () => void };
+  /** The connectors' display names, by MCP namespace. */
+  connectorNames?: ConnectorNames;
+  /**
+   * The Metask pages a failed Run's card may open, by the current Account's
+   * eligibility, never one inherited from Run history. A page opens for the
+   * Run whose card asked; one that did not open says so on that card.
+   */
+  metaskPages?: {
+    available: boolean;
+    busy: boolean;
+    onOpen: (page: MetaskPage, runId: string) => void;
+    failedRunId: string | null;
+  };
   loadFilePreview?: FilePreviewLoader;
+  /** The Host's reduced image of a picture a reply shows in place. */
+  loadFileThumbnail?: FileThumbnailLoader;
   describeFile?: FileDescriber;
   loadAttachmentThumbnail?: AttachmentThumbnailLoader<MediaTarget>;
   /** Opens the image a message was sent with in the media viewer. */
   onOpenSentAttachment?: (
     target: MediaTarget,
     name: string,
-    opener: HTMLButtonElement,
-  ) => void;
-  onPreviewFile: (
-    taskId: string,
-    runId: string,
-    reference: FileReferenceView,
     opener: HTMLButtonElement,
   ) => void;
   /** Reads a Run's Tool records page by page for its execution details. */
@@ -652,29 +1002,37 @@ export function TaskContent({
   onReport,
   onRunError,
   task,
+  turnStart,
+  onAnswerTurnStart,
+  onCancelTurnStart: onCancelTurnStartProp,
   renderRunSupplement,
   snapshotReceivedAt,
   synchronized = true,
   requestingStop,
   revision,
-  composerHasDraft,
-  retryAvailable,
   responseDisabled,
+  execution,
+  historyUnconfirmed = false,
   fileChangesEnabled,
   outputsEnabled,
   onShowOutputs: onShowOutputsProp,
   webLink,
   onCompact,
   onInspectDraft,
-  onPrepareRetry: onPrepareRetryProp,
+  onRetryRun: onRetryRunProp,
+  onContinueRun: onContinueRunProp,
+  onRestartExecution: onRestartExecutionProp,
+  writtenElsewhere,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
+  onDeleteInput: onDeleteInputProp,
   onEditInput: onEditInputProp,
+  quotesAvailable = false,
+  onAddQuotes,
   onOpenSettings: onOpenSettingsProp,
   onOpenConnectors: onOpenConnectorsProp,
-  connectorName: connectorNameProp,
-  recharge,
-  onPreviewFile: onPreviewFileProp,
+  connectorNames = noConnectorNames,
+  metaskPages,
   loadRunTools,
   securityEpoch,
   runToolsCache,
@@ -682,27 +1040,31 @@ export function TaskContent({
   workspaceIdentity: workspace = null,
   onPreviewWorkspaceFile: onPreviewWorkspaceFileProp,
   loadFilePreview,
+  loadFileThumbnail,
   describeFile,
   loadAttachmentThumbnail,
   onOpenSentAttachment: onOpenSentAttachmentProp,
   onReviewFileChanges: onReviewFileChangesProp,
   onRespond,
   renderPendingUi,
+  renderWaitingActions,
   localSubmissions,
   history,
   runManifest = emptyManifest,
   memory,
 }: TaskContentProps) {
   const { locale, t } = useI18n();
-  const onPrepareRetry = useEventCallback(onPrepareRetryProp);
+  const onRetryRun = useEventCallback(onRetryRunProp);
+  const onContinueRun = useEventCallback(onContinueRunProp);
+  const onRestartExecution = useEventCallback(onRestartExecutionProp);
   const onRetryInput = useEventCallback(onRetryInputProp);
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
+  const onDeleteInput = useEventCallback(onDeleteInputProp);
+  const onCancelTurnStart = useEventCallback(onCancelTurnStartProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
   const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
-  const connectorName = useEventCallback(connectorNameProp);
   const onShowOutputs = useEventCallback(onShowOutputsProp);
-  const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
@@ -712,7 +1074,7 @@ export function TaskContent({
           onReport({ ...request, sessions: [task.id], taskId: task.id })
       : undefined,
   );
-  const onRecharge = useEventCallback(recharge?.onOpen);
+  const onOpenMetaskPage = useEventCallback(metaskPages?.onOpen);
   const workspaceIdentity = useMemo(
     () =>
       workspace && {
@@ -733,9 +1095,54 @@ export function TaskContent({
     toolsCache.retain(task?.id, securityEpoch);
   }, [toolsCache, task?.id, securityEpoch]);
   const viewport = useRef<HTMLDivElement>(null);
+  const selectionMenu = useSelectionQuoteMenu({
+    viewport,
+    available: quotesAvailable,
+    onAddQuotes,
+  });
   const [localMemory] = useState(createTaskReadingMemory);
-  const { reading, processDisclosure, toolDisclosure } = memory ?? localMemory;
+  const { reading, sent, edits, processDisclosure, toolDisclosure } =
+    memory ?? localMemory;
   const restoringTask = useRef<string | null>(null);
+  /**
+   * Where this view last put the scroll position or saw it settle. A scroll
+   * event that lands anywhere else is the reader scrolling.
+   */
+  const placedTop = useRef<number | null>(null);
+  /** Runs while the reader's scrolling waits to settle. */
+  const readerScroll = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * Where the reader's latest scroll event left them, and how far above the
+   * bottom. Output that arrives while their scrolling settles moves the
+   * bottom away, and that distance is not theirs.
+   */
+  const readerAt = useRef<{ top: number; distance: number } | null>(null);
+  /** Destination of a smooth scroll this view started, until it ends. */
+  const smoothTarget = useRef<number | null>(null);
+  /**
+   * What the user is opening or closing, and where it was, until the
+   * conversation shows it so. `part` is the content the control belongs to.
+   */
+  const toggled = useRef<{
+    control: Element;
+    controlTop: number;
+    part: Element;
+    partTop: number;
+    wasOpen: boolean;
+  } | null>(null);
+  /** Parts the user opened whose records are still being read. */
+  const opening = useRef(new Set<Element>());
+  const [toggles, setToggles] = useState(0);
+  /** Records a position this view set; it replaces any smooth scroll. */
+  function placed(node: HTMLDivElement) {
+    placedTop.current = node.scrollTop;
+    smoothTarget.current = null;
+  }
+  function cancelReaderScroll() {
+    if (readerScroll.current !== null) clearTimeout(readerScroll.current);
+    readerScroll.current = null;
+    readerAt.current = null;
+  }
 
   const previousTaskId = useRef<string | null>(null);
   const historyRequestPending = useRef(false);
@@ -743,6 +1150,8 @@ export function TaskContent({
     taskId: string;
     firstRunId: string | null;
     height: number;
+    /** The Run in flight then. */
+    activeRunId: string | null;
   } | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [railPosition] = useState(createRailPosition);
@@ -753,6 +1162,9 @@ export function TaskContent({
     taskId: string;
     runId: string;
     text: string;
+    quotes: readonly MessageQuote[];
+    /** The stopped message this is, which the Host keeps meanwhile. */
+    stopped?: string;
   } | null>(null);
   const [nowUnixMs, setNowUnixMs] = useState(() => Date.now());
   const hasRunTimes =
@@ -774,10 +1186,21 @@ export function TaskContent({
     !synchronized ||
     Boolean(task?.sessionCloseRetryAvailable) ||
     task?.lifecycle === "closing";
+  // Another application has the conversation, or its news is not here yet: a
+  // message sent again now would only come back again.
+  const resendDisabled =
+    retryDisabled || task?.sharing?.controls.send === false;
+  // The Host says whether the conversation can be changed now: retried, gone
+  // on with, or edited. Only a shared one ever cannot for that.
+  const changeHeld = task?.sharing?.controls.change === false;
   const canEdit =
     !retryDisabled &&
     task?.activeOperation === null &&
     task?.approvalChange === null;
+  // No recovery is offered while anything else holds the Task (#701).
+  const taskIdle =
+    canEdit &&
+    !task?.inputSubmissions.some((record) => record.state === "waiting");
   const localNodes = new Map(
     localSubmissions?.map((item) => [item.operationId, item.content]),
   );
@@ -803,31 +1226,108 @@ export function TaskContent({
     task?.runs
       .filter(
         (run) =>
-          run.additionalInputs.length > 0 || !plan?.transferred.has(run.id),
+          run.additionalInputs.length > 0 ||
+          (run.input.kind !== "retry" &&
+            run.input.kind !== "goal" &&
+            !plan?.transferred.has(run.id)),
       )
       .at(-1)?.id ?? null;
+  /** The message in the way may be on a page that is not loaded, or hold what
+   * cannot be edited here; then the notice alone says what to do. */
+  const editEarlier = (refused: RunView) => {
+    const id = refused.refusedInput?.goBackTo;
+    const earlier = id ? task?.runs.find((run) => run.id === id) : undefined;
+    const text =
+      taskId && onEditInput && canEdit && earlier?.editAdmitted
+        ? editableRunText(earlier.input)
+        : null;
+    if (!taskId || !earlier || text === null) return undefined;
+    return () => {
+      // The editor takes the focus where it is; it may be far above.
+      scrollToRun(earlier.id);
+      setEditing({
+        taskId,
+        runId: earlier.id,
+        text,
+        quotes:
+          earlier.input.kind === "text" ? (earlier.input.quotes ?? []) : [],
+      });
+    };
+  };
+  /** The turn, if its message reads here: one that went on with insertions
+   * reads as those. */
+  const readableRun = (runId: string) =>
+    task?.runs.find(
+      (run) => run.id === runId && !plan?.transferred.has(run.id),
+    );
+  // An edit stopped before it began opens its editor again, once: not over
+  // what is being written, nor for a turn that is not here to be replaced.
+  useEffect(() => {
+    const written = task && edits.get(task.id);
+    if (
+      !written ||
+      !task.inputSubmissions.some(
+        ({ submission, state }) =>
+          submission.operationId === written.operationId &&
+          state === "cancelled",
+      )
+    )
+      return;
+    edits.delete(task.id);
+    const { operationId, ...edit } = written;
+    if (editing || !readableRun(edit.runId)?.editAdmitted) return;
+    scrollToRun(edit.runId);
+    setEditing({ ...edit, taskId: task.id, stopped: operationId });
+  });
+  const inEditor =
+    editing?.taskId === taskId && editing && readableRun(editing.runId)
+      ? editing.stopped
+      : undefined;
   const renderRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
-      if (!taskId) return null;
+      // A retry has no message: its reply follows the turn it retried.
+      if (!taskId || run.input.kind === "retry") return null;
       const readingId = runMessageReadingId(run);
+      if (run.input.kind === "goal")
+        return (
+          <p
+            className="conversation-goal-round"
+            tabIndex={-1}
+            data-reading-id={readingId}
+          >
+            <Icon name="goal" />
+            <span>{t("goal.round")}</span>
+          </p>
+        );
       const editText =
         onEditInput && run.editAdmitted && canEdit
           ? editableRunText(run.input)
           : null;
 
       if (editing?.taskId === taskId && editing.runId === run.id) {
+        const close = () => {
+          setEditing((current) => (current === editing ? null : current));
+          if (editing.stopped) onDeleteInput?.(taskId, editing.stopped);
+        };
         return (
           <RunInputEditor
             key={anchoredOperationId}
             readingId={readingId}
             text={editing.text}
+            quotes={editing.quotes}
             disabled={editText === null}
+            sendDisabled={changeHeld}
             onChange={(text) => setEditing({ ...editing, text })}
-            onCancel={() => setEditing(null)}
+            onRemoveQuote={(index) =>
+              setEditing({
+                ...editing,
+                quotes: editing.quotes.filter((_, at) => at !== index),
+              })
+            }
+            onCancel={close}
             onSend={async (text) => {
-              if (await onEditInput?.(taskId, run.id, text)) {
-                setEditing((current) => (current === editing ? null : current));
-              }
+              if (await onEditInput?.(taskId, run.id, text, editing.quotes))
+                close();
             }}
           />
         );
@@ -846,8 +1346,16 @@ export function TaskContent({
           onEdit={
             editText === null
               ? undefined
-              : () => setEditing({ taskId, runId: run.id, text: editText })
+              : () =>
+                  setEditing({
+                    taskId,
+                    runId: run.id,
+                    text: editText,
+                    quotes:
+                      run.input.kind === "text" ? (run.input.quotes ?? []) : [],
+                  })
           }
+          editDisabled={changeHeld}
         />
       );
       const input = (
@@ -883,7 +1391,9 @@ export function TaskContent({
     [
       taskId,
       onEditInput,
+      onDeleteInput,
       canEdit,
+      changeHeld,
       editing,
       locale,
       nowUnixMs,
@@ -893,39 +1403,77 @@ export function TaskContent({
     ],
   );
 
+  const waitsForHistory = historyUnconfirmed && !isRunInFlight(task);
+  const turnStartCardVisible = Boolean(
+    turnStart &&
+    onAnswerTurnStart &&
+    onCancelTurnStart &&
+    !(waitsForHistory && turnStart.state === "reading"),
+  );
+  // They change with every draft: only a message that has them is drawn again
+  // for that.
+  const waitingActions =
+    waitsForHistory && startingInput(task) ? renderWaitingActions : undefined;
   const renderSubmission = useCallback(
     (record: ReadingSubmission) => {
       // The reading plan places later Run inputs at their submission anchors.
       if (record.executed)
         return renderRunInput(record.executed, record.submission.operationId);
+      if (record.submission.operationId === inEditor) return null;
 
       const time = formatRunTimestamp(
         locale,
         record.submission.receivedAtUnixMs,
         nowUnixMs,
       );
+      const turnStartReplacesLine =
+        turnStartCardVisible &&
+        turnStart !== null &&
+        turnStart !== undefined &&
+        (turnStart.state === "reading" || turnStart.state === "question") &&
+        turnStart.operationId === record.submission.operationId;
       return (
         <UserInputMessage
           key={record.submission.operationId}
           operationId={record.submission.operationId}
           footer={
-            <MessageInfoBar
-              role="user"
-              time={time}
-              onCopy={runInputCopyAction(record.input)}
-            />
+            record.input.kind !== "retry" && (
+              <MessageInfoBar
+                role="user"
+                time={time}
+                onCopy={runInputCopyAction(record.input)}
+              />
+            )
           }
           notice={
             <>
-              <p className="projection-note">
-                {t(
-                  record.state === "waiting"
-                    ? "input.waiting"
-                    : record.state === "cancelled"
+              {record.state === "waiting" ? (
+                turnStartReplacesLine ? null : (
+                  <StartingLine
+                    message={
+                      waitsForHistory ? "input.waiting_for_history" : undefined
+                    }
+                  >
+                    {waitingActions?.(record) ??
+                      (onCancelTurnStart && (
+                        <CancelWaiting
+                          disabled={responseDisabled}
+                          onCancel={() =>
+                            onCancelTurnStart(record.submission.operationId)
+                          }
+                        />
+                      ))}
+                  </StartingLine>
+                )
+              ) : (
+                <p className="projection-note">
+                  {t(
+                    record.state === "cancelled"
                       ? "input.cancelled"
                       : "input.unexecuted",
-                )}
-              </p>
+                  )}
+                </p>
+              )}
               {record.reason && record.state === "failed" && (
                 <p className="projection-note">
                   {t(`mutation.reason.${record.reason}` as MessageId, {
@@ -967,7 +1515,38 @@ export function TaskContent({
                     {t("run.review_draft")}
                   </Button>
                 )}
+              {taskId && record.state === "cancelled" && onDeleteInput && (
+                // A message the user stopped before it started: sent again
+                // on its own while its copy is kept, or deleted (#701).
+                <div className="flex flex-wrap gap-2">
+                  {record.retryAvailable && onRetryInput && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={resendDisabled}
+                      onClick={() =>
+                        onRetryInput(taskId, record.submission.operationId)
+                      }
+                    >
+                      {t("input.resend")}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={!synchronized}
+                    onClick={() =>
+                      onDeleteInput(taskId, record.submission.operationId)
+                    }
+                  >
+                    {t("input.delete")}
+                  </Button>
+                </div>
+              )}
               {taskId &&
+                record.state === "failed" &&
                 record.retryAvailable &&
                 onRetryInput &&
                 onDiscardInputRetry && (
@@ -976,7 +1555,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1002,22 +1581,24 @@ export function TaskContent({
             </>
           }
         >
-          <TaskInput
-            input={record.input}
-            media={
-              taskId
-                ? {
-                    taskId,
-                    message: {
-                      kind: "submission",
-                      operationId: record.submission.operationId,
-                    },
-                  }
-                : undefined
-            }
-            loadThumbnail={loadAttachmentThumbnail}
-            onOpenAttachment={onOpenSentAttachment}
-          />
+          {record.input.kind !== "retry" && (
+            <TaskInput
+              input={record.input}
+              media={
+                taskId
+                  ? {
+                      taskId,
+                      message: {
+                        kind: "submission",
+                        operationId: record.submission.operationId,
+                      },
+                    }
+                  : undefined
+              }
+              loadThumbnail={loadAttachmentThumbnail}
+              onOpenAttachment={onOpenSentAttachment}
+            />
+          )}
         </UserInputMessage>
       );
     },
@@ -1029,22 +1610,26 @@ export function TaskContent({
       taskId,
       taskTitle,
       task?.compactBlocker,
+      waitsForHistory,
+      waitingActions,
+      turnStartCardVisible,
+      turnStart?.state,
+      turnStart?.operationId,
+      onCancelTurnStart,
+      inEditor,
       onCompact,
       onInspectDraft,
       responseDisabled,
-      retryDisabled,
+      resendDisabled,
       synchronized,
       onRetryInput,
       onDiscardInputRetry,
+      onDeleteInput,
       loadAttachmentThumbnail,
       onOpenSentAttachment,
     ],
   );
 
-  const hasExcludedCompactHistory =
-    task?.compacts.some(
-      (compact) => compact.conversationCoverage === "excluded",
-    ) || false;
   useEffect(() => {
     if (!hasRunTimes) return;
     setNowUnixMs(Date.now());
@@ -1057,11 +1642,26 @@ export function TaskContent({
     const taskId = task?.id ?? null;
     const before = previousLayout.current;
     const firstRunId = task?.runs[0]?.id ?? null;
+    const activeRunId = task && isRunInFlight(task) ? task.currentRunId : null;
     previousLayout.current = taskId
-      ? { taskId, firstRunId, height: node.scrollHeight }
+      ? { taskId, firstRunId, height: node.scrollHeight, activeRunId }
       : null;
-    if (!taskId) {
-      node.scrollTop = 0;
+    // The turn on screen ended with this commit, whether or not a queued
+    // message started the next one in it.
+    const turnEnded =
+      before?.taskId === taskId &&
+      before.activeRunId !== null &&
+      before.activeRunId !== activeRunId;
+    // Scrolling and opening in the Task shown before do not carry over to
+    // this one.
+    if (previousTaskId.current !== taskId) {
+      cancelReaderScroll();
+      opening.current.clear();
+    }
+    if (!task || !taskId) {
+      // Only a message whose Task is still to be made reads here.
+      node.scrollTop = node.scrollHeight;
+      placed(node);
       setShowJumpLatest(false);
       previousTaskId.current = null;
       return;
@@ -1079,46 +1679,54 @@ export function TaskContent({
     if (restoringTask.current === taskId && history?.loading) return;
     if (previousTaskId.current !== taskId || restoringTask.current === taskId) {
       restoringTask.current = null;
+      cancelReaderScroll();
       const saved = reading.get(taskId);
       if (!saved || saved.followingLatest) node.scrollTop = node.scrollHeight;
       else if (!restoreReadingAnchor(node, saved))
         node.scrollTop = saved.scrollTop;
+      placed(node);
       if (saved) reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
-      setShowJumpLatest(saved ? !saved.followingLatest : false);
+      settlePosition(node, task);
       previousTaskId.current = taskId;
       return;
     }
-    const saved = reading.get(taskId);
-    if (saved && !saved.followingLatest && restoreReadingAnchor(node, saved)) {
-      reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
-      setShowJumpLatest(true);
-      return;
-    }
-    if (
+    const prepended =
       before?.taskId === taskId &&
       firstRunId &&
       before.firstRunId &&
-      BigInt(firstRunId) < BigInt(before.firstRunId)
+      BigInt(firstRunId) < BigInt(before.firstRunId);
+    // While the reader's scrolling settles, new output leaves the position to
+    // them; only history added above them is compensated.
+    if (readerScroll.current !== null && !prepended) return;
+    const saved = reading.get(taskId);
+    if (saved && !saved.followingLatest && restoreReadingAnchor(node, saved)) {
+      placed(node);
+      reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
+      settlePosition(node, task, turnEnded);
+      return;
+    }
+    // Earlier history leaves a view that follows at the bottom.
+    if (
+      prepended &&
+      (readerScroll.current !== null || saved?.followingLatest === false)
     ) {
       node.scrollTop =
         (saved?.scrollTop ?? node.scrollTop) +
         node.scrollHeight -
         before.height;
+      placed(node);
       reading.set(taskId, {
         scrollTop: node.scrollTop,
         followingLatest: false,
       });
-      setShowJumpLatest(true);
+      settlePosition(node, task, turnEnded);
       return;
     }
     if (!saved || saved.followingLatest) {
       node.scrollTop = node.scrollHeight;
-      reading.set(taskId, {
-        scrollTop: node.scrollTop,
-        followingLatest: true,
-      });
-      setShowJumpLatest(false);
-    }
+      placed(node);
+      follow(node, taskId);
+    } else settlePosition(node, task, turnEnded);
   }, [task?.id, task?.runs, revision, history?.loading]);
   useLayoutEffect(() => {
     historyRequestPending.current = history?.loading ?? false;
@@ -1136,6 +1744,32 @@ export function TaskContent({
     if (restoringTask.current !== null) return;
     if (scrollToRun(pendingJump.runId)) setPendingJump(null);
   });
+  // What the user sent themselves brings the view to the latest once it
+  // reads in the conversation, from wherever they were and before any
+  // position still waiting for history is restored.
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    const input = task && sent.get(task.id);
+    if (!node || !input || !sentInputShown(task, localSubmissions, input))
+      return;
+    sent.delete(task.id);
+    cancelPendingJump();
+    cancelReaderScroll();
+    opening.current.clear();
+    restoringTask.current = null;
+    previousTaskId.current = task.id;
+    node.scrollTop = node.scrollHeight;
+    placed(node);
+    follow(node, task.id);
+  });
+  useLayoutEffect(() => {
+    settleToggle();
+  });
+  // The click has been handled and rendered: a control that shows no change
+  // by now opened nothing. The browser opens a details element after that.
+  useLayoutEffect(() => {
+    if (!toggled.current?.control.matches("summary")) toggled.current = null;
+  }, [toggles]);
   // The rail follows the reading position without re-rendering the
   // conversation; only a change of overflow re-renders this component.
   useLayoutEffect(() => {
@@ -1160,32 +1794,231 @@ export function TaskContent({
     const overflow = node.scrollHeight > node.clientHeight + 1;
     if (overflow !== scrollable) setScrollable(overflow);
   });
+  /** The latest output is followed from where this view is, or is going. */
+  function follow(node: HTMLDivElement, taskId: string) {
+    reading.set(taskId, {
+      scrollTop: smoothTarget.current ?? node.scrollTop,
+      followingLatest: true,
+    });
+    railPosition.set(railCurrentRun(rail, null, true));
+    setShowJumpLatest(false);
+  }
+  /** The reader stays where they are; the latest output is not followed. */
+  function keepPlace(node: HTMLDivElement, taskId: string) {
+    const anchor = readingAnchor(node);
+    reading.set(taskId, {
+      scrollTop: node.scrollTop,
+      followingLatest: false,
+      anchor,
+    });
+    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+  }
+  /**
+   * What the position means once this view or the layout, not the reader,
+   * has moved it. Between turns, and as one ends, the very bottom is the
+   * latest, so following goes on from there. During a turn it is not: a step
+   * folding away brings the bottom up to someone reading above it, and the
+   * next output would take them along. Nor is it while records are still
+   * being read, which move the bottom away again. The jump shows only while
+   * something lies below.
+   */
+  function settlePosition(
+    node: HTMLDivElement,
+    shown: TaskView,
+    turnEnded = false,
+  ) {
+    const following = reading.get(shown.id)?.followingLatest ?? true;
+    const below =
+      scrollFloor(node) - (smoothTarget.current ?? node.scrollTop) >= 1;
+    if (
+      !following &&
+      !below &&
+      (turnEnded || !isRunInFlight(shown)) &&
+      !recordsLoading(node)
+    )
+      follow(node, shown.id);
+    else setShowJumpLatest(!following && below);
+  }
+  /**
+   * The user opens or closes content in the conversation. Every such control
+   * says so to assistive technology, and the keyboard clicks it too, so no
+   * part of the conversation has to deal with scrolling.
+   *
+   * This only notes where the control is, before anything handles the click.
+   * A real click renders what a capturing handler changes before the control
+   * handles it, so rendering is asked for on the way up (`onViewportClick`),
+   * together with the control's own update.
+   */
+  function noteToggle(target: EventTarget) {
+    const node = viewport.current;
+    const control =
+      target instanceof Element ? target.closest(disclosureSelector) : null;
+    if (!node || !control) return;
+    stopSmoothScroll();
+    const part = control.closest("section, li, details") ?? control;
+    toggled.current = {
+      control,
+      controlTop: viewportOffset(node, control),
+      part,
+      partTop: viewportOffset(node, part),
+      wasOpen: disclosureOpen(control),
+    };
+  }
+  /**
+   * Once what the user opened or closed shows so, its control is put back
+   * where they clicked it. Returns whether that was now.
+   */
+  function settleToggle() {
+    const node = viewport.current;
+    const toggle = toggled.current;
+    if (!node || !toggle) return false;
+    const { control, part } = toggle;
+    // The control may be gone with what it did, such as reading again.
+    const stays = control.isConnected;
+    if (!task || !part.isConnected || restoringTask.current !== null) {
+      toggled.current = null;
+      return false;
+    }
+    if (stays && disclosureOpen(control) === toggle.wasOpen) return false;
+    toggled.current = null;
+    cancelReaderScroll();
+    node.scrollTop += stays
+      ? viewportOffset(node, control) - toggle.controlTop
+      : viewportOffset(node, part) - toggle.partTop;
+    placed(node);
+    settleOpened(node, task, stays && toggle.wasOpen);
+    if (recordsLoading(part)) opening.current.add(part);
+    return true;
+  }
+  /**
+   * What the user opened leaves the reader where they are: following goes on
+   * only while the latest still shows. Closing content down to the very
+   * bottom follows, also during a turn, since the user did it themselves.
+   */
+  function settleOpened(node: HTMLDivElement, shown: TaskView, closed = false) {
+    const following = reading.get(shown.id)?.followingLatest ?? true;
+    const below = scrollFloor(node) - node.scrollTop >= 1;
+    if (!below && (following || (closed && !recordsLoading(node)))) {
+      follow(node, shown.id);
+      return;
+    }
+    keepPlace(node, shown.id);
+    settlePosition(node, shown);
+  }
+  /**
+   * Whether the reader is scrolling is read from the position alone: a
+   * scroll event that does not land where this view last put the position
+   * is theirs, so scrolling inside a nested code or tool area is not. Their
+   * scrolling changes following only once it settles, except that reaching
+   * the very bottom follows again at once.
+   */
   function updateReadingState() {
     const node = viewport.current;
     if (!node || !task || restoringTask.current !== null) return;
-    const scrollingUp =
-      node.scrollTop < (reading.get(task.id)?.scrollTop ?? node.scrollTop);
-    const followingLatest =
-      node.scrollHeight - node.scrollTop - node.clientHeight <= 48;
-    const anchor = followingLatest ? undefined : readingAnchor(node);
-    reading.set(task.id, {
-      scrollTop: node.scrollTop,
-      followingLatest,
-      anchor,
-    });
-    railPosition.set(
-      railCurrentRun(rail, anchor?.runId ?? null, followingLatest),
-    );
-    setShowJumpLatest(!followingLatest);
+    const floor = scrollFloor(node);
+    const target = smoothTarget.current;
+    if (target !== null) {
+      // This view's own smooth scroll is still on its way.
+      if (Math.abs(node.scrollTop - Math.min(target, floor)) <= 0.5)
+        placed(node);
+      return;
+    }
+    // Content shrinking under the position moves it only to the new bottom.
+    // Until the reader's scrolling settles, every scroll event is theirs.
+    const placedAt = Math.min(placedTop.current ?? node.scrollTop, floor);
     if (
-      scrollingUp &&
-      !followingLatest &&
-      node.scrollTop < 100 &&
-      history?.available &&
-      !history.loading &&
-      synchronized
+      readerScroll.current === null &&
+      Math.abs(node.scrollTop - placedAt) <= 0.5
+    ) {
+      placedTop.current = node.scrollTop;
+      settlePosition(node, task);
+      return;
+    }
+    if (floor - node.scrollTop < 1) {
+      const reader = readerAt.current;
+      if (reader && node.scrollTop < reader.top && isRunInFlight(task)) {
+        // Content shrank under a reader still scrolling: the bottom came up
+        // to them, they did not reach it.
+        reader.top = node.scrollTop;
+        settlePosition(node, task);
+        return;
+      }
+      cancelReaderScroll();
+      opening.current.clear();
+      placedTop.current = node.scrollTop;
+      follow(node, task.id);
+      return;
+    }
+    readerAt.current = {
+      top: node.scrollTop,
+      distance: floor - node.scrollTop,
+    };
+    readerScroll.current ??= setTimeout(
+      settleReaderScroll,
+      readerScrollSettleMs,
+    );
+    const saved = reading.get(task.id);
+    if (!saved || saved.followingLatest) return;
+    // The reading position moves with the reader, so history added above
+    // keeps their place.
+    keepPlace(node, task.id);
+    settlePosition(node, task);
+    if (node.scrollTop < saved.scrollTop) loadEarlierHistory();
+  }
+  const settleReaderScroll = useEventCallback(() => {
+    if (readerScroll.current === null) return;
+    const distance = readerAt.current?.distance;
+    cancelReaderScroll();
+    const node = viewport.current;
+    if (node && task && restoringTask.current === null)
+      settleReading(node, task, distance);
+  });
+  /**
+   * How far above the bottom scrolling stopped decides following: near the
+   * bottom it goes on and the view returns to the bottom, further up it
+   * stops and the reading place is kept.
+   */
+  function settleReading(
+    node: HTMLDivElement,
+    shown: TaskView,
+    distance = scrollFloor(node) - node.scrollTop,
+  ) {
+    if (distance <= followDistance) {
+      node.scrollTop = node.scrollHeight;
+      placed(node);
+      follow(node, shown.id);
+      return;
+    }
+    const scrolledUp = node.scrollTop < (placedTop.current ?? node.scrollTop);
+    placedTop.current = node.scrollTop;
+    keepPlace(node, shown.id);
+    settlePosition(node, shown);
+    if (scrolledUp) loadEarlierHistory();
+  }
+  /** A smooth scroll this view started has ended; short of its target, the reader stopped it. */
+  function endSmoothScroll(node: HTMLDivElement, target: number) {
+    smoothTarget.current = null;
+    if (
+      task &&
+      Math.abs(node.scrollTop - Math.min(target, scrollFloor(node))) >
+        followDistance
     )
-      loadEarlierHistory();
+      settleReading(node, task);
+    else placedTop.current = node.scrollTop;
+  }
+  function onViewportScrollEnd() {
+    const node = viewport.current;
+    const target = smoothTarget.current;
+    if (node && target !== null) endSmoothScroll(node, target);
+    else settleReaderScroll();
+  }
+  /** The reader acts during a smooth scroll this view started: it stops where it is. */
+  function stopSmoothScroll() {
+    const node = viewport.current;
+    const target = smoothTarget.current;
+    if (!node || target === null) return;
+    node.scrollTo({ top: node.scrollTop, behavior: "instant" });
+    endSmoothScroll(node, target);
   }
   function loadEarlierHistory() {
     const node = viewport.current;
@@ -1225,13 +2058,15 @@ export function TaskContent({
     const node = viewport.current;
     if (!node || !task) return;
     cancelPendingJump();
-    reading.set(task.id, {
-      scrollTop: node.scrollHeight,
-      followingLatest: true,
-    });
-    railPosition.set(railCurrentRun(rail, null, true));
-    node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
-    setShowJumpLatest(false);
+    cancelReaderScroll();
+    opening.current.clear();
+    const floor = scrollFloor(node);
+    if (floor - node.scrollTop < 1) placed(node);
+    else {
+      smoothTarget.current = floor;
+      node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    }
+    follow(node, task.id);
   }
   /** Ends a waiting rail jump and stops the history it asked for. */
   function cancelPendingJump() {
@@ -1266,7 +2101,10 @@ export function TaskContent({
         node.scrollHeight - node.clientHeight,
       ),
     );
-    const followingLatest = node.scrollHeight - top - node.clientHeight <= 48;
+    const followingLatest =
+      node.scrollHeight - top - node.clientHeight <= followDistance;
+    cancelReaderScroll();
+    opening.current.clear();
     reading.set(task.id, {
       scrollTop: top,
       followingLatest,
@@ -1280,15 +2118,15 @@ export function TaskContent({
     });
     railPosition.set(railCurrentRun(rail, runId, followingLatest));
     setShowJumpLatest(!followingLatest);
-    node.scrollTo({
-      top,
-      behavior: railScrollBehavior(
-        distance,
-        node.clientHeight,
-        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ??
-          false,
-      ),
-    });
+    const behavior = railScrollBehavior(
+      distance,
+      node.clientHeight,
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
+    );
+    node.scrollTo({ top, behavior });
+    if (behavior === "smooth" && Math.abs(node.scrollTop - top) > 0.5)
+      smoothTarget.current = top;
+    else placed(node);
     // The landing message takes focus so assistive technology reads where
     // the jump went; it is already a programmatic focus target.
     const message = target.matches("[tabindex]")
@@ -1318,7 +2156,7 @@ export function TaskContent({
       followingLatest: false,
       anchor: readingAnchor(node),
     });
-    setShowJumpLatest(true);
+    setShowJumpLatest(scrollFloor(node) - node.scrollTop >= 1);
     setPendingJump({
       taskId: task.id,
       runId,
@@ -1332,218 +2170,349 @@ export function TaskContent({
   const followDeferredOutput = useCallback(() => {
     const node = viewport.current;
     const taskId = task?.id;
-    if (!node || !taskId) return;
+    if (!node || !taskId || readerScroll.current !== null) return;
     const saved = reading.get(taskId);
     if (saved && !saved.followingLatest) return;
     node.scrollTop = node.scrollHeight;
+    placed(node);
     reading.set(taskId, {
       scrollTop: node.scrollTop,
       followingLatest: true,
     });
     setShowJumpLatest(false);
   }, [task?.id]);
+  const onLayoutResize = useEventCallback(() => {
+    if (settleToggle()) return;
+    const node = viewport.current;
+    // While the reader's scrolling settles, the position stays theirs.
+    if (
+      !node ||
+      !task ||
+      restoringTask.current !== null ||
+      readerScroll.current !== null
+    )
+      return;
+    const saved = reading.get(task.id);
+    if (!saved || saved.followingLatest) {
+      node.scrollTop = node.scrollHeight;
+      placed(node);
+      return;
+    }
+    if (restoreReadingAnchor(node, saved)) placed(node);
+    reading.set(task.id, { ...saved, scrollTop: node.scrollTop });
+    settlePosition(node, task);
+  });
+  /**
+   * Records that were being read show now. In content the user opened they
+   * belong to that same action; anywhere else they are a change of layout.
+   */
+  const onRecordsShown = useEventCallback((group: Element) => {
+    const node = viewport.current;
+    const part = [...opening.current].find((item) => item.contains(group));
+    if (!part) {
+      onLayoutResize();
+      return;
+    }
+    if (!recordsLoading(part)) opening.current.delete(part);
+    // While the reader's scrolling settles, the position stays theirs.
+    if (
+      node &&
+      task &&
+      restoringTask.current === null &&
+      readerScroll.current === null
+    )
+      settleOpened(node, task);
+  });
   useEffect(() => {
     const node = viewport.current;
     const content = node?.firstElementChild;
     if (!node || !content || !task || typeof ResizeObserver === "undefined")
       return;
-    const observer = new ResizeObserver(() => {
-      const saved = reading.get(task.id);
-      if (restoringTask.current !== null) return;
-      if (!saved || saved.followingLatest) node.scrollTop = node.scrollHeight;
-      else {
-        restoreReadingAnchor(node, saved);
-        reading.set(task.id, { ...saved, scrollTop: node.scrollTop });
-      }
-    });
+    const observer = new ResizeObserver(onLayoutResize);
+    // What lies below also changes with the height of the viewport.
+    observer.observe(node);
     observer.observe(content);
     return () => observer.disconnect();
   }, [task?.id, reading]);
+  useEffect(() => () => cancelReaderScroll(), []);
+  const elsewhere = placeAmongRuns(
+    task ? (writtenElsewhere ?? []) : [],
+    plan?.runs.map(({ run }) => run.id) ?? [],
+    Boolean(history?.available),
+  );
+  const renderElsewhere = (afterRunId: string | null) =>
+    elsewhere
+      .get(afterRunId)
+      ?.map(({ key, content }) => <Fragment key={key}>{content}</Fragment>);
   return (
-    <Conversation
-      aria-label={task?.title}
-      viewportRef={viewport}
-      onViewportScroll={updateReadingState}
-      onViewportWheel={(event) => {
-        // Scrolling by hand ends a rail jump that is still waiting.
-        if (event.deltaY !== 0) cancelPendingJump();
-        if (
-          !event.defaultPrevented &&
-          event.deltaY < 0 &&
-          canScrollHistoryAtTop(event.target)
-        )
-          loadEarlierHistory();
-      }}
-      onViewportPointerDown={(event) => {
-        // A press on the viewport itself is its scrollbar.
-        if (event.target === event.currentTarget) cancelPendingJump();
-      }}
-      onViewportKeyDown={(event) => {
-        const editable =
-          event.target instanceof Element &&
-          event.target.closest(
-            "input, textarea, select, [contenteditable=true]",
-          );
-        if (!editable && viewportScrollKeys.has(event.key)) cancelPendingJump();
-        if (
-          !event.defaultPrevented &&
-          ["ArrowUp", "PageUp", "Home"].includes(event.key) &&
-          !editable &&
-          canScrollHistoryAtTop(event.target)
-        )
-          loadEarlierHistory();
-      }}
-      rail={
-        task &&
-        railVisible({
-          runCount: rail.length,
-          olderHistory: Boolean(history?.available),
-          scrollable,
-        }) ? (
-          <ConversationRail
-            entries={rail}
-            position={railPosition}
-            loadedFrom={Math.max(
-              0,
-              rail.findIndex((entry) => entry.runId === task.runs[0]?.id),
-            )}
-            canLoad={synchronized && Boolean(history?.onRequest)}
-            pendingRunId={
-              pendingJump?.taskId === task.id ? pendingJump.runId : null
+    <>
+      <Conversation
+        aria-label={task?.title}
+        viewportRef={viewport}
+        onViewportScroll={updateReadingState}
+        onViewportScrollEnd={onViewportScrollEnd}
+        onViewportWheel={(event) => {
+          stopSmoothScroll();
+          // Scrolling by hand ends a rail jump that is still waiting.
+          if (event.deltaY !== 0) cancelPendingJump();
+          if (
+            !event.defaultPrevented &&
+            event.deltaY < 0 &&
+            canScrollHistoryAtTop(event.target)
+          )
+            loadEarlierHistory();
+        }}
+        onViewportPointerDown={(event) => {
+          stopSmoothScroll();
+          // A press on the viewport itself is its scrollbar.
+          if (event.target === event.currentTarget) cancelPendingJump();
+        }}
+        onViewportTouchStart={stopSmoothScroll}
+        onViewportClickCapture={(event) => noteToggle(event.target)}
+        onViewportMouseDownCapture={selectionMenu.onMouseDownCapture}
+        onViewportContextMenu={selectionMenu.onContextMenu}
+        onViewportClick={() => {
+          if (toggled.current) setToggles((value) => value + 1);
+        }}
+        onViewportKeyDown={(event) => {
+          const visiblePendingApproval =
+            task?.pendingUi &&
+            plan?.runs.some(
+              (runPlan) =>
+                runPlan.run.id === currentRun?.id &&
+                runPlan.pendingOrder !== null,
+            )
+              ? task.pendingUi
+              : null;
+          if (
+            !event.defaultPrevented &&
+            event.key === "Enter" &&
+            !event.repeat &&
+            !event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            !isInputMethodKey(event.nativeEvent) &&
+            visiblePendingApproval?.kind === "permission" &&
+            visiblePendingApproval.availableChoices.includes("allow_once") &&
+            !responseDisabled &&
+            !(
+              event.target instanceof Element &&
+              event.target.closest(interactiveEnterSelector)
+            )
+          ) {
+            const requestNode = document.getElementById(
+              `ui-request-${visiblePendingApproval.requestId}`,
+            );
+            const mountedCard =
+              requestNode && viewport.current?.contains(requestNode)
+                ? requestNode
+                : null;
+            const allowOnceButton =
+              mountedCard?.querySelector<HTMLButtonElement>(
+                'button[data-choice="allow_once"]',
+              );
+            const cardBusy =
+              mountedCard?.getAttribute("aria-busy") === "true" ||
+              allowOnceButton?.disabled === true;
+            if (mountedCard && allowOnceButton && !cardBusy) {
+              event.preventDefault();
+              if (document.activeElement === mountedCard) mountedCard.blur();
+              onRespond({ kind: "permission", permission: "allow_once" });
+              return;
             }
-            onJump={onRailJump}
-          />
-        ) : undefined
-      }
-      jumpToLatest={
-        showJumpLatest
-          ? { label: t("task.jump_latest"), onClick: jumpToLatest }
-          : undefined
-      }
-    >
-      {history?.loading && synchronized && (
-        <p className="conversation-history-loading" role="status">
-          <span className="conversation-history-spinner">
-            <Icon name="loading" />
-          </span>
-          <span className="sr-only">{t("common.loading")}</span>
-        </p>
-      )}
-      {hasExcludedCompactHistory && (
-        <p
-          className="projection-notice conversation-coverage-notice"
-          role="note"
-        >
-          {t("task.conversation_history_excluded")}
-        </p>
-      )}
-      {plan?.before.map(renderOutside)}
-      {task &&
-        plan?.runs.map((runPlan) => {
-          const { run } = runPlan;
-          const isCurrent = run.id === currentRun?.id;
-          return (
-            <RunExchange
-              key={`${task.id}:${run.id}`}
-              taskId={task.id}
-              plan={runPlan}
-              isCurrent={isCurrent}
-              latestRunInfo={run.id === latestRunInfoId}
-              latestInput={run.id === latestInputId}
-              pendingUi={
-                isCurrent &&
-                task.pendingUi &&
-                task.permissionReviewState !== "reviewing" &&
-                renderPendingUi({
-                  taskId: task.id,
-                  task,
-                  pending: task.pendingUi,
-                  busy: responseDisabled,
-                  respond: onRespond,
-                })
+          }
+          const editable =
+            event.target instanceof Element &&
+            event.target.closest(
+              "input, textarea, select, [contenteditable=true]",
+            );
+          if (!editable && viewportScrollKeys.has(event.key)) {
+            stopSmoothScroll();
+            cancelPendingJump();
+          }
+          if (
+            !event.defaultPrevented &&
+            ["ArrowUp", "PageUp", "Home"].includes(event.key) &&
+            !editable &&
+            canScrollHistoryAtTop(event.target)
+          )
+            loadEarlierHistory();
+        }}
+        rail={
+          task &&
+          railVisible({
+            runCount: rail.length,
+            olderHistory: Boolean(history?.available),
+            scrollable,
+          }) ? (
+            <ConversationRail
+              entries={rail}
+              position={railPosition}
+              loadedFrom={railLoadedFrom(rail, task.runs[0]?.id)}
+              canLoad={synchronized && Boolean(history?.onRequest)}
+              pendingRunId={
+                pendingJump?.taskId === task.id ? pendingJump.runId : null
               }
-              reviewingPermission={
-                isCurrent && task.permissionReviewState === "reviewing"
-              }
-              snapshotReceivedAt={
-                runPlan.presentation.active ? snapshotReceivedAt : null
-              }
-              rechargeAvailable={recharge?.available}
-              rechargeBusy={recharge?.busy}
-              onReport={report}
-              localNodes={runPlan.local.length ? localNodes : undefined}
-              synchronized={synchronized}
-              requestingStop={requestingStop}
-              retryAvailable={retryAvailable}
-              composerHasDraft={composerHasDraft}
-              responseDisabled={responseDisabled}
-              fileChangesEnabled={fileChangesEnabled}
-              outputsEnabled={outputsEnabled}
-              outputsCount={task.conversationOutputs?.length ?? 0}
-              onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
-              webLink={webLink}
-              workspaceIdentity={workspaceIdentity}
-              workspaceRoot={workspaceRoot}
-              onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-              onCompact={task.compactBlocker === null ? onCompact : undefined}
-              onPrepareRetry={onPrepareRetry}
-              onRetryInput={onRetryInput}
-              onDiscardInputRetry={onDiscardInputRetry}
-              onOpenSettings={onOpenSettings}
-              onOpenConnectors={onOpenConnectors}
-              connectorName={connectorName}
-              onPreviewFile={onPreviewFile}
-              onReviewFileChanges={onReviewFileChanges}
-              loadFilePreview={loadFilePreview}
-              describeFile={describeFile}
-              loadRunTools={loadRunTools}
-              securityEpoch={securityEpoch}
-              renderRunSupplement={renderRunSupplement}
-              retryDisabled={retryDisabled}
-              onRecharge={onRecharge}
-              renderRunInput={renderRunInput}
-              renderSubmission={renderSubmission}
-              toolsCache={toolsCache}
-              processDisclosure={processDisclosure}
-              toolDisclosure={toolDisclosure}
-              nowUnixMs={nowUnixMs}
-              followDeferredOutput={followDeferredOutput}
+              onJump={onRailJump}
             />
-          );
-        })}
-      {task &&
-        task.runs.length === 0 &&
-        (plan?.before.length ?? 0) === 0 &&
-        (plan?.after.length ?? 0) === 0 &&
-        !localSubmissions?.length && (
-          <div className="ai-conversation-empty">
-            <h2>{t("task.empty_title")}</h2>
-            <p>{t("task.created_empty_body")}</p>
-          </div>
+          ) : undefined
+        }
+        jumpToLatest={
+          showJumpLatest
+            ? { label: t("task.jump_latest"), onClick: jumpToLatest }
+            : undefined
+        }
+      >
+        {history?.loading && synchronized && (
+          <p className="conversation-history-loading" role="status">
+            <span className="conversation-history-spinner">
+              <Icon name="loading" />
+            </span>
+            <span className="sr-only">{t("common.loading")}</span>
+          </p>
         )}
-      {task?.checkpointLimitAtRun !== undefined && (
-        <p role="status" className="projection-note">
-          {task.checkpointLimitAtRun === null
-            ? t("run.save_limit_no_point")
-            : t("run.save_limit", { run: task.checkpointLimitAtRun })}
-        </p>
-      )}
-      {plan?.after.map(renderOutside)}
-      {!task &&
-        localSubmissions?.map((entry) => (
-          <Fragment key={`submission:${entry.operationId}`}>
-            {entry.content}
-          </Fragment>
-        ))}
-    </Conversation>
+        {plan?.before.map(renderOutside)}
+        {renderElsewhere(null)}
+        {task &&
+          plan?.runs.map((runPlan) => {
+            const { run } = runPlan;
+            const isCurrent = run.id === currentRun?.id;
+            const exchange = (
+              <RunExchange
+                key={`${task.id}:${run.id}`}
+                taskId={task.id}
+                plan={runPlan}
+                isCurrent={isCurrent}
+                latestRunInfo={run.id === latestRunInfoId}
+                latestInput={run.id === latestInputId}
+                onEditEarlier={editEarlier(run)}
+                pendingUi={
+                  isCurrent &&
+                  runPlan.pendingOrder !== null &&
+                  task.pendingUi &&
+                  renderPendingUi({
+                    taskId: task.id,
+                    task,
+                    pending: task.pendingUi,
+                    busy: responseDisabled,
+                    respond: onRespond,
+                  })
+                }
+                reviewingPermission={
+                  isCurrent && task.permissionReviewState === "reviewing"
+                }
+                snapshotReceivedAt={
+                  runPlan.presentation.active ? snapshotReceivedAt : null
+                }
+                metaskPageAvailable={metaskPages?.available}
+                metaskPageBusy={metaskPages?.busy}
+                metaskPageFailed={metaskPages?.failedRunId === run.id}
+                onReport={report}
+                localNodes={runPlan.local.length ? localNodes : undefined}
+                compaction={compactionLine(task.compacts, run)}
+                synchronized={synchronized}
+                requestingStop={requestingStop}
+                execution={execution}
+                taskIdle={taskIdle}
+                responseDisabled={responseDisabled}
+                fileChangesEnabled={fileChangesEnabled}
+                outputsEnabled={outputsEnabled}
+                outputsCount={task.conversationOutputs?.length ?? 0}
+                onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
+                webLink={webLink}
+                workspaceIdentity={workspaceIdentity}
+                workspaceRoot={workspaceRoot}
+                onPreviewWorkspaceFile={onPreviewWorkspaceFile}
+                outputContents={currentContents(task, run)}
+                onCompact={task.compactBlocker === null ? onCompact : undefined}
+                onRetryRun={onRetryRunProp ? onRetryRun : undefined}
+                onContinueRun={onContinueRunProp ? onContinueRun : undefined}
+                onRestartExecution={
+                  onRestartExecutionProp ? onRestartExecution : undefined
+                }
+                onRetryInput={onRetryInput}
+                onDiscardInputRetry={onDiscardInputRetry}
+                onOpenSettings={onOpenSettings}
+                onOpenConnectors={onOpenConnectors}
+                connectorNames={connectorNames}
+                onReviewFileChanges={onReviewFileChanges}
+                loadFilePreview={loadFilePreview}
+                loadFileThumbnail={loadFileThumbnail}
+                describeFile={describeFile}
+                loadRunTools={loadRunTools}
+                securityEpoch={securityEpoch}
+                renderRunSupplement={renderRunSupplement}
+                retryDisabled={retryDisabled}
+                resendDisabled={resendDisabled}
+                changeHeld={changeHeld}
+                onOpenMetaskPage={onOpenMetaskPage}
+                renderRunInput={renderRunInput}
+                renderSubmission={renderSubmission}
+                toolsCache={toolsCache}
+                processDisclosure={processDisclosure}
+                toolDisclosure={toolDisclosure}
+                nowUnixMs={nowUnixMs}
+                followDeferredOutput={followDeferredOutput}
+                onRecordsShown={onRecordsShown}
+              />
+            );
+            return elsewhere.has(run.id) ? (
+              <Fragment key={`${task.id}:${run.id}`}>
+                {exchange}
+                {renderElsewhere(run.id)}
+              </Fragment>
+            ) : (
+              exchange
+            );
+          })}
+        {task &&
+          task.runs.length === 0 &&
+          elsewhere.size === 0 &&
+          (plan?.before.length ?? 0) === 0 &&
+          (plan?.after.length ?? 0) === 0 &&
+          !localSubmissions?.length && (
+            <div className="ai-conversation-empty">
+              <h2>{t("task.empty_title")}</h2>
+              <p>{t("task.created_empty_body")}</p>
+            </div>
+          )}
+        {task?.checkpointLimitAtRun !== undefined && (
+          <p role="status" className="projection-note">
+            {task.checkpointLimitAtRun === null
+              ? t("run.save_limit_no_point")
+              : t("run.save_limit", { run: task.checkpointLimitAtRun })}
+          </p>
+        )}
+        {plan?.after.map(renderOutside)}
+        {turnStartCardVisible &&
+          turnStart &&
+          onAnswerTurnStart &&
+          onCancelTurnStart && (
+            <TurnStartCard
+              key={`${turnStart.operationId}:${turnStart.revision}:${turnStart.state}`}
+              view={turnStart}
+              disabled={responseDisabled}
+              onAnswer={onAnswerTurnStart}
+              onCancel={onCancelTurnStart}
+            />
+          )}
+        {!task &&
+          localSubmissions?.map((entry) => (
+            <Fragment key={`submission:${entry.operationId}`}>
+              {entry.content}
+            </Fragment>
+          ))}
+      </Conversation>
+      {selectionMenu.element}
+    </>
   );
 }
 type RunExchangeProps = Pick<
   TaskContentProps,
   | "synchronized"
   | "requestingStop"
-  | "retryAvailable"
-  | "composerHasDraft"
+  | "execution"
   | "responseDisabled"
   | "fileChangesEnabled"
   | "outputsEnabled"
@@ -1553,15 +2522,17 @@ type RunExchangeProps = Pick<
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
   | "onCompact"
-  | "onPrepareRetry"
+  | "onRetryRun"
+  | "onContinueRun"
+  | "onRestartExecution"
   | "onRetryInput"
   | "onDiscardInputRetry"
   | "onOpenSettings"
   | "onOpenConnectors"
-  | "connectorName"
-  | "onPreviewFile"
+  | "connectorNames"
   | "onReviewFileChanges"
   | "loadFilePreview"
+  | "loadFileThumbnail"
   | "describeFile"
   | "loadRunTools"
   | "securityEpoch"
@@ -1571,31 +2542,61 @@ type RunExchangeProps = Pick<
 > & {
   taskId: string;
   outputsCount: number;
+  /** What the files the Run shows hold by now (`currentContents`). */
+  outputContents: string;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestRunInfo: boolean;
   latestInput: boolean;
+  /** Opens the earlier message that keeps this one from being sent. */
+  onEditEarlier?: () => void;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
-  rechargeAvailable?: boolean;
-  rechargeBusy?: boolean;
-  onRecharge?: () => void;
+  resendDisabled: boolean;
+  changeHeld: boolean;
+  /** No operation, approval change or queued message holds the Task. */
+  taskIdle: boolean;
+  metaskPageAvailable?: boolean;
+  metaskPageBusy?: boolean;
+  /** The Metask page this card asked for did not open. */
+  metaskPageFailed?: boolean;
+  onOpenMetaskPage?: (page: MetaskPage, runId: string) => void;
   renderRunInput: (run: ReturnType<typeof readingInputRun>) => ReactNode;
   renderSubmission: (record: ReadingSubmission) => ReactNode;
   localNodes?: ReadonlyMap<string, ReactNode>;
+  /** What the line under this turn says of a compaction. */
+  compaction: CompactionLine | null;
   toolsCache: RunToolsCache;
   processDisclosure: TaskReadingMemory["processDisclosure"];
   toolDisclosure: TaskReadingMemory["toolDisclosure"];
   nowUnixMs: number;
   followDeferredOutput: () => void;
+  onRecordsShown: (group: Element) => void;
 };
+
+type DisplayEntry = RunReadingEntry | ProcessFold;
+
+/** The Metask pages a failed Run's guidance may name, and their words. */
+type MetaskPage = "recharge" | "membership";
+const metaskPageMessages = {
+  recharge: {
+    label: "settings.account_recharge",
+    hint: "settings.account_recharge_browser_hint",
+    failed: "account.recharge_open_failed",
+  },
+  membership: {
+    label: "account.view_membership",
+    hint: "account.membership_browser_hint",
+    failed: "account.membership_open_failed",
+  },
+} as const satisfies Record<MetaskPage, Record<string, MessageId>>;
 
 const RunExchange = memo(function RunExchange({
   synchronized,
   requestingStop,
-  retryAvailable,
-  composerHasDraft,
+  execution,
+  taskIdle,
   responseDisabled,
   fileChangesEnabled,
   outputsEnabled,
@@ -1605,16 +2606,19 @@ const RunExchange = memo(function RunExchange({
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
+  outputContents,
   onCompact,
-  onPrepareRetry,
+  onRetryRun,
+  onContinueRun,
+  onRestartExecution,
   onRetryInput,
   onDiscardInputRetry,
   onOpenSettings,
   onOpenConnectors,
-  connectorName,
-  onPreviewFile,
+  connectorNames = noConnectorNames,
   onReviewFileChanges,
   loadFilePreview,
+  loadFileThumbnail,
   describeFile,
   loadRunTools,
   securityEpoch,
@@ -1624,24 +2628,30 @@ const RunExchange = memo(function RunExchange({
   isCurrent,
   latestRunInfo,
   latestInput,
+  onEditEarlier,
   pendingUi,
   reviewingPermission,
   retryDisabled,
-  rechargeAvailable,
-  rechargeBusy,
-  onRecharge,
+  resendDisabled,
+  changeHeld,
+  metaskPageAvailable,
+  metaskPageBusy,
+  metaskPageFailed,
+  onOpenMetaskPage,
   onReport,
   snapshotReceivedAt,
   renderRunInput,
   renderSubmission,
   localNodes,
+  compaction,
   toolsCache,
   processDisclosure,
   toolDisclosure,
   nowUnixMs,
   followDeferredOutput,
+  onRecordsShown,
 }: RunExchangeProps) {
-  const { run, presentation, flow: readingFlow, showRoot } = plan;
+  const { run, presentation, flow: readingFlow, showRoot, lastWork } = plan;
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
@@ -1653,11 +2663,17 @@ const RunExchange = memo(function RunExchange({
   const guidance = terminal?.feedback.guidance;
   const compact = isCurrent && guidance === "compact_conversation" && onCompact;
   const unsent = terminal?.feedback.retryUnsent && run.submission;
-  const rechargeAction =
-    guidance === "recharge" && rechargeAvailable && onRecharge;
+  const metaskPage =
+    guidance === "recharge" || guidance === "membership" ? guidance : null;
+  const metaskPageAction =
+    metaskPage && metaskPageAvailable && onOpenMetaskPage
+      ? {
+          ...metaskPageMessages[metaskPage],
+          open: () => onOpenMetaskPage(metaskPage, run.id),
+        }
+      : null;
   const settingsTarget =
-    guidance === "account_settings" ||
-    (guidance === "recharge" && !rechargeAction)
+    guidance === "account_settings" || (metaskPage && !metaskPageAction)
       ? "account"
       : guidance === "model_settings"
         ? "models"
@@ -1665,29 +2681,121 @@ const RunExchange = memo(function RunExchange({
   const connectorAction =
     guidance === "review_connector" && onOpenConnectors !== undefined;
   const primarySettingsAction =
-    Boolean(rechargeAction) ||
+    metaskPageAction !== null ||
     (settingsTarget !== null && onOpenSettings !== undefined) ||
     connectorAction;
-  const canPrepareInput =
+  // The Host decided, on the whole Task, whether this ended turn may be
+  // retried or continued (#701); the Task is idle when the card offers it.
+  const offered =
+    isCurrent && synchronized && taskIdle ? run.recovery?.action : null;
+  const recovery =
+    offered === "retry" && onRetryRun
+      ? {
+          label: t("run.retry"),
+          help: t("run.retry_help"),
+          start: () => onRetryRun(taskId, run.id),
+        }
+      : offered === "continue" && onContinueRun
+        ? {
+            label: t("run.continue"),
+            help: t("run.continue_help"),
+            start: () =>
+              onContinueRun(taskId, run.id, t("run.continue_message")),
+          }
+        : null;
+  const recoveryInMenu = primarySettingsAction ? recovery : null;
+  const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
+  // At most one sentence about a turn the Conversation left out (#694): why it
+  // cannot go on, how it can, or that the model has lost it, with how it left
+  // the shared conversation when that is why.
+  const lostTurnNote: MessageId | null = recoveryBlocker
+    ? `run.recovery_blocker.${recoveryBlocker}`
+    : run.conversationCoverage === "excluded" &&
+        recovery &&
+        offered === "continue"
+      ? "run.lost_turn.continue"
+      : run.leftConversation
+        ? `run.lost_turn.${run.leftConversation}`
+        : run.forgotten
+          ? "run.lost_turn.forgotten"
+          : null;
+  // The turn's own record of why its process went; a paused start policy
+  // is lifted from here, which starts nothing by itself.
+  const restartExecution =
     isCurrent &&
-    synchronized &&
-    retryAvailable &&
-    terminal?.feedback.offerInputPreparation &&
-    !run.input.redacted;
-  const prepareInput = () => onPrepareRetry(run.input, taskId, run.id);
-  const guidanceText =
-    guidance &&
-    guidance !== "none" &&
-    guidance !== "account_settings" &&
-    guidance !== "model_settings" &&
-    guidance !== "recharge"
+    terminal?.executionLoss != null &&
+    execution?.availability === "paused" &&
+    execution.restartAvailable &&
+    // Said over the conversation, with what has to be put right first.
+    execution.refusal === undefined &&
+    onRestartExecution !== undefined;
+  // Stop does not hold back the tools of a batch that had not started yet:
+  // they may still have run, so the card says to look before continuing.
+  const stoppedWithTools =
+    terminal?.outcome === "cancelled" &&
+    terminal.cause === "user_cancel" &&
+    run.toolLog.count !== "0";
+  const modelError =
+    terminal?.cause === "provider_failure" ? terminal.modelError : null;
+  const guidanceText = run.refusedInput
+    ? t(
+        run.refusedInput.replacedTurnGone &&
+          run.refusedInput.kind === "message_too_long"
+          ? "run.refused_input.shorten"
+          : `run.refused_input.${run.refusedInput.kind}_help`,
+      )
+    : guidance &&
+        guidance !== "none" &&
+        guidance !== "account_settings" &&
+        guidance !== "model_settings" &&
+        guidance !== "recharge" &&
+        guidance !== "membership"
       ? guidance === "review_connector" && terminal?.environmentFault
         ? t("run.guidance.review_connector", {
-            name: faultConnectorName(terminal.environmentFault, connectorName),
+            name: faultConnectorName(terminal.environmentFault, connectorNames),
           })
-        : t(`run.guidance.${guidance}`)
+        : terminal?.outcome === "stopped" &&
+            terminal.cause === "tool_failure" &&
+            guidance === "review_changes"
+          ? t("run.guidance.tool_loop")
+          : t(`run.guidance.${guidance}`)
       : undefined;
-  const summary = terminalNoticeLabel(run, t, connectorName);
+  const summary = terminalNoticeLabel(run, t, connectorNames);
+  const collapsedModelError =
+    modelError !== null && terminal?.feedback.collapseDetails === true
+      ? modelError
+      : null;
+  const collapsedDetailFields = collapsedModelError
+    ? modelErrorDetailFields(collapsedModelError)
+    : [];
+  const terminalDetail = collapsedModelError ? (
+    guidanceText || run.refusedInput?.replacedTurnGone ? (
+      <>
+        {guidanceText && <span>{guidanceText}</span>}
+        {run.refusedInput?.replacedTurnGone && (
+          <span>{t("run.refused_input.replaced_turn_gone")}</span>
+        )}
+      </>
+    ) : undefined
+  ) : modelError && modelErrorMessageVisible(modelError) ? (
+    <>
+      <span className="run-service-message">{modelError.message}</span>
+      {guidanceText && <span>{guidanceText}</span>}
+      {run.refusedInput?.replacedTurnGone && (
+        <span>{t("run.refused_input.replaced_turn_gone")}</span>
+      )}
+    </>
+  ) : (
+    guidanceText
+  );
+  const terminalDetails =
+    collapsedModelError && collapsedDetailFields.length > 0 ? (
+      <ModelErrorTechnicalDetails fields={collapsedDetailFields} />
+    ) : undefined;
+  const reportError =
+    onReport && terminal && (run.phase === "failed" || terminal.modelError)
+      ? () => onReport(runErrorRequest(run, summary))
+      : undefined;
   const responseCopyable = responseCopyEligible(run);
   const finishedTime = formatRunTimestamp(
     locale,
@@ -1698,8 +2806,6 @@ const RunExchange = memo(function RunExchange({
     run.terminal && run.elapsedMs != null
       ? formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)
       : null;
-  const videoPreviewLoader =
-    synchronized && !responseDisabled ? loadFilePreview : undefined;
   const responseIndex = responseCopyable
     ? readingFlow.findIndex(
         (entry) =>
@@ -1716,39 +2822,57 @@ const RunExchange = memo(function RunExchange({
       : null;
   const processFold = readingFlow.find((entry) => entry.kind === "fold");
   const changeFoldId = processFold?.identity ?? `run-changes:${run.id}`;
+  // A step names a file only where no card of the reply does.
+  const cards = useMemo(
+    () =>
+      new Set(
+        outputsEnabled
+          ? run.outputs
+              .filter((output) => !output.redacted)
+              .map((output) => output.displayPath)
+          : [],
+      ),
+    [run.outputs, outputsEnabled],
+  );
+  const approvals = useMemo(
+    () =>
+      new Map<string, HandledOperation>(
+        plan.handled.map((operation) => [operation.requestId, operation]),
+      ),
+    [plan.handled],
+  );
+  const refused = useMemo(
+    () => new Set(plan.denials.map((denial) => denial.requestId)),
+    [plan.denials],
+  );
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
       changes={visibleChanges}
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
-  function isVisibleDelivery(entry: RunReadingEntry | ProcessFold) {
-    return (
-      entry.kind === "image" ||
-      (entry.kind === "files" && outputsEnabled && entry.outputs.length > 0) ||
-      (entry.kind === "video" && Boolean(videoPreviewLoader))
-    );
+  function isDelivery(entry: DisplayEntry) {
+    return entry.kind === "outputs" || entry.kind === "media";
+  }
+  function isVisibleDelivery(entry: DisplayEntry) {
+    return isDelivery(entry) && outputsEnabled;
   }
   let responseInfoAt: string | undefined = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
       if (isVisibleDelivery(entry)) responseInfoAt = entry.identity;
-      else if (entry.kind !== "video" && entry.kind !== "files") break;
+      else if (!isDelivery(entry)) break;
     }
   } else if (!presentation.showTerminalNotice) {
     responseInfoAt = readingFlow.filter(isVisibleDelivery).at(-1)?.identity;
   }
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
-    .find(
-      (entry) =>
-        (entry.kind === "files" && entry.outputs.length > 0) ||
-        entry.kind === "image" ||
-        entry.kind === "video",
-    )?.identity;
+    .find(isDelivery)?.identity;
   const outputsEntry = outputsEnabled &&
-    outputsCount > 0 &&
+    run.terminal !== null &&
     run.outputs.length > 0 &&
+    outputsCount > 0 &&
     onShowOutputs && (
       <button
         type="button"
@@ -1775,22 +2899,46 @@ const RunExchange = memo(function RunExchange({
       />
     );
   const runLinks = runFileReferenceLinks(run);
-  const referenceLink = (reference: FileReferenceView): ReplyReference => ({
-    label: t("file_preview.open", { path: reference.displayPath }),
-    onOpen: (opener: HTMLButtonElement) =>
-      onPreviewFile(taskId, run.id, reference, opener),
-    file: menuFile(
-      {
-        kind: "reference",
-        taskId,
-        runId: run.id,
-        fileReferenceId: reference.id,
-      },
-      reference.displayPath,
-    ),
-  });
+  /**
+   * Opens the reply's output of that path, which a later turn may have renamed,
+   * or else the path. The menu acts on that output, on the Run's reference to
+   * the path if it has one, or on the path.
+   */
+  const fileLink = (name: string, reference?: RunFileLink): ReplyFileLink => {
+    if (!onPreviewWorkspaceFile || !workspaceIdentity)
+      return {
+        unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
+      };
+    const output = replyOutput(run, name);
+    const path = output?.displayPath ?? name;
+    const file = output
+      ? menuFile(
+          { kind: "output", taskId, runId: run.id, outputId: output.id },
+          path,
+          { openable: output.open !== undefined },
+        )
+      : menuFile(
+          reference?.path === name
+            ? {
+                kind: "reference",
+                taskId,
+                runId: run.id,
+                fileReferenceId: reference.id,
+              }
+            : { kind: "workspace", taskId, ...workspaceIdentity, path },
+          path,
+        );
+    return {
+      label: t("file_preview.open", { path }),
+      onOpen: (opener) => onPreviewWorkspaceFile(taskId, path, opener),
+      file,
+    };
+  };
   const references = new Map(
-    [...runLinks].map(([text, reference]) => [text, referenceLink(reference)]),
+    [...runLinks].map(([text, reference]) => [
+      text,
+      fileLink(replyFilePath(run, text, reference), reference),
+    ]),
   );
   const localLinks: ReplyLocalLinks = (destination) => {
     const link = resolveWorkspaceFileLink(destination, workspaceRoot ?? null);
@@ -1798,26 +2946,7 @@ const RunExchange = memo(function RunExchange({
       return {
         unavailable: t(`file_preview.link_unavailable.${link.reason}`),
       };
-    // The Run reference remains the identity for its exact path.
-    const reference = runLinks.get(link.path);
-    if (reference?.displayPath === link.path) return referenceLink(reference);
-    if (!onPreviewWorkspaceFile || !workspaceIdentity)
-      return {
-        unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
-      };
-    return {
-      label: t("file_preview.open", { path: link.path }),
-      onOpen: (opener) => onPreviewWorkspaceFile(taskId, link.path, opener),
-      file: menuFile(
-        {
-          kind: "workspace",
-          taskId,
-          ...workspaceIdentity,
-          path: link.path,
-        },
-        link.path,
-      ),
-    };
+    return fileLink(link.path, runLinks.get(link.path));
   };
   const disclosureKey = `${taskId}:${run.id}`;
   const expandedToolIds =
@@ -1837,11 +2966,42 @@ const RunExchange = memo(function RunExchange({
     if (open && presentation.active) processDisclosure.set(touchedKey, true);
     setDisclosureRevision((value) => value + 1);
   }
-  let runningTool: RunView["process"]["segments"][number]["running"] = null;
-  for (const segment of run.process.segments) {
-    if (segment.running) runningTool = segment.running;
-  }
+  const toolSource: RunToolSource = {
+    loader: loadRunTools,
+    cache: toolsCache,
+    taskId,
+    runId: run.id,
+    securityEpoch,
+    revision: run.process.revision,
+  };
+  const lastGroup = lastWork?.kind === "group" ? lastWork : null;
+  const live = liveTarget({
+    presentation,
+    synchronized,
+    requestingStop,
+    reviewingPermission,
+    segments: run.process.segments,
+    current: lastGroup?.segment ?? null,
+  });
   const completed = run.phase === "completed";
+  const supplementSlot = renderRunSupplement?.({
+    taskId,
+    runId: run.id,
+    disabled: !synchronized || requestingStop,
+  });
+  const terminalNotice = presentation.showTerminalNotice && terminal !== null;
+  const runOptions = Boolean(recoveryInMenu || reportError);
+  // The status bar is the reply's last line: when the supplement shows
+  // something, the bar leaves the reply's last message to read below it.
+  const footerAt =
+    (supplementSlot != null && supplementSlot !== false) ||
+    terminalNotice ||
+    runOptions ||
+    lostTurnNote
+      ? undefined
+      : responseInfoAt;
+  // Hovering the message it left still shows the bar, as it did inside it.
+  const footerLeft = !footerAt && responseFooter ? responseInfoAt : undefined;
   const terminalHeading = !presentation.active && (
     <span className="run-terminal-heading">
       {t(`task.phase.${run.phase}` as MessageId)}
@@ -1854,22 +3014,28 @@ const RunExchange = memo(function RunExchange({
       )}
     </span>
   );
-  const supplement = (
-    <>
-      {renderRunSupplement?.({
-        taskId,
-        runId: run.id,
-        disabled: !synchronized || requestingStop,
-      })}
-      {presentation.active && (
-        <RunStage
-          presentation={presentation}
-          synchronized={synchronized}
-          requestingStop={requestingStop}
-          reviewingPermission={reviewingPermission}
-          runningTool={runningTool}
-        />
+  const compactionRow = compaction && (
+    <p
+      key="compaction"
+      className="conversation-compaction"
+      data-state={compaction}
+      role={isCurrent ? "status" : undefined}
+    >
+      <Icon name={compaction === "failed" ? "warning" : "compact"} />
+      <span>{t(`compact.line.${compaction}`)}</span>
+    </p>
+  );
+  // The line reads right after the reply: above what the Run does now while
+  // it works, and the last of its turn once it ended. It is the same element
+  // in both places.
+  const supplement = [
+    <Fragment key="slot">{supplementSlot}</Fragment>,
+    presentation.active && compactionRow,
+    <Fragment key="run">
+      {live && !lastGroup && (
+        <RunStage target={live} connectorNames={connectorNames} cards={cards} />
       )}
+      {live && isCurrent && <RunStageAnnouncement target={live} />}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -1880,11 +3046,27 @@ const RunExchange = memo(function RunExchange({
             }
             state={outcomeState(terminal.outcome)}
             label={summary}
-            detail={guidanceText}
+            detail={terminalDetail}
+            details={terminalDetails}
             announce={announceTerminal}
             action={
-              primarySettingsAction || canPrepareInput || compact || unsent ? (
+              primarySettingsAction ||
+              recovery ||
+              restartExecution ||
+              compact ||
+              onEditEarlier ||
+              unsent ? (
                 <div className="run-terminal-actions">
+                  {onEditEarlier && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      data-primary="true"
+                      disabled={responseDisabled || !synchronized || changeHeld}
+                      onClick={onEditEarlier}
+                    >
+                      {t("run.refused_input.edit_earlier")}
+                    </button>
+                  )}
                   {compact && (
                     <button
                       className="ai-activity-retry focus-ring"
@@ -1897,7 +3079,7 @@ const RunExchange = memo(function RunExchange({
                   {unsent && onRetryInput && (
                     <button
                       className="ai-activity-retry focus-ring"
-                      disabled={retryDisabled || !synchronized}
+                      disabled={resendDisabled || !synchronized}
                       onClick={() => onRetryInput(taskId, unsent.operationId)}
                     >
                       {t("input.retry_original")}
@@ -1914,18 +3096,18 @@ const RunExchange = memo(function RunExchange({
                       {t("input.discard_retry")}
                     </button>
                   )}
-                  {rechargeAction ? (
+                  {metaskPageAction ? (
                     <button
                       className="ai-activity-retry ai-activity-external focus-ring"
                       data-primary="true"
                       disabled={
-                        responseDisabled || !synchronized || rechargeBusy
+                        responseDisabled || !synchronized || metaskPageBusy
                       }
-                      title={t("settings.account_recharge_browser_hint")}
-                      onClick={onRecharge}
+                      title={t(metaskPageAction.hint)}
+                      onClick={metaskPageAction.open}
                     >
                       <Icon name="external-link" />
-                      {t("settings.account_recharge")}
+                      {t(metaskPageAction.label)}
                     </button>
                   ) : connectorAction ? (
                     <button
@@ -1949,53 +3131,86 @@ const RunExchange = memo(function RunExchange({
                           : "run.model_error.open_models",
                       )}
                     </button>
-                  ) : canPrepareInput ? (
+                  ) : recovery ? (
                     <button
                       className="ai-activity-retry focus-ring"
-                      data-primary={guidance === "prepare_retry"}
-                      title={t(
-                        composerHasDraft
-                          ? "run.review_draft_help"
-                          : "run.retry_help",
-                      )}
-                      onClick={prepareInput}
+                      data-primary="true"
+                      title={recovery.help}
+                      disabled={responseDisabled || changeHeld}
+                      onClick={recovery.start}
                     >
-                      {t(
-                        composerHasDraft
-                          ? "run.review_draft"
-                          : "run.prepare_retry",
-                      )}
+                      {recovery.label}
                     </button>
                   ) : null}
+                  {restartExecution && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      title={t("run.restart_execution_help")}
+                      disabled={responseDisabled || !synchronized}
+                      onClick={() => onRestartExecution?.(taskId)}
+                    >
+                      {t("run.restart_execution")}
+                    </button>
+                  )}
+                  {metaskPageAction && metaskPageFailed && (
+                    <span className="run-terminal-action-result">
+                      {t(metaskPageAction.failed)}
+                    </span>
+                  )}
                 </div>
               ) : undefined
             }
           />
         )}
-        <RunDiagnostics
-          key={`diagnostics:${taskId}:${run.id}`}
-          onReport={onReport}
-          run={run}
-          summary={summary}
-          finishedTime={finishedTime?.absolute}
-          composerHasDraft={composerHasDraft}
-          onPrepareRetry={
-            primarySettingsAction && canPrepareInput ? prepareInput : undefined
-          }
-        />
+        {runOptions && (
+          <Menu.Root>
+            <Menu.Trigger
+              className="icon-button run-options"
+              aria-label={t("run.actions")}
+              title={t("run.actions")}
+            >
+              <Icon name="more" />
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner>
+                <Menu.Popup>
+                  {recoveryInMenu && (
+                    <Menu.Item
+                      disabled={changeHeld}
+                      onClick={recoveryInMenu.start}
+                    >
+                      {recoveryInMenu.label}
+                    </Menu.Item>
+                  )}
+                  {reportError && (
+                    <Menu.Item className="min-h-11" onClick={reportError}>
+                      {t("report.report_error")}
+                    </Menu.Item>
+                  )}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        )}
       </div>
-      {!responseInfoAt && responseFooter}
-      {run.conversationCoverage === "excluded" && (
+      {lostTurnNote && (
         <p
           className="projection-notice run-conversation-coverage-notice"
           role="note"
         >
-          {t("run.conversation_history_excluded")}
+          {t(lostTurnNote)}
         </p>
       )}
-    </>
-  );
-  function renderEntry(entry: RunReadingEntry | ProcessFold): ReactNode {
+      {isCurrent && stoppedWithTools && (
+        <p className="projection-notice" role="note">
+          {t("run.stopped_tools_may_have_run")}
+        </p>
+      )}
+      {!footerAt && responseFooter}
+    </Fragment>,
+    !presentation.active && compactionRow,
+  ];
+  function renderEntry(entry: DisplayEntry): ReactNode {
     if (entry.kind === "fold") {
       const open =
         processDisclosure.get(disclosureKey + ":" + entry.identity) ??
@@ -2017,11 +3232,7 @@ const RunExchange = memo(function RunExchange({
             onClick={() => toggle(entry.identity, !open)}
           >
             <Icon name="chevron" />
-            {completed ? (
-              terminalHeading
-            ) : (
-              <strong>{t("file_changes.title")}</strong>
-            )}
+            {terminalHeading}
           </button>
           {open && (
             <div className="run-process-body">
@@ -2033,56 +3244,56 @@ const RunExchange = memo(function RunExchange({
       );
     }
     if (entry.kind === "group") {
-      const { segment } = entry;
-      // While the Run works its groups stay in the flow and open on request.
-      // Once it ends they keep their summaries, failure reasons and review
-      // links only.
-      const live = presentation.active;
+      const last = entry.identity === lastGroup?.identity;
       return (
         <RunProcess
           key={entry.identity}
-          segment={segment}
-          terminal={!live}
+          segment={entry.segment}
+          connectorNames={connectorNames}
+          live={last ? live : null}
+          active={presentation.active}
+          stopped={last && !presentation.active}
+          // What the user opened stays open, whatever the Run does next.
           expanded={
-            live &&
-            (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
-              false)
+            processDisclosure.get(disclosureKey + ":" + entry.identity) ?? false
           }
-          onExpandedChange={
-            live ? (open) => toggle(entry.identity, open) : undefined
-          }
-          toolSource={{
-            loader: loadRunTools,
-            cache: toolsCache,
-            taskId,
-            runId: run.id,
-            securityEpoch,
-            revision: run.process.revision,
-          }}
+          onExpandedChange={(open) => toggle(entry.identity, open)}
+          toolSource={toolSource}
+          cards={cards}
+          approvals={approvals}
+          refused={refused}
+          handled={entry.handled}
           fileChanges={fileChangesEnabled ? run.fileChanges : null}
           expandedToolIds={expandedToolIds}
           onToolExpandedChange={setToolExpanded}
+          onRecordsShown={onRecordsShown}
           onReviewFileChanges={(path, opener) =>
             onReviewFileChanges(taskId, run.id, opener, path)
           }
         />
       );
     }
+    if (entry.kind === "changes")
+      return changeSummary ? (
+        <div key={entry.identity} className="run-changes">
+          {changeSummary}
+        </div>
+      ) : null;
     if (entry.kind === "permission-denied")
       return (
-        <p
-          className="projection-notice"
-          data-reading-id={entry.identity}
-          role="note"
-        >
-          {entry.unanswered
-            ? entry.toolName
-              ? t("approval.tool_unanswered", { tool: entry.toolName })
-              : t("approval.operation_unanswered")
-            : entry.toolName
-              ? t("approval.tool_not_run", { tool: entry.toolName })
-              : t("approval.operation_not_run")}
-        </p>
+        <DeniedStep
+          key={entry.identity}
+          identity={entry.identity}
+          denial={entry.denial}
+        />
+      );
+    if (entry.kind === "permission-handled")
+      return (
+        <HandledSteps
+          key={entry.identity}
+          identity={entry.identity}
+          handled={entry.handled}
+        />
       );
     if (entry.kind === "pending")
       return (
@@ -2109,7 +3320,7 @@ const RunExchange = memo(function RunExchange({
         resend={
           entry.input.retryAvailable && onRetryInput && onDiscardInputRetry
             ? {
-                retryDisabled,
+                retryDisabled: resendDisabled,
                 discardDisabled: !synchronized,
                 onRetry: () => onRetryInput(taskId, entry.input.operationId),
                 onDiscard: () =>
@@ -2122,89 +3333,84 @@ const RunExchange = memo(function RunExchange({
       <Fragment key={entry.identity}>
         {localNodes?.get(entry.operationId)}
       </Fragment>
-    ) : entry.kind === "image" ? (
-      <Message
-        role="assistant"
-        key={entry.identity}
-        data-reading-id={entry.identity}
-      >
-        <ReplyImage
-          target={{
-            kind: "reference",
-            taskId,
-            runId: run.id,
-            fileReferenceId: entry.reference.id,
-          }}
-          displayPath={entry.reference.displayPath}
-          enabled={Boolean(synchronized && !responseDisabled)}
-          load={loadFilePreview}
-          describe={describeFile}
-          onOpen={(opener) =>
-            onPreviewFile(taskId, run.id, entry.reference, opener)
+    ) : entry.kind === "outputs" ? (
+      outputsEnabled && (
+        <Message
+          role="assistant"
+          key={entry.identity}
+          data-reading-id={entry.identity}
+          data-response-info={
+            entry.identity === footerLeft ? "below" : undefined
           }
-        />
-        {entry.identity === lastDeliveryEntry && outputsEntry}
-        {entry.identity === responseInfoAt && responseFooter}
-      </Message>
-    ) : entry.kind === "video" ? (
-      videoPreviewLoader && (
-        <Message
-          role="assistant"
-          key={entry.identity}
-          data-reading-id={entry.identity}
-        >
-          <ReplyVideo
-            target={{
-              kind: "reference",
-              taskId,
-              runId: run.id,
-              fileReferenceId: entry.reference.id,
-            }}
-            displayPath={entry.reference.displayPath}
-            load={videoPreviewLoader}
-            describe={describeFile}
-          />
-          {entry.identity === lastDeliveryEntry && outputsEntry}
-          {entry.identity === responseInfoAt && responseFooter}
-        </Message>
-      )
-    ) : entry.kind === "files" ? (
-      outputsEnabled &&
-      entry.outputs.length > 0 && (
-        <Message
-          role="assistant"
-          key={entry.identity}
-          data-reading-id={entry.identity}
         >
           <section
             className="run-deliverables"
             aria-label={t("process.deliverables")}
           >
-            {outputsEnabled && entry.outputs.length > 0 && (
-              <RunFiles
-                taskId={taskId}
-                runId={run.id}
-                outputs={entry.outputs}
-                enabled={Boolean(synchronized && !responseDisabled)}
-                describe={describeFile}
-                load={loadFilePreview}
-                onOpen={
-                  onPreviewWorkspaceFile &&
-                  ((path, opener) =>
-                    onPreviewWorkspaceFile(taskId, path, opener))
-                }
-              />
-            )}
+            <RunFiles
+              key={securityEpoch}
+              taskId={taskId}
+              runId={run.id}
+              outputs={withCurrentContents(entry.outputs, outputContents)}
+              enabled={Boolean(synchronized && !responseDisabled)}
+              describe={describeFile}
+              load={loadFilePreview}
+              loadThumbnail={loadFileThumbnail}
+              onOpen={
+                onPreviewWorkspaceFile &&
+                ((path, opener) => onPreviewWorkspaceFile(taskId, path, opener))
+              }
+            />
           </section>
           {entry.identity === lastDeliveryEntry && outputsEntry}
-          {entry.identity === responseInfoAt && responseFooter}
+          {entry.identity === footerAt && responseFooter}
+        </Message>
+      )
+    ) : entry.kind === "media" ? (
+      outputsEnabled && (
+        <Message
+          role="assistant"
+          key={entry.identity}
+          data-reading-id={entry.identity}
+          data-response-info={
+            entry.identity === footerLeft ? "below" : undefined
+          }
+        >
+          <section
+            className="run-deliverables"
+            aria-label={t("process.deliverables")}
+          >
+            <RunMedia
+              key={securityEpoch}
+              kind={entry.media}
+              taskId={taskId}
+              runId={run.id}
+              outputs={withCurrentContents(entry.outputs, outputContents)}
+              left={entry.left}
+              segments={run.process.segments}
+              toolSource={toolSource}
+              active={presentation.active}
+              enabled={Boolean(synchronized && !responseDisabled)}
+              describe={describeFile}
+              load={loadFilePreview}
+              loadThumbnail={loadFileThumbnail}
+            />
+          </section>
+          {entry.identity === lastDeliveryEntry && outputsEntry}
+          {entry.identity === footerAt && responseFooter}
         </Message>
       )
     ) : entry.kind === "supplement" ? (
       <Fragment key={entry.identity}>{supplement}</Fragment>
     ) : entry.parts.some((part) => part.content) || entry.redacted ? (
       <Fragment key={entry.identity}>
-        <Message role="assistant" className="run-assistant-output">
+        <Message
+          role="assistant"
+          className="run-assistant-output"
+          data-response-info={
+            entry.identity === footerLeft ? "below" : undefined
+          }
+        >
           <FileMenuScope resetKey={`${taskId}:${entry.identity}`}>
             {entry.parts
               .filter((part) => part.content)
@@ -2221,6 +3427,7 @@ const RunExchange = memo(function RunExchange({
                     data-reading-id={part.identity}
                     data-output-identity={part.identity}
                     data-output-disposition={part.disposition}
+                    data-quote-source="assistant"
                     key={part.identity}
                     references={streaming ? undefined : references}
                     localLinks={streaming ? undefined : localLinks}
@@ -2247,7 +3454,7 @@ const RunExchange = memo(function RunExchange({
           {entry.redacted && (
             <p className="projection-note">{t("privacy.sensitive_hidden")}</p>
           )}
-          {entry.identity === responseInfoAt && responseFooter}
+          {entry.identity === footerAt && responseFooter}
         </Message>
       </Fragment>
     ) : null;
@@ -2264,7 +3471,7 @@ const RunExchange = memo(function RunExchange({
   return (
     <section className="ai-exchange" data-run-id={run.id}>
       {showRoot && renderRunInput(readingInputRun(run))}
-      <div className="run-reading-flow">
+      <div className="run-reading-flow" data-active={presentation.active}>
         {presentation.active &&
           run.elapsedMs != null &&
           snapshotReceivedAt != null && (
@@ -2277,7 +3484,8 @@ const RunExchange = memo(function RunExchange({
         {!completed && terminalHeading}
         {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
-            {!processFold &&
+            {completed &&
+              !processFold &&
               entry.identity === detailsBefore &&
               (visibleChanges
                 ? renderEntry({
@@ -2285,7 +3493,7 @@ const RunExchange = memo(function RunExchange({
                     identity: changeFoldId,
                     entries: [],
                   })
-                : completed && terminalHeading)}
+                : terminalHeading)}
             {renderEntry(entry)}
           </Fragment>
         ))}

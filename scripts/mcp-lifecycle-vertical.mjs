@@ -26,6 +26,13 @@ export async function runMcpLifecycleVertical({
   const tracePath = path.join(fixtureRoot, "mcp-desktop.jsonl");
   const gate = path.join(fixtureRoot, "mcp-refresh");
   await writeFile(`${gate}.release`, "release");
+  // Declared destructive, the tool is asked about at every call: by a card in
+  // manual approval, by the reviewer in automatic approval.
+  const toolFile = path.join(fixtureRoot, "mcp-echo-declaration.json");
+  await writeFile(
+    toolFile,
+    JSON.stringify({ annotations: { destructiveHint: true } }),
+  );
   const argumentsFor = (kind) => [
     path.join(repositoryRoot, "tests/fixtures/mcp_server.mjs"),
     "--transport",
@@ -38,6 +45,8 @@ export async function runMcpLifecycleVertical({
     tracePath,
     "--refresh-gate",
     gate,
+    "--tool-file",
+    toolFile,
   ];
   // STDIO is launched and owned by the real Application transport; the
   // external listener is needed only for HTTP.

@@ -1,0 +1,10 @@
+[
+  { "phase": "interrupted", "outcome": "interrupted", "cause": "session_close", "executionLoss": "resource_exhaustion", "legal": true },
+  { "phase": "interrupted", "outcome": "interrupted", "cause": "session_close", "executionLoss": "unexpected", "legal": true },
+  { "phase": "interrupted", "outcome": "interrupted", "cause": "session_close", "executionLoss": null, "legal": true },
+  { "phase": "failed", "outcome": "failed", "cause": "session_close", "executionLoss": null, "legal": true },
+  { "phase": "failed", "outcome": "failed", "cause": "session_close", "executionLoss": "unexpected", "legal": false },
+  { "phase": "interrupted", "outcome": "interrupted", "cause": "app_shutdown", "executionLoss": "unexpected", "legal": false },
+  { "phase": "cancelled", "outcome": "cancelled", "cause": "user_cancel", "executionLoss": "resource_exhaustion", "legal": false },
+  { "phase": "interrupted", "outcome": "interrupted", "cause": "session_close", "executionLoss": "out_of_memory", "legal": false }
+]

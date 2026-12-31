@@ -44,7 +44,10 @@ export const Dialog = {
   ),
   Title: ({ className, ...props }: ComponentProps<typeof BaseDialog.Title>) => (
     <BaseDialog.Title
-      className={cn("text-base font-semibold", className)}
+      className={cn(
+        "text-[length:var(--text-title)] font-medium leading-6",
+        className,
+      )}
       {...props}
     />
   ),
@@ -53,7 +56,10 @@ export const Dialog = {
     ...props
   }: ComponentProps<typeof BaseDialog.Description>) => (
     <BaseDialog.Description
-      className={cn("text-sm text-(--ui-content-muted)", className)}
+      className={cn(
+        "text-[length:var(--text-label)] font-normal leading-5 text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),

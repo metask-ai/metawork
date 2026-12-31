@@ -293,7 +293,9 @@ export async function runApprovalModeVertical({
     BigInt(revokedRequest.policyGeneration),
     initialGeneration + BigInt(coreChanges),
   );
-  assert.ok(revokedRequest.availableChoices.includes("deny_session"));
+  // No card offers a remembered denial; the Bridge still takes one, and it
+  // is revoked like any remembered answer.
+  assert.ok(!revokedRequest.availableChoices.includes("deny_session"));
   await answer(revokedRequest, "deny_session");
   await grantTerminal(denyRun, { denied: true });
   await setMode("manual");

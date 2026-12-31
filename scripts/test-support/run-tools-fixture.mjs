@@ -1,4 +1,4 @@
-import { processToolKinds } from "../../frontend/src/contracts/contracts.ts";
+import { readFileSync } from "node:fs";
 // Renderer fixtures still describe a Run's Tool records as `tools`. The task
 // page carries only their summary and file references, and the records arrive
 // in pages. These helpers derive both the way the Host does.
@@ -7,12 +7,13 @@ import {
   runToolsKey,
 } from "../../frontend/src/features/tasks/run-tools.ts";
 
-/** Changes whenever the listed records change, like the Host's revision. */
+const revisions = new Map();
+/** Grows with each new state of the listed records, like the Host's revision:
+ * the Renderer reads again only for a newer one. */
 function recordsRevision(tools) {
-  let hash = 5381;
-  for (const character of JSON.stringify(tools))
-    hash = (hash * 33 + character.charCodeAt(0)) % 4294967291;
-  return String(hash + 1);
+  const records = JSON.stringify(tools);
+  if (!revisions.has(records)) revisions.set(records, revisions.size + 1);
+  return String(revisions.get(records));
 }
 
 function byOrder(left, right) {
@@ -21,20 +22,76 @@ function byOrder(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** The Run as a task page carries it: summary and references, no records. */
+// Product checks these names against toolKind. Inferring them from the
+// Renderer catalog would disguise a missing wire kind as "other".
+export const processToolsFixture = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../frontend/src/contracts/__fixtures__/process-tools.fixture",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+/** What the record of a failed Host tool holds: the tool's answer in
+ * AgentCore's envelope, and beside it the answer as the Host unwraps it. */
+export function failedAnswer(detail) {
+  const envelope = JSON.parse(processToolsFixture.stoppedTool.content);
+  envelope.error.detail = detail;
+  return { content: JSON.stringify(envelope), errorDetail: detail };
+}
+const hostKinds = new Map(Object.entries(processToolsFixture.kinds));
+
 function fixtureKind(name = "") {
   if (name.startsWith("mcp__")) return "mcp";
-  const kind = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
-  return processToolKinds.includes(kind) ? kind : "other";
+  return hostKinds.get(name) ?? "other";
 }
 
+const fileKinds = new Set(["read", "write", "edit"]);
+const changes = (kind) => kind === "write" || kind === "edit";
+/** The one file a record names, as the Host reads it from its references. */
+function stepFile(tool) {
+  const paths = new Set(
+    (tool.fileRefs ?? []).map((reference) => reference.displayPath),
+  );
+  return paths.size === 1 ? [...paths][0] : null;
+}
+/** What a group's calls achieved, a file once under its first call. */
+function completedSteps(group) {
+  const completed = {};
+  const changedFiles = [];
+  const seen = new Set();
+  let named = true;
+  for (const tool of group) {
+    if (tool.state !== "completed") continue;
+    const kind = fixtureKind(tool.name);
+    const path = fileKinds.has(kind) ? stepFile(tool) : null;
+    if (path !== null) {
+      const key = `${changes(kind)}:${path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    completed[kind] = (completed[kind] ?? 0) + 1;
+    if (!changes(kind)) continue;
+    if (path === null) named = false;
+    else changedFiles.push({ kind, path });
+  }
+  return {
+    completed,
+    changedFiles: named && changedFiles.length <= 2 ? changedFiles : [],
+  };
+}
+
+/** The Run as a task page carries it: summary and references, no records. */
 export function withToolSummary(run) {
   const tools = (run.tools ?? [])
     .map((tool, i) => ({ ...tool, order: tool.order ?? String(i + 1) }))
     .sort(byOrder);
   const segments = [];
-  for (let start = 0; start < tools.length; start += 20) {
-    const group = tools.slice(start, start + 20);
+  // Calls after the same text are one group, however many they are.
+  const textOf = (tool) => tool.afterOutputCount ?? 0;
+  for (const text of new Set(tools.map(textOf))) {
+    const group = tools.filter((tool) => textOf(tool) === text);
     const counts = {};
     for (const tool of group) {
       const kind = fixtureKind(tool.name);
@@ -43,8 +100,11 @@ export function withToolSummary(run) {
     const open = group.filter((tool) => tool.state === "running");
     const running = run.terminal ? [] : open;
     const describe = (tool) => ({
+      order: tool.order,
       kind: fixtureKind(tool.name),
+      connectorNamespace: tool.connectorNamespace ?? null,
       target:
+        tool.mcpToolName ??
         tool.presentation?.target ??
         tool.presentation?.query ??
         tool.bash?.description ??
@@ -52,11 +112,12 @@ export function withToolSummary(run) {
         null,
     });
     segments.push({
-      afterOutputCount: 0,
+      afterOutputCount: text,
       firstOrder: group[0].order,
       lastOrder: group.at(-1).order,
       tools: counts,
-      firstTool: describe(group[0]),
+      ...completedSteps(group),
+      lastTool: { ...describe(group.at(-1)), state: group.at(-1).state },
       failed: group.filter((tool) => tool.state === "failed").length,
       unfinished: run.terminal ? open.length : 0,
       thinking: 0,
@@ -65,19 +126,15 @@ export function withToolSummary(run) {
       running: running.length
         ? {
             ...describe(running[0]),
-            order: running[0].order,
             startedAtMs: null,
           }
         : null,
     });
   }
-  const media = [];
   const candidates = [];
   for (const tool of tools)
     tool.fileRefs.forEach((reference, index) => {
-      if (reference.generatedImage || reference.generatedVideo)
-        media.push(reference);
-      if (!reference.generatedVideo && reference.displayPath)
+      if (reference.displayPath)
         candidates.push({ order: BigInt(tool.order ?? "0"), index, reference });
     });
   candidates.sort((left, right) =>
@@ -92,7 +149,7 @@ export function withToolSummary(run) {
   for (const { reference } of candidates) {
     if (seen.has(reference.displayPath)) continue;
     seen.add(reference.displayPath);
-    links.push(reference);
+    links.push({ ...reference, path: reference.path ?? reference.displayPath });
   }
   // Records listed by the fixture decide the summary; otherwise keep the
   // Host's. The listed records stay on the object for the page cache.
@@ -114,7 +171,7 @@ export function withToolSummary(run) {
       : run.toolLog,
     fileReferences:
       derived || !run.fileReferences
-        ? { media, links, linksComplete: true }
+        ? { links, linksComplete: true }
         : run.fileReferences,
   };
 }

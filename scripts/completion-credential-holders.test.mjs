@@ -37,17 +37,15 @@ function zigFiles(prefix) {
  * this list and the architecture together.
  */
 const expected_sites = [
+  // The routes of both auxiliary calls Control runs: permission reviews and
+  // automatic titles.
   "src/product/control/runtime.zig",
-  "src/product/task/execution.zig",
 ];
 
-// The scan below is anchored on the consumer's spelling, which the repository
-// can already walk past: src/product/control/runtime.zig around line 8394
-// forwards `completion_factory.context` and `.create_fn` into
-// `task/execution.zig`'s own `CompletionFactory`, a second type with the same
-// name, and another re-wrap under a different field name would be invisible to
-// it. So the consumer scan is not the guard -- the producer below is, and the
-// two together are what make a new holder hard to add quietly.
+// The scan below is anchored on the consumer's spelling, and a re-wrap of the
+// factory under a different field name would be invisible to it. So the
+// consumer scan is not the guard -- the producer below is, and the two
+// together are what make a new holder hard to add quietly.
 test("the independent Completion holders are exactly the recorded set", () => {
   const sites = zigFiles("src/").filter((path) =>
     /completion_factory\.create\(/.test(read(path)),
@@ -100,12 +98,28 @@ test("the approval reviewer redacts before it builds the request", () => {
 });
 
 test("a Run's own credential reaches the model as a bounded copy", () => {
-  // The two holders are not symmetric today: the title job copies the
-  // credential and releases it, the reviewer passes the stored key straight
-  // through. Recorded so the move does not carry the weaker shape across.
-  const execution = read("src/product/task/execution.zig");
-  assert.match(execution, /\.copy\(std\.heap\.c_allocator\)/);
-  assert.match(execution, /defer credential\.deinit\(\);/);
+  // The review and the title each take an owned copy of the Task's execution,
+  // credential included, when Task prepares them, and release it with the
+  // job; neither borrows the attachment's credential while it runs.
+  for (const [path, marker] of [
+    [
+      "src/product/task/permission.zig",
+      "pub const PreparedPermissionReview = struct {",
+    ],
+    ["src/product/task/automatic_title.zig", "pub const Prepared = struct {"],
+  ]) {
+    const source = read(path);
+    assert.match(
+      source,
+      /owned_task_execution\.OwnedTaskExecution\.clone\(self\.allocator, config\)/,
+    );
+    const prepared = source.split(marker)[1]?.split("\n};\n")[0];
+    assert.ok(prepared, `${path} no longer prepares its request`);
+    assert.match(
+      prepared,
+      /pub fn deinit\([^)]*\) void \{[^}]*self\.execution\.deinit\(\);/,
+    );
+  }
 });
 
 /**

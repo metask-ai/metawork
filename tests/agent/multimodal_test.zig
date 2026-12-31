@@ -124,6 +124,19 @@ test "a selected Skill reaches Core as the Run's one context block and nothing e
     try std.testing.expectEqual(@as(usize, 2), fixture.fake_core.multimodal_part_count);
     try std.testing.expectEqual(0, used(runtime));
 
+    // A message that quotes text may name a Skill and attach nothing: the
+    // block then speaks of no files.
+    var fileless = try execute(session, .{ .multimodal = .{
+        .parts = &.{.{ .text = "Summarize by month" }},
+        .selected_skill = .{ .skill_id = "0123456789abcdef" ** 4, .invocation_name = "xlsx" },
+    } });
+    defer fileless.deinit();
+    try std.testing.expectEqualStrings(
+        "For this message the user explicitly selected the Skill \"xlsx\" (skill_id " ++ "0123456789abcdef" ** 4 ++
+            ") in the composer. Invoke the Skill \"xlsx\" first, then apply it to the user's request.",
+        fixture.fake_core.selected_skill_block.?,
+    );
+
     // The next Run carries no block of its own.
     var plain = try execute(session, .{ .multimodal = .{ .parts = &.{.{ .text = "again" }} } });
     defer plain.deinit();

@@ -1,6 +1,6 @@
 //! Product ownership guards that read source as syntax trees.
 //!
-//! The rules are §4.3 of docs/plans/product-owner-architecture.md. They do
+//! The rules are in docs/product-architecture.md §1.1. They do
 //! not match how a violation is spelled: they ask what a syntax node is (a
 //! function type, a field read, a call) and where it sits (which container,
 //! which function, which owner's record it reads). Names appear only in the
@@ -14,7 +14,7 @@
 //!
 //! Every command prints one JSON document on stdout:
 //!
-//!   functions --capabilities <file:Container,...>
+//!   functions --capabilities <file:Container,file:Container.field,...>
 //!       G3. Every function type in non-test code (a struct field under any
 //!       name, a type alias, a local type, a parameter) that does not sit in a
 //!       registered capability container. A parameter callback never does.
@@ -33,7 +33,10 @@
 //!       marked `guard: reentry-root`, or to a call through Control's Task
 //!       field of a Task method that changes Task's state (`task.<name>`):
 //!       a public method of `--task-runtime`'s `Runtime` whose receiver is
-//!       a mutable pointer.
+//!       a mutable pointer. A public file-level function of `--task-runtime`
+//!       that Control takes as a value through the Task facade
+//!       (`metawork_product_task`) is lent: whoever holds it may change Task
+//!       with it, so it is reported where it is taken (`f -> task.<name>`).
 //!   dispositions
 //!       G7. `else` prongs in functions marked `guard: disposition`.
 //!   commands --runtime <file> --task <field> --aggregates <field=file,...>
@@ -51,7 +54,7 @@
 //!       of `<holders>` (the execution table's state).
 //!   history --store <file:Type> --modules <names> --methods <names>
 //!           --fields <names> --writers <file,...>
-//!       Only the history writer writes or reads back history (§4.2, PR 1).
+//!       Only the history writer writes or reads back history.
 //!       Calls of the store port's write and readback methods on a value of
 //!       the port type, however it is held, and any use of the port's
 //!       function fields: in `writers` they are reported as writes, anywhere
@@ -346,6 +349,30 @@ fn capabilityRegistered(registry: []const u8, path: []const u8, container: []con
     return false;
 }
 
+/// `file:Container.field` names one registered field of a container whose
+/// other fields stay counted.
+fn fieldRegistered(registry: []const u8, path: []const u8, container: []const u8, field: []const u8) bool {
+    var it = std.mem.splitScalar(u8, registry, ',');
+    while (it.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " ");
+        const colon = std.mem.lastIndexOfScalar(u8, entry, ':') orelse continue;
+        const named = entry[colon + 1 ..];
+        const dot = std.mem.indexOfScalar(u8, named, '.') orelse continue;
+        if (std.mem.eql(u8, named[0..dot], container) and std.mem.eql(u8, named[dot + 1 ..], field) and pathMatches(path, entry[0..colon])) return true;
+    }
+    return false;
+}
+
+/// The name of the container field whose declaration holds `token`.
+fn fieldNameAt(tree: *const Ast, token: TokenIndex) ?[]const u8 {
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @enumFromInt(i);
+        const field = tree.fullContainerField(node) orelse continue;
+        if (within(nodeSpan(tree, node), token)) return tree.tokenSlice(field.ast.main_token);
+    }
+    return null;
+}
+
 // ---------------------------------------------------------------- G3
 
 fn functionTypes(gpa: Allocator, files: []File, registry: []const u8, out: *std.ArrayList(Violation)) !void {
@@ -370,6 +397,8 @@ fn functionTypes(gpa: Allocator, files: []File, registry: []const u8, out: *std.
                     registered = true;
                 };
                 if (registered) continue;
+                if (container) |c| if (fieldNameAt(tree, token)) |field|
+                    if (fieldRegistered(registry, file.path, c.name, field)) continue;
             }
             const detail = if (in_function) |f|
                 try std.fmt.allocPrint(gpa, "parameter or local of {s}.{s}", .{ if (container) |c| c.name else "(file)", f.name })
@@ -938,6 +967,8 @@ const CallSite = struct {
     fields: *const ContainerFields,
     /// Task methods that change Task's state, comma-separated.
     task_mutations: []const u8,
+    /// The container the function is declared in, for `@This()`.
+    this: ?[]const u8 = null,
 };
 
 /// A Task mutation Control calls here, through its Task field or an alias.
@@ -992,6 +1023,14 @@ fn exprContainer(site: CallSite, node: Node.Index) ?[]const u8 {
             const fields = site.fields.get(owner) orelse return null;
             const type_text = fields.get(tree.tokenSlice(name_token)) orelse return null;
             return typeContainer(type_text);
+        },
+        // `@as(*T, @ptrCast(context))`: a context cast back to what it is.
+        .builtin_call_two, .builtin_call_two_comma => {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@as")) return null;
+            const type_node = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse return null;
+            const text = tree.getNodeSource(type_node);
+            if (std.mem.indexOf(u8, text, "@This()") != null) return site.this;
+            return typeContainer(text);
         },
         else => return null,
     }
@@ -1142,7 +1181,48 @@ fn mutatingMethods(gpa: Allocator, file: *const File, container: []const u8) ![]
     return names.toOwnedSlice(gpa);
 }
 
-fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const ControlScope, task_mutations: []const u8, out: *std.ArrayList(Violation), lent: ?*std.ArrayList(Violation)) !void {
+/// The public file-level functions of `file`, comma-separated: what the
+/// Task facade can hand out as a value.
+fn publicFileFunctions(gpa: Allocator, file: *const File) ![]const u8 {
+    const tree = &file.tree;
+    var names: std.ArrayList(u8) = .empty;
+    for (tree.rootDecls()) |decl| {
+        var one: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&one, decl) orelse continue;
+        const visibility = proto.visib_token orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(visibility), "pub")) continue;
+        const name_token = proto.name_token orelse continue;
+        if (names.items.len != 0) try names.append(gpa, ',');
+        try names.appendSlice(gpa, tree.tokenSlice(name_token));
+    }
+    return names.toOwnedSlice(gpa);
+}
+
+/// The names `file` gives the Task facade module at container level:
+/// its `@import` and the aliases of it.
+fn taskFacadeAliases(gpa: Allocator, file: *const File) !std.StringHashMapUnmanaged(void) {
+    const tree = &file.tree;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (tree.rootDecls()) |decl| {
+            const var_decl = tree.fullVarDecl(decl) orelse continue;
+            const name = tree.tokenSlice(var_decl.ast.mut_token + 1);
+            if (names.contains(name)) continue;
+            const init = var_decl.ast.init_node.unwrap() orelse continue;
+            const text = std.mem.trim(u8, tree.getNodeSource(init), " ");
+            const facade = std.mem.eql(u8, text, "@import(\"metawork_product_task\")") or
+                (tree.nodeTag(init) == .identifier and names.contains(text));
+            if (!facade) continue;
+            try names.put(gpa, name, {});
+            changed = true;
+        }
+    }
+    return names;
+}
+
+fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const ControlScope, task_mutations: []const u8, task_functions: []const u8, out: *std.ArrayList(Violation), lent: ?*std.ArrayList(Violation)) !void {
     var decls: std.ArrayList(Decl) = .empty;
     var calls: std.ArrayList(std.ArrayList(Target)) = .empty;
     var values: std.ArrayList(std.ArrayList(Taken)) = .empty;
@@ -1156,6 +1236,7 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
         const outline = try Outline.of(gpa, file);
         const groups = try outline.nodesByFunction(gpa, &file.tree);
         const top_level = try topLevelWhere(gpa, file);
+        const facade = try taskFacadeAliases(gpa, file);
         const names: ?FileNames = if (scope) |s| try FileNames.of(gpa, file, s) else null;
         const returns: ?Returns = if (names) |*n| try returnsOf(gpa, file, n, outline) else null;
         for (outline.functions, groups) |f, group| {
@@ -1173,7 +1254,7 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
             const context: ?Context = if (scope) |s| .{ .tree = &file.tree, .scope = s, .returns = &returns.? } else null;
             if (context) |c| try bindFunction(gpa, file, &names.?, c, f, &bindings, group.items);
             var types = try declaredTypes(gpa, &file.tree, f, group.items, if (outline.innermostContainer(f.span.first)) |c| c.name else null);
-            const site: CallSite = .{ .file = file, .context = context, .bindings = &bindings, .top_level = &top_level, .types = &types, .control_fields = control_fields, .fields = &fields, .task_mutations = task_mutations };
+            const site: CallSite = .{ .file = file, .context = context, .bindings = &bindings, .top_level = &top_level, .types = &types, .control_fields = control_fields, .fields = &fields, .task_mutations = task_mutations, .this = if (outline.innermostContainer(f.span.first)) |c| c.name else null };
             // A local taken from a field (`const control = batch.control;`)
             // has the field's declared type.
             for (group.items) |node| switch (file.tree.nodeTag(node)) {
@@ -1200,6 +1281,20 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
                     // its own (below). Taking it calls nothing.
                     .field_access, .identifier => {
                         if (consumed.contains(node)) continue;
+                        // A Task function lent through the facade.
+                        if (file.tree.nodeTag(node) == .field_access) {
+                            const lhs, const name_token = file.tree.nodeData(node).node_and_token;
+                            if (file.tree.nodeTag(lhs) == .identifier and facade.contains(file.tree.tokenSlice(file.tree.nodeMainToken(lhs))) and
+                                inCommaList(task_functions, file.tree.tokenSlice(name_token)))
+                            {
+                                try out.append(gpa, .{
+                                    .file = file.path,
+                                    .line = file.line(file.tree.firstToken(node)),
+                                    .detail = try std.fmt.allocPrint(gpa, "{s} -> task.{s}", .{ f.name, file.tree.tokenSlice(name_token) }),
+                                });
+                                continue;
+                            }
+                        }
                         const target = calleeTarget(site, node) orelse continue;
                         try taken.append(gpa, .{ .target = target, .line = file.line(file.tree.firstToken(node)) });
                         continue;
@@ -1977,12 +2072,15 @@ pub fn main(init: std.process.Init) !void {
             try parseScope(gpa, io, runtime, options.get("task") orelse return error.Usage, options.get("aggregates") orelse "")
         else
             null;
-        const task_mutations: []const u8 = if (options.get("task-runtime")) |path| blk: {
+        var task_mutations: []const u8 = "";
+        var task_functions: []const u8 = "";
+        if (options.get("task-runtime")) |path| {
             var task_file = try File.load(gpa, io, path);
-            break :blk try mutatingMethods(gpa, &task_file, "Runtime");
-        } else "";
+            task_mutations = try mutatingMethods(gpa, &task_file, "Runtime");
+            task_functions = try publicFileFunctions(gpa, &task_file);
+        }
         var lent: std.ArrayList(Violation) = .empty;
-        try reachability(gpa, io, files.items, if (scope) |*s| s else null, task_mutations, &list, &lent);
+        try reachability(gpa, io, files.items, if (scope) |*s| s else null, task_mutations, task_functions, &list, &lent);
         try out.violations("violations", list.items);
         try w.writeByte(',');
         try out.violations("lent", lent.items);

@@ -184,6 +184,26 @@ fn registered(err: anyerror) ?u16 {
     return null;
 }
 
+/// `control.TerminalReceipts` with its lists as their items: the receiving
+/// side owns its own copies.
+pub const TerminalReceipts = struct {
+    vision_usage: @FieldType(control.TerminalReceipts, "vision_usage"),
+    unsent: []const contract.OutputReceipt,
+    shown: []const contract.OutputReceipt,
+
+    fn from(value: *const control.TerminalReceipts) TerminalReceipts {
+        return .{ .vision_usage = value.vision_usage, .unsent = value.unsent.items, .shown = value.shown.items };
+    }
+
+    fn into(self: TerminalReceipts, allocator: std.mem.Allocator) std.mem.Allocator.Error!control.TerminalReceipts {
+        var value: control.TerminalReceipts = .{ .vision_usage = self.vision_usage };
+        errdefer value.deinit(allocator);
+        try value.unsent.appendSlice(allocator, self.unsent);
+        try value.shown.appendSlice(allocator, self.shown);
+        return value;
+    }
+};
+
 /// `control.TerminalResult` without its allocator. The diagnostic travels as
 /// the bytes it actually holds rather than as its backing storage, so the
 /// receiving side allocates its own and the truncation flag keeps its meaning.
@@ -199,7 +219,7 @@ pub const TerminalResult = struct {
     termination_signal: ?control.TerminationSignal,
     file_changes_lost: bool,
     event_delivery_lost: bool,
-    receipts: control.TerminalReceipts,
+    receipts: TerminalReceipts,
     failure: ?control.TerminalFailure,
     session_disposition_at_completion: control.SessionDisposition,
     durable_budget: ?control.DurableBudgetObservation,
@@ -210,6 +230,9 @@ pub const TerminalResult = struct {
     model_error: ?control.ModelError,
     permission_verification: ?control.PermissionVerification = null,
     environment_fault: ?control.EnvironmentFault = null,
+    refused_before_admission: bool = false,
+    background_commands: control.BackgroundCommands = .none,
+    saved_copy: control.SavedCopy = .none,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
         return .{
@@ -224,7 +247,7 @@ pub const TerminalResult = struct {
             .termination_signal = value.termination_signal,
             .file_changes_lost = value.file_changes_lost,
             .event_delivery_lost = value.event_delivery_lost,
-            .receipts = value.receipts,
+            .receipts = .from(&value.receipts),
             .failure = value.failure,
             .session_disposition_at_completion = value.session_disposition_at_completion,
             .durable_budget = value.durable_budget,
@@ -238,6 +261,9 @@ pub const TerminalResult = struct {
             .model_error = value.model_error,
             .permission_verification = value.permission_verification,
             .environment_fault = value.environment_fault,
+            .refused_before_admission = value.refused_before_admission,
+            .background_commands = value.background_commands,
+            .saved_copy = value.saved_copy,
         };
     }
 
@@ -250,6 +276,8 @@ pub const TerminalResult = struct {
         allocator: std.mem.Allocator,
     ) std.mem.Allocator.Error!control.TerminalResult {
         const storage = try allocator.dupe(u8, self.diagnostic);
+        errdefer allocator.free(storage);
+        const receipts = try self.receipts.into(allocator);
         return .{
             .allocator = allocator,
             .diagnostic_storage = storage,
@@ -264,7 +292,7 @@ pub const TerminalResult = struct {
             .termination_signal = self.termination_signal,
             .file_changes_lost = self.file_changes_lost,
             .event_delivery_lost = self.event_delivery_lost,
-            .receipts = self.receipts,
+            .receipts = receipts,
             .failure = self.failure,
             .session_disposition_at_completion = self.session_disposition_at_completion,
             .durable_budget = self.durable_budget,
@@ -278,6 +306,9 @@ pub const TerminalResult = struct {
             .model_error = self.model_error,
             .permission_verification = self.permission_verification,
             .environment_fault = self.environment_fault,
+            .refused_before_admission = self.refused_before_admission,
+            .background_commands = self.background_commands,
+            .saved_copy = self.saved_copy,
         };
     }
 };
@@ -300,6 +331,7 @@ pub const CompactTerminalResult = struct {
     interruption: ?control.ExternalInterruption,
     failure: ?control.TerminalFailure,
     session_disposition_at_completion: control.SessionDisposition,
+    saved_copy: control.SavedCopy = .none,
 
     pub fn from(value: *const control.CompactTerminalResult) CompactTerminalResult {
         return .{
@@ -317,6 +349,7 @@ pub const CompactTerminalResult = struct {
             .cache_read_input_tokens = value.cache_read_input_tokens,
             .cache_creation_input_tokens = value.cache_creation_input_tokens,
             .interruption = value.interruption,
+            .saved_copy = value.saved_copy,
             .failure = value.failure,
             .session_disposition_at_completion = value.session_disposition_at_completion,
         };
@@ -344,6 +377,7 @@ pub const CompactTerminalResult = struct {
             .cache_read_input_tokens = self.cache_read_input_tokens,
             .cache_creation_input_tokens = self.cache_creation_input_tokens,
             .interruption = self.interruption,
+            .saved_copy = self.saved_copy,
             .failure = self.failure,
             .session_disposition_at_completion = self.session_disposition_at_completion,
         };
@@ -359,6 +393,7 @@ pub const CheckpointDescription = struct {
     registered: bool,
     last_run_id: u64,
     last_compact_id: u64,
+    told: checkpoint.OperationIds,
     checkpoint_generation: u64,
     permission_mode: @FieldType(checkpoint.Description, "permission_mode"),
     policy_generation: u64,
@@ -366,6 +401,7 @@ pub const CheckpointDescription = struct {
     model: []const u8,
     message_count: u64,
     compact_boundary: u64,
+    context: checkpoint.ContextUsage,
     skill_catalog_revision: ?[]const u8,
     mcp_selection_fingerprint: []const u8,
     budget_hard_bytes: u64,
@@ -388,6 +424,7 @@ pub const CheckpointDescription = struct {
     invalidated_skill_authority: u32,
     invalidated_permission_rules: u32,
     invalidated_mcp_bindings: u32,
+    content_id: ?[]const u8,
 
     /// Allocated here, freed by `checkpoint.Description.deinit` through the
     /// `allocator` field this sets: the caller's half owns its own copy and
@@ -406,15 +443,19 @@ pub const CheckpointDescription = struct {
             null;
         errdefer if (revision) |value| allocator.free(value);
         const fingerprint = try allocator.dupe(u8, self.mcp_selection_fingerprint);
+        errdefer allocator.free(fingerprint);
+        const content_id: ?[]u8 = if (self.content_id) |value| try allocator.dupe(u8, value) else null;
 
         return .{
             .allocator = allocator,
+            .content_id = content_id,
             .session_id = session_id,
             .origin = self.origin,
             .lifecycle = self.lifecycle,
             .registered = self.registered,
             .last_run_id = self.last_run_id,
             .last_compact_id = self.last_compact_id,
+            .told = self.told,
             .checkpoint_generation = self.checkpoint_generation,
             .permission_mode = self.permission_mode,
             .policy_generation = self.policy_generation,
@@ -422,6 +463,7 @@ pub const CheckpointDescription = struct {
             .model = model,
             .message_count = self.message_count,
             .compact_boundary = self.compact_boundary,
+            .context = self.context,
             .skill_catalog_revision = revision,
             .mcp_selection_fingerprint = fingerprint,
             .budget_hard_bytes = self.budget_hard_bytes,
@@ -447,6 +489,7 @@ pub const CheckpointOutcome = union(enum) {
         /// Where the bytes are. Plain data already, so it crosses as it is.
         placement: checkpoint.Placement,
         description: CheckpointDescription,
+        copy_is_large: bool,
     },
     failure: checkpoint.Failure,
 
@@ -459,6 +502,7 @@ pub const CheckpointOutcome = union(enum) {
                 .checkpoint = success.checkpoint,
                 .placement = success.placement,
                 .description = try success.description.into(allocator),
+                .copy_is_large = success.copy_is_large,
             } },
             .failure => |failure| .{ .failure = failure },
         };
@@ -533,6 +577,9 @@ pub const SessionOpenOptions = struct {
     /// Runtime checks exactly as it checks one of its own.
     mcp_selection: ?contract.mcp.catalog.SelectionWire,
     operation_id_floor: surface.OperationIdFloor,
+    saved_session: surface.SavedSession,
+    sync_gate: bool,
+    shared_directory_used: bool,
 };
 
 const model_binding_type = @FieldType(surface.SessionOpenOptions, "model_binding");
@@ -692,6 +739,19 @@ test "every shape round-trips through the structural codec" {
     const fetch: PendingUiRequest = .{ .session_id = 3, .run_id = 4, .request_id = 6, .input_adopted_count = 0, .json = "{}", .facts = .{ .target = .{ .url = .{ .host = "example.com" } } } };
     const fetch_back = try payload.decodeExact(PendingUiRequest, allocator, try payload.encodeAlloc(PendingUiRequest, allocator, fetch));
     try testing.expectEqualStrings("example.com", fetch_back.facts.target.url.host);
+    const mcp: PendingUiRequest = .{ .session_id = 3, .run_id = 4, .request_id = 7, .input_adopted_count = 0, .json = "{}", .facts = .{ .target = .{ .mcp = .{
+        .server = "mcp-0123",
+        .observed = true,
+        .read_only = .yes,
+        .destructive = .invalid,
+        .digest = "ab" ** 32,
+    } } } };
+    const mcp_back = try payload.decodeExact(PendingUiRequest, allocator, try payload.encodeAlloc(PendingUiRequest, allocator, mcp));
+    try testing.expectEqualStrings("mcp-0123", mcp_back.facts.target.mcp.server);
+    try testing.expect(mcp_back.facts.target.mcp.observed);
+    try testing.expectEqual(surface.permission_facts.McpHint.yes, mcp_back.facts.target.mcp.read_only);
+    try testing.expectEqual(surface.permission_facts.McpHint.invalid, mcp_back.facts.target.mcp.destructive);
+    try testing.expectEqualStrings("ab" ** 32, mcp_back.facts.target.mcp.digest);
 
     const terminal: TerminalResult = .{
         .diagnostic = "core said no",
@@ -705,7 +765,7 @@ test "every shape round-trips through the structural codec" {
         .termination_signal = null,
         .file_changes_lost = false,
         .event_delivery_lost = true,
-        .receipts = .{},
+        .receipts = .{ .vision_usage = null, .unsent = &.{}, .shown = &.{try contract.OutputReceipt.init(@splat(1), "a.png", .{ .size_bytes = 1, .sha256 = @splat(2), .kind = .image, .modified_ns = 3 })} },
         .failure = null,
         .session_disposition_at_completion = .reusable,
         .durable_budget = null,
@@ -720,6 +780,10 @@ test "every shape round-trips through the structural codec" {
     try testing.expectEqualStrings(terminal.diagnostic, terminal_back.diagnostic);
     try testing.expectEqual(true, terminal_back.event_delivery_lost);
     try testing.expectEqual(@as(?u32, 7), terminal_back.raw_status_code);
+    try testing.expectEqualDeep(terminal.receipts.shown[0], terminal_back.receipts.shown[0]);
+    var owned = try terminal_back.into(testing.allocator);
+    defer owned.deinit();
+    try testing.expectEqualStrings("a.png", owned.receipts.shown.items[0].pathView());
 }
 
 test "a terminal result's diagnostic travels as its bytes, not its storage" {

@@ -8,7 +8,9 @@ const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
+const shared_session = @import("product_task_shared_session");
 const task_state = @import("product_task_state");
+const legacy_outputs = @import("legacy_outputs.zig");
 const terminal_rules = @import("product_task_terminal");
 pub const security = @import("history_security.zig");
 pub const relocation = @import("history_relocation.zig");
@@ -80,6 +82,9 @@ pub const Candidate = struct {
     preserved: PreservedFrames = .{},
     token: ?CommitToken = null,
     failure: ?ValidationFailure = null,
+    /// Output of a recovery that failed: the history on disk can be read
+    /// now, so it was not replaced. The next start takes it.
+    readable: bool = false,
     /// Output: the rows the store holds once this candidate is written. For
     /// diagnostics only.
     rows: usize = 0,
@@ -157,7 +162,7 @@ test "owned history job input does not alias its source" {
 /// What a credential sync found. `ready` is null when a write or readback
 /// holds the store: whether it is ready is not known now; the holder scrubs
 /// before it releases, and the next sync reads what it found.
-pub const CredentialStatus = struct { epoch: u64, ready: ?bool, restore_failed: bool = false };
+pub const CredentialStatus = struct { epoch: u64, ready: ?bool };
 pub const CredentialScrub = struct {
     context: ?*anyopaque = null,
     apply_fn: ?*const fn (?*anyopaque, []const u8) bool = null,
@@ -197,6 +202,12 @@ pub const Capability = struct {
     restore_fn: ?*const fn (?*anyopaque) anyerror!?RecoveredState = null,
     instance_fn: ?*const fn (?*anyopaque) ?[32]u8 = null,
     restore_failed: bool = false,
+    /// With `restore_failed`: the history was read and cannot be used.
+    /// Otherwise it could not be read.
+    restore_damaged: bool = false,
+    /// With `restore_failed`: the start before this one could not read the
+    /// history either.
+    restore_unread_before: bool = false,
     restore_degraded: bool = false,
     restore_incompatible: bool = false,
     // Callback-scoped acquisition/retirement notice. Concrete history storage
@@ -816,6 +827,8 @@ pub const TaskWire = struct {
     workspace_root: []const u8,
     title: []const u8,
     title_redacted: bool,
+    /// As `DurableTaskRecord` has it.
+    title_by_user: ?bool = null,
     archived: bool,
     pinned: bool = false,
     permission_profile: []const u8,
@@ -825,6 +838,8 @@ pub const TaskWire = struct {
     last_live_profile_run_id: ?u64 = null,
     binding: BindingWire,
     model_intent: ?ModelIntentWire = null,
+    /// A `KeptReasoningEffort` by name; null as `DurableTaskRecord` has it.
+    reasoning_effort: ?[]const u8 = null,
     next_run_generation: u64,
     /// The highest compaction boundary this Task has observed. Positions at
     /// or below it were summarized away and can no longer be named.
@@ -839,6 +854,10 @@ pub const TaskWire = struct {
     checkpoint: ?CheckpointWire = null,
     checkpoint_anchor: []const u8 = "none",
     checkpoint_attempt: []const u8 = "none",
+    /// `shared` goes with a binding, `none` and `detached_copy` without one.
+    share_state: []const u8 = "none",
+    shared: ?SharedSessionWire = null,
+    foreign_segments: []ForeignSegmentWire = &.{},
 
     /// Older framed imports lack the live selection fact. Use the same
     /// conservative bound as the v18 SQL migration for those records only.
@@ -854,10 +873,36 @@ pub const TaskWire = struct {
     }
 };
 
+pub const SharedSessionWire = struct {
+    session_id: []const u8,
+    origin: []const u8,
+    root: []const u8,
+    published: bool = false,
+    deleting: bool = false,
+    synced: ?SyncedWire = null,
+    own: ?OwnCopyWire = null,
+};
+pub const SyncedWire = struct { title: []const u8, archived: bool };
+pub const OwnCopyWire = struct {
+    content_id: []const u8,
+    count: u64,
+    /// Lowercase hexadecimal, as every digest here.
+    tail_digest: ?[]const u8 = null,
+};
+pub const ForeignSegmentWire = struct {
+    after_run_id: ?u64 = null,
+    first_message: u64,
+    last_message: u64,
+    kind: []const u8,
+};
+
 pub const CheckpointWire = struct {
     blob: CheckpointBlobWire,
     session: CheckpointSessionWire,
     anchor: CheckpointAnchorWire,
+    /// Null when nothing measured the Conversation under this model, and for
+    /// a checkpoint written before this was recorded.
+    context: ?CheckpointContextWire = null,
 };
 
 pub const CheckpointBlobWire = struct {
@@ -871,6 +916,18 @@ pub const CheckpointSessionWire = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// Null for a checkpoint written before the count was recorded.
+    message_count: ?u64 = null,
+    /// Null where AgentCore named the two above.
+    told: ?CheckpointToldWire = null,
+};
+
+pub const CheckpointToldWire = struct { last_run_id: u64, last_compact_id: u64 };
+
+pub const CheckpointContextWire = struct {
+    source_id: []const u8,
+    used_tokens: u64,
+    window_tokens: u64,
 };
 
 pub const CheckpointAnchorWire = struct {
@@ -883,18 +940,19 @@ pub const CheckpointTerminalWire = struct {
     id: u64,
 };
 
-test "checkpoint wire contains only blob, session binding, and commit anchor" {
+test "checkpoint wire contains only blob, session binding, commit anchor, and context" {
     const record_fields = std.meta.fields(CheckpointWire);
-    try std.testing.expectEqual(@as(usize, 3), record_fields.len);
+    try std.testing.expectEqual(@as(usize, 4), record_fields.len);
     try std.testing.expectEqualStrings("blob", record_fields[0].name);
     try std.testing.expectEqualStrings("session", record_fields[1].name);
     try std.testing.expectEqualStrings("anchor", record_fields[2].name);
+    try std.testing.expectEqualStrings("context", record_fields[3].name);
 
     const session_fields = std.meta.fields(CheckpointSessionWire);
-    try std.testing.expectEqual(@as(usize, 4), session_fields.len);
+    try std.testing.expectEqual(@as(usize, 6), session_fields.len);
     inline for (
         session_fields,
-        .{ "logical_session_id", "last_run_id", "last_compact_id", "model" },
+        .{ "logical_session_id", "last_run_id", "last_compact_id", "model", "message_count", "told" },
     ) |field, expected| try std.testing.expectEqualStrings(expected, field.name);
 }
 
@@ -966,6 +1024,22 @@ pub const ModelErrorWire = struct {
     }
 };
 
+/// The name of a tool a recovery note calls unknown (#701): a JSON string
+/// only, never the bytes of an array, which std.json would otherwise read
+/// into a slice.
+pub const UnfinishedToolName = struct {
+    value: []const u8,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !UnfinishedToolName {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        return .{ .value = try std.json.innerParse([]const u8, allocator, source, options) };
+    }
+
+    pub fn jsonStringify(self: UnfinishedToolName, writer: anytype) !void {
+        try writer.write(self.value);
+    }
+};
+
 pub const RunWire = struct {
     id: u64,
     coverage: []const u8,
@@ -974,6 +1048,21 @@ pub const RunWire = struct {
     conversation_position: ?u64 = null,
     /// The Run whose rewind took this one's turn out of the Conversation.
     superseded_by_run_id: ?u64 = null,
+    /// The earlier Run whose lost turn this one continues (#701).
+    recovery_source_run_id: ?u64 = null,
+    /// Why the execution process that took this Run's turn went, when it did.
+    execution_loss: ?[]const u8 = null,
+    /// Whether the Agent began this Run, handing Core its input (#701):
+    /// true once it did, false when a terminal proves it never did (stopped
+    /// before it began, a failed begin, an executor that did not take it),
+    /// null while unknown and in history from before it was kept.
+    core_received_input: ?bool = null,
+    shared_copy: []const u8 = "unknown",
+    /// Core compacted the Conversation by itself during this Run.
+    context_compacted: bool = false,
+    /// Tools that never reported a result, by name, from history that kept
+    /// only their names (#701). `tools` keeps their records now, as running.
+    unfinished_tools: []const UnfinishedToolName = &.{},
     generation: u64,
     execution_generation: u64,
     execution_protocol: []const u8,
@@ -1000,7 +1089,8 @@ pub const RunWire = struct {
     file_change_observation: ?[]const u8 = null,
     file_changes: ?[]FileChangeWire = null,
     outputs: []OutputWire = &.{},
-    updated_output_ids: []const [32]u8 = &.{},
+    updated_outputs: []const UpdatedOutput = &.{},
+    media_jobs: []const MediaJobWire = &.{},
     diagnostic: []const u8,
     diagnostic_truncated: bool,
     diagnostic_redacted: bool,
@@ -1029,43 +1119,89 @@ pub const EnvironmentFaultWire = struct {
     }
 };
 
+/// A Run's output as history keeps it, in the one shape written now: what it
+/// is, where it shows and its bytes as last read. `kind` and `anchor` are
+/// always present, null only for a record read from older history and
+/// written back; `size_bytes` and `sha256` are null together, only for media
+/// generated before every output was read.
 pub const OutputWire = struct {
     id: []const u8,
     locator: []const u8,
-    size_bytes: u64,
-    sha256: []const u8,
+    kind: ?[]const u8,
+    anchor: ?task_state.PresentationAnchor,
+    size_bytes: ?u64,
+    sha256: ?[]const u8,
     redacted: bool,
+    /// Absent before migration 45.
+    renamed: ?Renamed = null,
+
+    /// What it was called before a later Run, `run_id`, first renamed it.
+    pub const Renamed = struct { from: []const u8, run_id: u64 };
+
+    const Current = struct {
+        id: []const u8,
+        locator: []const u8,
+        kind: ?[]const u8,
+        anchor: ?task_state.PresentationAnchor,
+        size_bytes: ?u64,
+        sha256: ?[]const u8,
+        redacted: bool,
+        renamed: ?Renamed = null,
+    };
+
+    /// One of the two shapes, each read strictly: a record that names `kind`
+    /// or `anchor` is the current shape, any other the older one
+    /// (`legacy_outputs.Delivery`).
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !OutputWire {
+        const value = try std.json.innerParse(std.json.Value, allocator, source, options);
+        return jsonParseFromValue(allocator, value, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !OutputWire {
+        if (value != .object) return error.UnexpectedToken;
+        var strict = options;
+        strict.ignore_unknown_fields = false;
+        if (value.object.contains("kind") or value.object.contains("anchor")) {
+            const current = try std.json.innerParseFromValue(Current, allocator, value, strict);
+            return .{ .id = current.id, .locator = current.locator, .kind = current.kind, .anchor = current.anchor, .size_bytes = current.size_bytes, .sha256 = current.sha256, .redacted = current.redacted, .renamed = current.renamed };
+        }
+        const legacy = try std.json.innerParseFromValue(legacy_outputs.Delivery, allocator, value, strict);
+        return .{ .id = legacy.id, .locator = legacy.locator, .kind = null, .anchor = null, .size_bytes = legacy.size_bytes, .sha256 = legacy.sha256, .redacted = legacy.redacted };
+    }
 };
 
 fn freeOutputWires(allocator: std.mem.Allocator, outputs: []OutputWire) void {
     for (outputs) |output| {
         allocator.free(@constCast(output.id));
-        allocator.free(@constCast(output.sha256));
+        if (output.sha256) |digest| allocator.free(@constCast(digest));
     }
     allocator.free(outputs);
 }
 
 fn projectOutputs(allocator: std.mem.Allocator, run: *const task_state.RunRecord) ![]OutputWire {
-    const outputs = try allocator.alloc(OutputWire, countPresent(task_state.OutputRecord, &run.outputs));
+    const outputs = try allocator.alloc(OutputWire, run.outputs.items.len);
     errdefer allocator.free(outputs);
     var count: usize = 0;
     errdefer for (outputs[0..count]) |output| {
         allocator.free(@constCast(output.id));
-        allocator.free(@constCast(output.sha256));
+        if (output.sha256) |digest| allocator.free(@constCast(digest));
     };
-    for (run.outputs) |entry| if (entry) |output| {
+    for (run.outputs.items) |output| {
         const id = try allocator.dupe(u8, &std.fmt.bytesToHex(output.id, .lower));
         errdefer allocator.free(id);
-        const digest = try allocator.dupe(u8, &std.fmt.bytesToHex(output.sha256, .lower));
+        const digest = if (output.digest) |value| try allocator.dupe(u8, &std.fmt.bytesToHex(value.sha256, .lower)) else null;
         outputs[count] = .{
             .id = id,
             .locator = if (output.redacted) "" else output.locator,
-            .size_bytes = output.size_bytes,
+            .kind = if (output.kind) |kind| @tagName(kind) else null,
+            .anchor = output.anchor,
+            .size_bytes = if (output.digest) |value| value.size_bytes else null,
             .sha256 = digest,
             .redacted = output.redacted,
+            .renamed = if (output.renamed) |renamed| (if (output.redacted or renamed.redacted) null else .{ .from = renamed.from, .run_id = renamed.run_id }) else null,
         };
         count += 1;
-    };
+    }
     return outputs;
 }
 
@@ -1077,26 +1213,80 @@ fn outputIdentity(comptime len: usize, value: []const u8) error{Invalid}![len]u8
     return bytes;
 }
 
+/// The facts every record must hold together: a kind is missing only beside
+/// bytes, and bytes are missing only for an image or a video. History from
+/// before one record per path may hold a path twice in a Run.
 fn validateOutputs(outputs: []const OutputWire) error{Invalid}!void {
-    if (outputs.len > agent.max_file_deliveries_per_run) return error.Invalid;
+    if (outputs.len > agent.max_outputs_per_run) return error.Invalid;
     for (outputs, 0..) |output, index| {
         const id = try outputIdentity(16, output.id);
-        const digest = try outputIdentity(32, output.sha256);
         if (std.mem.allEqual(u8, &id, 0)) return error.Invalid;
+        const kind = if (output.kind) |text| parseEnum(task_state.OutputKind, text) orelse return error.Invalid else null;
+        if ((output.size_bytes == null) != (output.sha256 == null)) return error.Invalid;
+        if (output.sha256) |digest| {
+            _ = try outputIdentity(32, digest);
+        } else if (kind != task_state.OutputKind.image and kind != task_state.OutputKind.video) return error.Invalid;
+        if (kind == null and output.sha256 == null) return error.Invalid;
         if (output.redacted) {
-            if (output.locator.len != 0) return error.Invalid;
+            if (output.locator.len != 0 or output.renamed != null) return error.Invalid;
         } else {
-            _ = agent.FileDeliveryReceipt.init(id, output.locator, output.size_bytes, digest) catch return error.Invalid;
+            agent.validateOutputPath(output.locator) catch return error.Invalid;
         }
-        for (outputs[0..index]) |previous|
+        if (output.renamed) |renamed| {
+            if (renamed.run_id == 0) return error.Invalid;
+            agent.validateOutputPath(renamed.from) catch return error.Invalid;
+        }
+        for (outputs[0..index]) |previous| {
             if (std.mem.eql(u8, previous.id, output.id)) return error.Invalid;
+        }
     }
 }
 
-fn validateUpdatedOutputIds(ids: []const [32]u8) error{Invalid}!void {
-    for (ids) |id| {
-        const bytes = try outputIdentity(16, &id);
+/// A job of the gateway's whose file the Run was not given.
+pub const MediaJobWire = struct {
+    kind: []const u8,
+    id: []const u8,
+    submitted_at_unix_ms: u64,
+    lost: bool,
+
+    fn toRecord(self: MediaJobWire) error{Invalid}!task_state.MediaJob {
+        return .{
+            .kind = parseEnum(agent.MediaJobKind, self.kind) orelse return error.Invalid,
+            .id = agent.MediaJobId.init(self.id) catch return error.Invalid,
+            .submitted_at_unix_ms = self.submitted_at_unix_ms,
+            .lost = self.lost,
+        };
+    }
+};
+
+fn projectMediaJobs(allocator: std.mem.Allocator, run: *const task_state.RunRecord) std.mem.Allocator.Error![]const MediaJobWire {
+    const jobs = try allocator.alloc(MediaJobWire, run.media_jobs.items.len);
+    for (jobs, run.media_jobs.items) |*saved, *job| saved.* = .{
+        .kind = @tagName(job.kind),
+        .id = job.id.view(),
+        .submitted_at_unix_ms = job.submitted_at_unix_ms,
+        .lost = job.lost,
+    };
+    return jobs;
+}
+
+fn validateMediaJobs(jobs: []const MediaJobWire) error{Invalid}!void {
+    if (jobs.len > agent.max_outputs_per_run) return error.Invalid;
+    for (jobs, 0..) |job, index| {
+        _ = try job.toRecord();
+        for (jobs[0..index]) |earlier| if (std.mem.eql(u8, earlier.id, job.id)) return error.Invalid;
+    }
+}
+
+pub const UpdatedOutput = task_state.UpdatedOutput;
+pub const RunCopy = shared_session.RunCopy;
+
+fn validateUpdatedOutputs(outputs: []const UpdatedOutput) error{Invalid}!void {
+    for (outputs) |output| {
+        const bytes = try outputIdentity(16, &output.id);
         if (std.mem.allEqual(u8, &bytes, 0)) return error.Invalid;
+        if (output.content) |content| _ = try outputIdentity(32, &content.sha256);
+        if ((output.content == null) != (outputs[0].content == null)) return error.Invalid;
     }
 }
 
@@ -1165,6 +1355,15 @@ pub const InputFailureReason = enum {
             .combined_input_too_large,
             .checkpoint_failed,
             .schedule_failed,
+            // The queued message waited behind a Run of this process.
+            .previous_run_ended,
+            .continue_unavailable,
+            // The shared conversation is looked at again after a restart.
+            .conversation_moved_on,
+            .edit_continued_elsewhere,
+            .shared_conversation_unavailable,
+            .model_not_changed,
+            .edit_model_not_changed,
             => null,
             inline else => |tag| @field(InputFailureReason, @tagName(tag)),
         };
@@ -1200,6 +1399,14 @@ pub const AdditionalInputWire = struct {
     state: []const u8,
     transferred_to_run_id: ?u64 = null,
     submission: ?SubmissionWire = null,
+    quotes: ?[]const QuoteWire = null,
+};
+
+/// A passage a message quotes. A message without any has no `quotes`, which
+/// is also how every message written before they existed reads.
+pub const QuoteWire = struct {
+    source: []const u8,
+    text: []const u8,
 };
 
 pub const RunInputWire = struct {
@@ -1212,6 +1419,9 @@ pub const RunInputWire = struct {
     argument_values: ?[][]const u8,
     attachments: ?[]AttachmentWire = null,
     redacted: bool,
+    quotes: ?[]const QuoteWire = null,
+    /// Only of a goal's round: the Run of the message that set the goal.
+    goal_run_id: ?u64 = null,
 };
 
 pub const AttachmentWire = struct {
@@ -1254,6 +1464,7 @@ pub const ToolWire = struct {
     id: []const u8,
     order: u64,
     name: []const u8,
+    mcp_tool_name: ?[]const u8 = null,
     input: []const u8,
     progress: []const u8,
     content: []const u8,
@@ -1369,6 +1580,9 @@ pub const UiRecordWire = struct {
     detail_truncated: bool,
     redacted: bool,
     agent_request_id: []const u8 = "",
+    /// The order of the call it asked about, once that call was reported.
+    /// Null in every record written before migration 40.
+    tool_order: ?u64 = null,
     permission: ?PermissionSummaryWire = null,
     answered_by: ?[]const u8 = null,
     review_reason: ?[]const u8 = null,
@@ -1444,13 +1658,14 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
     for (tasks) |task| {
         for (task.runs) |run| {
             freeOutputWires(allocator, run.outputs);
-            if (run.input.argument_values) |values| allocator.free(values);
-            if (run.input.attachments) |items| allocator.free(items);
+            freeInputWire(allocator, run.input);
             for (run.tools) |tool|
                 if (tool.file_refs) |references| allocator.free(references);
-            allocator.free(run.additional_inputs);
+            freeAdditionalWires(allocator, run.additional_inputs);
             allocator.free(run.thinking);
             allocator.free(run.tools);
+            allocator.free(run.unfinished_tools);
+            allocator.free(run.media_jobs);
             if (run.file_changes) |changes| {
                 for (changes) |change| if (change.artifact) |artifact|
                     allocator.free(@constCast(artifact.digest));
@@ -1465,6 +1680,8 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
         allocator.free(task.permission_grants);
         if (task.checkpoint) |checkpoint|
             allocator.free(@constCast(checkpoint.blob.digest));
+        allocator.free(task.foreign_segments);
+        if (task.shared) |shared| if (shared.own) |own| if (own.tail_digest) |digest| allocator.free(digest);
     }
 }
 
@@ -1504,13 +1721,14 @@ pub fn projectTask(
     var run_index: usize = 0;
     errdefer for (runs[0..run_index]) |run| {
         freeOutputWires(allocator, run.outputs);
-        if (run.input.argument_values) |values| allocator.free(values);
-        if (run.input.attachments) |items| allocator.free(items);
+        freeInputWire(allocator, run.input);
         for (run.tools) |tool|
             if (tool.file_refs) |references| allocator.free(references);
-        allocator.free(run.additional_inputs);
+        freeAdditionalWires(allocator, run.additional_inputs);
         allocator.free(run.thinking);
         allocator.free(run.tools);
+        allocator.free(run.unfinished_tools);
+        allocator.free(run.media_jobs);
         if (run.file_changes) |changes| {
             for (changes) |change| if (change.artifact) |artifact|
                 allocator.free(@constCast(artifact.digest));
@@ -1592,6 +1810,7 @@ pub fn projectTask(
             .detail_truncated = record.detail_truncated,
             .redacted = record.redacted,
             .agent_request_id = record.agent_request_id[0..record.agent_request_id_len],
+            .tool_order = record.tool_order,
             .permission = if (record.permission) |*permission|
                 permissionSummaryWire(permission)
             else
@@ -1601,14 +1820,14 @@ pub fn projectTask(
 
     var submission_count: usize = 0;
     for (task.input_submissions.items) |record| {
-        if (!task_state.submissionHasExecution(task, record.submission.operationId())) submission_count += 1;
+        if (submissionKept(task, &record)) submission_count += 1;
     }
     const submissions = try allocator.alloc(InputSubmissionWire, submission_count);
     errdefer allocator.free(submissions);
     var submission_index: usize = 0;
     errdefer for (submissions[0..submission_index]) |record| freeInputWire(allocator, record.input);
     for (task.input_submissions.items) |*record| {
-        if (task_state.submissionHasExecution(task, record.submission.operationId())) continue;
+        if (!submissionKept(task, record)) continue;
         submissions[submission_index] = .{
             .submission = submissionWire(&record.submission),
             .input = try projectInput(allocator, record.input),
@@ -1639,7 +1858,20 @@ pub fn projectTask(
         .request_id = grant.request_id,
     };
 
+    const segments = try allocator.alloc(ForeignSegmentWire, task.durable.foreign_segments.items.len);
+    errdefer allocator.free(segments);
+    for (segments, task.durable.foreign_segments.items) |*target, segment| target.* = .{
+        .after_run_id = segment.after_run_id,
+        .first_message = segment.first_message,
+        .last_message = segment.last_message,
+        .kind = @tagName(segment.kind),
+    };
+    const shared = try projectShared(allocator, &task.durable.shared);
+
     return .{
+        .share_state = @tagName(task.durable.shared),
+        .shared = shared,
+        .foreign_segments = segments,
         .id = task.durable.id,
         .presentation_format = 1,
         .next_presentation_order = task.durable.next_presentation_order,
@@ -1653,6 +1885,7 @@ pub fn projectTask(
         .workspace_root = task.durable.workspace_root,
         .title = task.durable.title,
         .title_redacted = task.durable.title_redacted,
+        .title_by_user = task.durable.title_by_user,
         .archived = task.durable.archived,
         .pinned = task.durable.pinned,
         .permission_profile = @tagName(task.durable.permission_profile),
@@ -1665,6 +1898,7 @@ pub fn projectTask(
             .model_id = intent.model_id,
             .revision = intent.revision,
         } else null,
+        .reasoning_effort = if (task.durable.reasoning_effort) |kept| @tagName(kept) else null,
         .binding = .{
             .epoch = task.durable.binding_epoch,
             .execution_generation = task.durable.execution_generation,
@@ -1695,6 +1929,8 @@ pub fn projectTask(
                 .last_run_id = value.session.last_run_id,
                 .last_compact_id = value.session.last_compact_id,
                 .model = value.session.model,
+                .message_count = value.session.message_count,
+                .told = if (value.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
             },
             .anchor = .{
                 .terminal = .{
@@ -1703,10 +1939,94 @@ pub fn projectTask(
                 },
                 .binding_epoch = value.anchor.binding_epoch,
             },
+            .context = if (value.context) |context| .{
+                .source_id = context.source_id,
+                .used_tokens = context.used_tokens,
+                .window_tokens = context.window_tokens,
+            } else null,
         } else null,
         .checkpoint_anchor = @tagName(checkpoint_anchor),
         .checkpoint_attempt = @tagName(checkpoint_attempt),
     };
+}
+
+/// Borrows everything but the digest, which the caller frees with the Task.
+fn projectShared(allocator: std.mem.Allocator, state: *const shared_session.State) std.mem.Allocator.Error!?SharedSessionWire {
+    const binding = state.bindingConst() orelse return null;
+    return .{
+        .session_id = &binding.session_id,
+        .origin = @tagName(binding.origin),
+        .root = binding.root,
+        .published = binding.published,
+        .deleting = binding.deleting,
+        .synced = if (binding.synced) |synced| .{ .title = synced.title, .archived = synced.archived } else null,
+        .own = if (binding.own) |own| .{
+            .content_id = own.content_id,
+            .count = own.count,
+            .tail_digest = if (own.tail_digest) |digest| try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) else null,
+        } else null,
+    };
+}
+
+/// The binding `wire` holds, the caller's. `Invalid` when it is not one.
+fn sharedFromWire(allocator: std.mem.Allocator, wire: TaskWire) error{ OutOfMemory, Invalid }!shared_session.State {
+    const kind = parseEnum(std.meta.Tag(shared_session.State), wire.share_state) orelse return error.Invalid;
+    const saved = wire.shared orelse return switch (kind) {
+        .none => .none,
+        .detached_copy => .detached_copy,
+        .shared => error.Invalid,
+    };
+    if (kind != .shared or saved.root.len == 0 or saved.root.len > max_shared_root_bytes) return error.Invalid;
+    var binding: shared_session.Binding = try .init(
+        allocator,
+        shared_session.parseSessionId(saved.session_id) orelse return error.Invalid,
+        parseEnum(shared_session.Origin, saved.origin) orelse return error.Invalid,
+        saved.root,
+    );
+    errdefer binding.deinit(allocator);
+    binding.published = saved.published;
+    binding.deleting = saved.deleting;
+    if (saved.synced) |synced| try binding.setSynced(allocator, synced.title, synced.archived);
+    if (saved.own) |own| {
+        if (!shared_session.validContentId(own.content_id)) return error.Invalid;
+        const digest: ?[32]u8 = if (own.tail_digest) |text| digest: {
+            var bytes: [32]u8 = undefined;
+            if (text.len != 64) return error.Invalid;
+            _ = std.fmt.hexToBytes(&bytes, text) catch return error.Invalid;
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(bytes, .lower), text)) return error.Invalid;
+            break :digest bytes;
+        } else null;
+        try binding.setOwn(allocator, own.content_id, own.count, digest);
+    }
+    return .{ .shared = binding };
+}
+
+/// The longest directory the execution process can be given.
+const max_shared_root_bytes = 4096;
+
+fn segmentsFromWire(allocator: std.mem.Allocator, wire: []const ForeignSegmentWire) error{ OutOfMemory, Invalid }!std.ArrayList(shared_session.Segment) {
+    if (wire.len > shared_session.max_segments) return error.Invalid;
+    var segments: std.ArrayList(shared_session.Segment) = .empty;
+    errdefer segments.deinit(allocator);
+    try segments.ensureTotalCapacityPrecise(allocator, wire.len);
+    for (wire) |saved| {
+        const segment: shared_session.Segment = .{
+            .after_run_id = saved.after_run_id,
+            .first_message = saved.first_message,
+            .last_message = saved.last_message,
+            .kind = parseEnum(shared_session.SegmentKind, saved.kind) orelse return error.Invalid,
+        };
+        if (!segment.valid(segments.getLastOrNull())) return error.Invalid;
+        segments.appendAssumeCapacity(segment);
+    }
+    return segments;
+}
+
+/// Whether history keeps this submission: not once a Run took it, and never
+/// a retry or a goal's round, which holds nothing the user wrote and would come
+/// back as an empty message. The turn a retry was for offers it again.
+fn submissionKept(task: *const task_state.Task, record: *const task_state.InputSubmission) bool {
+    return record.input.isMessage() and !task_state.submissionHasExecution(task, record.submission.operationId());
 }
 
 fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord) std.mem.Allocator.Error!RunInputWire {
@@ -1714,7 +2034,31 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
     errdefer if (argument_values) |values| allocator.free(values);
     var attachments: ?[]AttachmentWire = null;
     errdefer if (attachments) |items| allocator.free(items);
-    return switch (record) {
+    const quotes = try projectQuotes(allocator, record.quoted());
+    errdefer if (quotes) |items| allocator.free(items);
+    var wire: RunInputWire = switch (record) {
+        .retry => .{
+            .kind = "retry",
+            .text = null,
+            .skill_id = null,
+            .catalog_revision = null,
+            .invocation_name = null,
+            .display_name = null,
+            .argument_values = null,
+            .attachments = null,
+            .redacted = false,
+        },
+        .goal => |goal| .{
+            .kind = "goal",
+            .text = null,
+            .skill_id = null,
+            .catalog_revision = null,
+            .invocation_name = null,
+            .display_name = null,
+            .argument_values = null,
+            .redacted = false,
+            .goal_run_id = goal.run_id,
+        },
         .text => |text| .{
             .kind = "text",
             .text = text.value,
@@ -1777,11 +2121,59 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
             };
         },
     };
+    wire.quotes = quotes;
+    return wire;
+}
+
+/// Borrows the texts from the record, which outlives the projection.
+fn projectQuotes(allocator: std.mem.Allocator, records: []const task_state.quote.Record) std.mem.Allocator.Error!?[]const QuoteWire {
+    if (records.len == 0) return null;
+    const items = try allocator.alloc(QuoteWire, records.len);
+    for (items, records) |*target, record| target.* = .{ .source = @tagName(record.source), .text = record.text };
+    return items;
+}
+
+fn restoreQuotes(projection: RestoreProjection, wire: ?[]const QuoteWire) RestoreError![]task_state.quote.Record {
+    const items = wire orelse return &.{};
+    const records = try projection.allocator.alloc(task_state.quote.Record, items.len);
+    errdefer projection.allocator.free(records);
+    var initialized: usize = 0;
+    errdefer for (records[0..initialized]) |record| projection.free(record.text);
+    for (items, records) |item, *record| {
+        record.* = .{
+            .source = parseEnum(task_state.quote.Source, item.source) orelse return error.TaskStoreCorrupt,
+            .text = try projection.copy(item.text, projection.limits.max_user_message_bytes),
+        };
+        initialized += 1;
+    }
+    return records;
+}
+
+fn freeRestoredQuotes(projection: RestoreProjection, records: []const task_state.quote.Record) void {
+    for (records) |record| projection.free(record.text);
+    projection.allocator.free(records);
+}
+
+/// Messages merged into one Run keep all their quotes, so a Run's input may
+/// hold more than one message may.
+fn validateQuotes(wire: ?[]const QuoteWire, messages: usize, limits: Limits) !void {
+    const items = wire orelse return;
+    if (items.len == 0 or items.len > messages * task_state.quote.max_per_message) return error.Invalid;
+    for (items) |item| {
+        if (parseEnum(task_state.quote.Source, item.source) == null or
+            !validText(item.text, limits.max_user_message_bytes, false)) return error.Invalid;
+    }
 }
 
 fn freeInputWire(allocator: std.mem.Allocator, input: RunInputWire) void {
+    if (input.quotes) |items| allocator.free(items);
     if (input.argument_values) |values| allocator.free(values);
     if (input.attachments) |items| allocator.free(items);
+}
+
+fn freeAdditionalWires(allocator: std.mem.Allocator, wires: []const AdditionalInputWire) void {
+    for (wires) |record| if (record.quotes) |items| allocator.free(items);
+    allocator.free(wires);
 }
 
 fn submissionWire(record: *const task_state.Submission) SubmissionWire {
@@ -1809,6 +2201,7 @@ fn projectRun(
     const additional_inputs = try allocator.alloc(AdditionalInputWire, additional_count);
     errdefer allocator.free(additional_inputs);
     var additional_index: usize = 0;
+    errdefer for (additional_inputs[0..additional_index]) |item| if (item.quotes) |items| allocator.free(items);
     for (run.additional_inputs) |*entry| if (entry.*) |*record| {
         additional_inputs[additional_index] = .{
             .id = record.id,
@@ -1822,6 +2215,7 @@ fn projectRun(
             .state = @tagName(record.state),
             .transferred_to_run_id = record.transferred_to_run_id,
             .submission = if (record.submission) |*value| submissionWire(value) else null,
+            .quotes = try projectQuotes(allocator, record.quotes),
         };
         additional_index += 1;
     };
@@ -1836,65 +2230,26 @@ fn projectRun(
         .elapsed_ms = block.elapsed_ms,
         .bytes = block.bytes,
     };
-    const tool_count = countPresent(task_state.ToolView, run.tools);
+    const tool_count = countPresent(task_state.ToolView, run.tools) + run.unfinished_tools.len;
     const tools = try allocator.alloc(ToolWire, tool_count);
     errdefer allocator.free(tools);
     var tool_index: usize = 0;
     errdefer for (tools[0..tool_index]) |tool|
         if (tool.file_refs) |references| allocator.free(references);
-    for (run.tools) |entry| {
-        const tool = entry orelse continue;
-        const file_ref_count = if (tool.file_refs) |references|
-            countPresent(task_state.FileReferenceView, references)
-        else
-            0;
-        const file_refs = if (file_ref_count != 0)
-            try allocator.alloc(FileReferenceWire, file_ref_count)
-        else
-            null;
-        errdefer if (file_refs) |references| allocator.free(references);
-        if (file_refs) |references| {
-            var file_ref_index: usize = 0;
-            for (tool.file_refs.?) |reference_entry| {
-                const reference = reference_entry orelse continue;
-                references[file_ref_index] = .{
-                    .generated_image = reference.generated_image,
-                    .generated_video = if (reference.generated_video) true else null,
-                    .presentation_state = if (reference.presentation_anchor != null) "anchored" else "legacy",
-                    .presentation_anchor = reference.presentation_anchor,
-                    .id = reference.id,
-                    .title = reference.title,
-                    .display_path = reference.display_path,
-                    .kind = reference.kind,
-                    .locator_kind = @tagName(reference.locator_kind),
-                    .locator = reference.locator,
-                    .range = if (reference.range) |range| .{
-                        .start = .{ .line = range.start.line, .column = range.start.column },
-                        .end = .{ .line = range.end.line, .column = range.end.column },
-                    } else null,
-                };
-                file_ref_index += 1;
-            }
-        }
-        tools[tool_index] = .{
-            .id = tool.id,
-            .order = tool.order,
-            .after_output_count = tool.after_output_count,
-            .name = tool.name,
-            .input = tool.input,
-            .progress = tool.progress,
-            .content = tool.content,
-            .state = @tagName(tool.state),
-            .is_error = tool.is_error,
-            .elapsed_ms = tool.elapsed_ms,
-            .input_truncated = tool.input_truncated,
-            .progress_truncated = tool.progress_truncated,
-            .content_truncated = tool.content_truncated,
-            .redacted = tool.redacted,
-            .file_refs = file_refs,
-        };
+    for (run.tools) |*entry| if (entry.*) |*tool| {
+        tools[tool_index] = try projectTool(allocator, tool);
+        tool_index += 1;
+    };
+    for (run.unfinished_tools) |*tool| {
+        tools[tool_index] = try projectTool(allocator, tool);
         tool_index += 1;
     }
+    // Back to where each was read from among the others.
+    if (run.unfinished_tools.len != 0) std.mem.sort(ToolWire, tools, {}, struct {
+        fn before(_: void, a: ToolWire, b: ToolWire) bool {
+            return a.order < b.order;
+        }
+    }.before);
 
     const file_changes = if (run.file_change_observation != null) blk: {
         const count = countPresent(task_state.FileChangeView, run.file_changes);
@@ -1953,11 +2308,26 @@ fn projectRun(
             value
     else
         null;
+    const media_jobs = try projectMediaJobs(allocator, run);
+    errdefer allocator.free(media_jobs);
+    // Allocated last: nothing after it can fail and leave it behind.
+    const unfinished_tools = try allocator.alloc(UnfinishedToolName, run.unfinished_tool_names.len);
+    for (unfinished_tools, run.unfinished_tool_names) |*saved, name| saved.* = .{ .value = name };
     return .{
         .id = run.id,
         .coverage = @tagName(run.coverage),
         .conversation_position = run.conversation_position,
         .superseded_by_run_id = run.superseded_by_run_id,
+        .recovery_source_run_id = run.recovery_source_run_id,
+        .execution_loss = if (task_state.executionLoss(run)) |cause| @tagName(cause) else null,
+        .shared_copy = @tagName(run.shared_copy),
+        .core_received_input = switch (run.core_handoff.load(.acquire)) {
+            .handed => true,
+            .not_handed => false,
+            .unknown => null,
+        },
+        .context_compacted = run.context_compacted,
+        .unfinished_tools = unfinished_tools,
         .generation = run.generation,
         .execution_generation = run.execution_generation,
         .execution_protocol = @tagName(run.execution_protocol),
@@ -1990,7 +2360,8 @@ fn projectRun(
             null,
         .file_changes = file_changes,
         .outputs = outputs,
-        .updated_output_ids = run.updated_output_ids,
+        .updated_outputs = run.updated_outputs,
+        .media_jobs = media_jobs,
         .diagnostic = if (terminal_payload) |payload|
             run.terminal_diagnostic[0..payload.diagnostic_len]
         else
@@ -2001,6 +2372,54 @@ fn projectRun(
         .environment_fault = if (terminal_payload) |payload| if (payload.environment_fault) |*value| EnvironmentFaultWire.fromRecord(value) else null else null,
         .event_projection_failure = if (run.event_projection_failure) |failure| @tagName(failure) else null,
         .next_activity_order = run.next_activity_order,
+    };
+}
+
+fn projectTool(allocator: std.mem.Allocator, tool: *const task_state.ToolView) std.mem.Allocator.Error!ToolWire {
+    const file_ref_count = if (tool.file_refs) |references|
+        countPresent(task_state.FileReferenceView, references)
+    else
+        0;
+    const file_refs = if (file_ref_count != 0)
+        try allocator.alloc(FileReferenceWire, file_ref_count)
+    else
+        null;
+    if (file_refs) |references| {
+        var file_ref_index: usize = 0;
+        for (tool.file_refs.?) |reference_entry| {
+            const reference = reference_entry orelse continue;
+            references[file_ref_index] = .{
+                .id = reference.id,
+                .title = reference.title,
+                .display_path = reference.display_path,
+                .kind = reference.kind,
+                .locator_kind = @tagName(reference.locator_kind),
+                .locator = reference.locator,
+                .range = if (reference.range) |range| .{
+                    .start = .{ .line = range.start.line, .column = range.start.column },
+                    .end = .{ .line = range.end.line, .column = range.end.column },
+                } else null,
+            };
+            file_ref_index += 1;
+        }
+    }
+    return .{
+        .id = tool.id,
+        .order = tool.order,
+        .after_output_count = tool.after_output_count,
+        .name = tool.name,
+        .mcp_tool_name = tool.mcp_tool_name,
+        .input = tool.input,
+        .progress = tool.progress,
+        .content = tool.content,
+        .state = @tagName(tool.state),
+        .is_error = tool.is_error,
+        .elapsed_ms = tool.elapsed_ms,
+        .input_truncated = tool.input_truncated,
+        .progress_truncated = tool.progress_truncated,
+        .content_truncated = tool.content_truncated,
+        .redacted = tool.redacted,
+        .file_refs = file_refs,
     };
 }
 
@@ -2052,7 +2471,6 @@ pub const RestoreProjection = struct {
         value: []const u8,
         max: usize,
     ) ProjectionError![]u8,
-    copy_receipt_fn: *const fn (*anyopaque, []const u8, usize) ProjectionError![]u8,
     alloc_fn: *const fn (
         context: *anyopaque,
         capacity: usize,
@@ -2072,20 +2490,8 @@ pub const RestoreProjection = struct {
     reserve_bytes_fn: *const fn (*anyopaque, usize) error{ProjectionCapacity}!void,
     release_bytes_fn: *const fn (*anyopaque, usize) void,
 
-    fn copy(self: RestoreProjection, value: []const u8, max: usize) ProjectionError![]u8 {
+    pub fn copy(self: RestoreProjection, value: []const u8, max: usize) ProjectionError![]u8 {
         return self.copy_fn(self.context, value, max);
-    }
-
-    fn copyReceipt(self: RestoreProjection, value: []const u8, max: usize) ProjectionError![]u8 {
-        return self.copy_receipt_fn(self.context, value, max);
-    }
-
-    fn copyReference(self: RestoreProjection, receipt: bool, value: []const u8, max: usize) ProjectionError![]u8 {
-        return if (receipt) self.copyReceipt(value, max) else self.copy(value, max);
-    }
-
-    fn freeReference(self: RestoreProjection, receipt: bool, value: []u8) void {
-        if (receipt) self.allocator.free(value) else self.free(value);
     }
 
     fn alloc(self: RestoreProjection, capacity: usize) ProjectionError![]u8 {
@@ -2101,7 +2507,7 @@ pub const RestoreProjection = struct {
         return self.append_text_fn(self.context, target, suffix, max);
     }
 
-    fn free(self: RestoreProjection, value: []u8) void {
+    pub fn free(self: RestoreProjection, value: []u8) void {
         self.free_fn(self.context, value);
     }
 
@@ -2122,7 +2528,6 @@ pub fn validateRestorableTask(allocator: std.mem.Allocator, value: TaskWire, lim
         .allocator = restore.allocator,
         .limits = limits,
         .copy_fn = Restore.copy,
-        .copy_receipt_fn = Restore.copy,
         .alloc_fn = Restore.alloc,
         .append_text_fn = Restore.append,
         .free_fn = Restore.free,
@@ -2199,7 +2604,8 @@ pub fn restoreTask(
     projection: RestoreProjection,
     wire: TaskWire,
 ) RestoreError!task_state.Task {
-    validatePresentation(wire, projection.limits) catch return error.TaskStoreCorrupt;
+    validatePresentation(projection.allocator, wire, projection.limits) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.TaskStoreCorrupt;
     const checkpoint_anchor = parseEnum(task_state.CheckpointAnchor, wire.checkpoint_anchor) orelse
         return error.TaskStoreCorrupt;
     const checkpoint_attempt = parseEnum(task_state.CheckpointAttempt, wire.checkpoint_attempt) orelse
@@ -2260,6 +2666,10 @@ pub fn restoreTask(
     else
         null;
     errdefer if (model_intent) |*intent| intent.deinit(projection.allocator);
+    const reasoning_effort: ?task_state.KeptReasoningEffort = if (wire.reasoning_effort) |name|
+        std.meta.stringToEnum(task_state.KeptReasoningEffort, name) orelse return error.TaskStoreCorrupt
+    else
+        null;
     const handoff = if (wire.handoff) |link| try link.clone(projection.allocator) else null;
     errdefer if (handoff) |link| link.deinit(projection.allocator);
     const workspace_root = try projection.copy(
@@ -2282,7 +2692,7 @@ pub fn restoreTask(
         deinitRestoredRun(projection, run);
     };
     for (wire.runs, 0..) |run, index| {
-        runs[index] = try restoreRun(projection, run);
+        runs[index] = try restoreRun(projection, wire.id, run);
         restored_runs += 1;
     }
     const completion_seen_run_id = wire.completion_seen_run_id orelse
@@ -2350,6 +2760,17 @@ pub fn restoreTask(
         grants.items.appendAssumeCapacity(grant);
         grants.next_id = @max(grants.next_id, grant.id + 1);
     }
+    var shared = sharedFromWire(projection.allocator, wire) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Invalid => error.TaskStoreCorrupt,
+    };
+    errdefer shared.deinit(projection.allocator);
+    const resumes_deletion = if (shared.bindingConst()) |binding| binding.deleting else false;
+    var segments = segmentsFromWire(projection.allocator, wire.foreign_segments) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Invalid => error.TaskStoreCorrupt,
+    };
+    errdefer segments.deinit(projection.allocator);
     return .{
         .durable = .{
             .id = wire.id,
@@ -2365,6 +2786,7 @@ pub fn restoreTask(
             .approval_revision = wire.approval_revision,
             .last_live_profile_run_id = wire.lastLiveProfileRunId(),
             .model_intent = model_intent,
+            .reasoning_effort = reasoning_effort,
             .binding_epoch = wire.binding.epoch,
             .project_id = wire.project_id,
             .handoff = handoff,
@@ -2374,6 +2796,7 @@ pub fn restoreTask(
             .workspace_root = workspace_root,
             .title = title,
             .title_redacted = wire.title_redacted,
+            .title_by_user = wire.title_by_user,
             .archived = wire.archived,
             .pinned = wire.pinned,
             .runs = runs,
@@ -2387,9 +2810,15 @@ pub fn restoreTask(
             .checkpoint = checkpoint,
             .checkpoint_anchor = checkpoint_anchor,
             .checkpoint_attempt = checkpoint_attempt,
+            .shared = shared,
+            .foreign_segments = segments,
         },
         .runtime = .{},
         .input_submissions = submissions,
+        // MetaWork ended between the mark and the record: the deletion goes on
+        // with the shared copy, which may be gone already.
+        .deletion = if (resumes_deletion) .deleting else .idle,
+        .shared_progress = if (resumes_deletion) .{ .deletion = .marked, .resumed = true, .title_unseen = true } else .{ .title_unseen = true, .archive_unasked = true },
     };
 }
 
@@ -2413,10 +2842,18 @@ fn restoreCheckpointRecord(
         wire.anchor.binding_epoch == 0 or
         wire.anchor.terminal.id == 0)
         return error.TaskStoreCorrupt;
+    if (wire.context) |context| if (context.source_id.len == 0 or context.window_tokens == 0)
+        return error.TaskStoreCorrupt;
     const logical_session_id = try allocator.dupe(u8, wire.session.logical_session_id);
     errdefer allocator.free(logical_session_id);
     const model = try allocator.dupe(u8, wire.session.model);
     errdefer allocator.free(model);
+    const context: ?checkpoint_record.Context = if (wire.context) |value| .{
+        .source_id = try allocator.dupe(u8, value.source_id),
+        .used_tokens = value.used_tokens,
+        .window_tokens = value.window_tokens,
+    } else null;
+    errdefer if (context) |value| allocator.free(value.source_id);
     const terminal: checkpoint_record.Terminal = if (std.mem.eql(
         u8,
         wire.anchor.terminal.kind,
@@ -2441,15 +2878,18 @@ fn restoreCheckpointRecord(
             .last_run_id = wire.session.last_run_id,
             .last_compact_id = wire.session.last_compact_id,
             .model = model,
+            .message_count = wire.session.message_count,
+            .told = if (wire.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
         },
         .anchor = .{
             .terminal = terminal,
             .binding_epoch = wire.anchor.binding_epoch,
         },
+        .context = context,
     };
 }
 
-fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_state.RunRecord {
+fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) RestoreError!task_state.RunRecord {
     if (wire.additional_inputs.len > agent.max_submitted_inputs) return error.TaskStoreCorrupt;
     const additional = try projection.allocator.alloc(?task_state.AdditionalInput, wire.additional_inputs.len);
     errdefer projection.allocator.free(additional);
@@ -2457,6 +2897,7 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
     var restored_additional: usize = 0;
     errdefer for (additional[0..restored_additional]) |entry| {
         projection.free(entry.?.text);
+        freeRestoredQuotes(projection, entry.?.quotes);
         projection.release_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
     };
     for (wire.additional_inputs, 0..) |record, index| {
@@ -2464,11 +2905,16 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         const input_state = parseEnum(task_state.AdditionalInputState, record.state) orelse return error.TaskStoreCorrupt;
         try projection.reserve_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
         errdefer projection.release_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
+        const text = try projection.copy(record.text, projection.limits.max_user_message_bytes);
+        errdefer projection.free(text);
+        const quotes = try restoreQuotes(projection, record.quotes);
+        errdefer freeRestoredQuotes(projection, quotes);
         var message: task_state.AdditionalInput = .{
             .id = record.id,
             .after_output_count = record.after_output_count,
             .operation_id_len = @intCast(record.operation_id.len),
-            .text = try projection.copy(record.text, projection.limits.max_user_message_bytes),
+            .text = text,
+            .quotes = quotes,
             .redacted = record.redacted,
             .sequence = record.sequence,
             .adopted_turn = record.adopted_turn,
@@ -2528,13 +2974,31 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
     const diagnostic = try projection.alloc(wire.diagnostic.len);
     errdefer projection.free(diagnostic);
     @memcpy(diagnostic[0..wire.diagnostic.len], wire.diagnostic);
-    var completed_tools: usize = 0;
-    for (wire.tools) |tool| {
-        if (!std.mem.eql(u8, tool.state, "running")) completed_tools += 1;
+    if (wire.unfinished_tools.len > task_state.max_unfinished_tool_names) return error.TaskStoreCorrupt;
+    const unfinished_tool_names = try projection.allocator.alloc([]u8, wire.unfinished_tools.len);
+    var restored_names: usize = 0;
+    errdefer {
+        for (unfinished_tool_names[0..restored_names]) |name| projection.free(name);
+        projection.allocator.free(unfinished_tool_names);
+    }
+    for (wire.unfinished_tools) |name| {
+        if (name.value.len == 0) return error.TaskStoreCorrupt;
+        unfinished_tool_names[restored_names] = try projection.copy(name.value, projection.limits.max_tool_field_bytes);
+        restored_names += 1;
+    }
+    // A tool that never reported a result is no longer running, and nothing
+    // shows it; its record stays apart for a recovery note (#720).
+    var unfinished_count: usize = 0;
+    for (wire.tools) |tool| unfinished_count += @intFromBool(std.mem.eql(u8, tool.state, "running"));
+    const unfinished_tools = try projection.allocator.alloc(task_state.ToolView, unfinished_count);
+    var restored_unfinished: usize = 0;
+    errdefer {
+        for (unfinished_tools[0..restored_unfinished]) |*tool| deinitRestoredTool(projection, tool);
+        projection.allocator.free(unfinished_tools);
     }
     const tools = try projection.allocator.alloc(
         ?task_state.ToolView,
-        completed_tools,
+        wire.tools.len - unfinished_count,
     );
     errdefer projection.allocator.free(tools);
     @memset(tools, null);
@@ -2544,9 +3008,13 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         deinitRestoredTool(projection, tool);
     };
     for (wire.tools) |tool| {
-        if (std.mem.eql(u8, tool.state, "running")) continue;
-        tools[restored_tools] = try restoreTool(projection, tool);
-        restored_tools += 1;
+        if (std.mem.eql(u8, tool.state, "running")) {
+            unfinished_tools[restored_unfinished] = try restoreTool(projection, tool);
+            restored_unfinished += 1;
+        } else {
+            tools[restored_tools] = try restoreTool(projection, tool);
+            restored_tools += 1;
+        }
     }
     const file_change_count = if (wire.file_changes) |changes| changes.len else 0;
     if (file_change_count > projection.limits.max_file_changes_per_run) return error.TaskStoreCorrupt;
@@ -2573,22 +3041,15 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
             restored_file_changes += 1;
         }
     }
-    validateOutputs(wire.outputs) catch return error.TaskStoreCorrupt;
-    validateUpdatedOutputIds(wire.updated_output_ids) catch return error.TaskStoreCorrupt;
-    const updated_output_ids = try projection.allocator.dupe([32]u8, wire.updated_output_ids);
-    errdefer projection.allocator.free(updated_output_ids);
-    var outputs: [agent.max_file_deliveries_per_run]?task_state.OutputRecord = @splat(null);
-    errdefer for (outputs) |entry| if (entry) |output| projection.allocator.free(output.locator);
-    for (wire.outputs, 0..) |output, index| {
-        const locator = try projection.copyReceipt(output.locator, agent.FileDeliveryReceipt.max_path_bytes);
-        outputs[index] = .{
-            .id = outputIdentity(16, output.id) catch unreachable,
-            .locator = locator,
-            .size_bytes = output.size_bytes,
-            .sha256 = outputIdentity(32, output.sha256) catch unreachable,
-            .redacted = output.redacted or !std.mem.eql(u8, locator, output.locator),
-        };
-    }
+    validateUpdatedOutputs(wire.updated_outputs) catch return error.TaskStoreCorrupt;
+    const updated_outputs = try projection.allocator.dupe(UpdatedOutput, wire.updated_outputs);
+    errdefer projection.allocator.free(updated_outputs);
+    validateMediaJobs(wire.media_jobs) catch return error.TaskStoreCorrupt;
+    var media_jobs: std.ArrayList(task_state.MediaJob) = try .initCapacity(projection.allocator, wire.media_jobs.len);
+    errdefer media_jobs.deinit(projection.allocator);
+    for (wire.media_jobs) |job| media_jobs.appendAssumeCapacity(job.toRecord() catch return error.TaskStoreCorrupt);
+    var outputs = try restoreOutputs(projection, task_id, wire);
+    errdefer deinitRestoredOutputs(projection, &outputs);
     const model_error_storage: ?*task_state.RunModelError = if (wire.model_error) |value| saved: {
         const detail = value.toRecord() catch return error.TaskStoreCorrupt;
         const storage = try projection.allocator.create(task_state.RunModelError);
@@ -2631,11 +3092,33 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
         projection.limits.max_execution_model_bytes,
     );
     errdefer projection.free(execution_model);
+    const recovery_source_run_id = if (wire.recovery_source_run_id) |source| source: {
+        if (source == 0 or source >= wire.id) return error.TaskStoreCorrupt;
+        break :source source;
+    } else null;
+    const execution_loss: ?task_state.ExecutionLoss = if (wire.execution_loss) |value| loss: {
+        if (!task_state.executionLossBelongsTo(outcome, cause)) return error.TaskStoreCorrupt;
+        break :loss parseEnum(task_state.ExecutionLoss, value) orelse return error.TaskStoreCorrupt;
+    } else null;
+    // Only the saved fact says: no phase is read for it, and history from
+    // before it was kept stays unknown, which offers no continue.
+    const core_handoff: task_state.CoreHandoff = if (wire.core_received_input) |received|
+        if (received) .handed else .not_handed
+    else
+        .unknown;
     return .{
         .id = wire.id,
         .coverage = if (persisted_coverage == .pending) .excluded else persisted_coverage,
         .conversation_position = wire.conversation_position,
         .superseded_by_run_id = wire.superseded_by_run_id,
+        .recovery_source_run_id = recovery_source_run_id,
+        .execution_loss = execution_loss,
+        .shared_copy = parseEnum(shared_session.RunCopy, wire.shared_copy) orelse return error.TaskStoreCorrupt,
+        .core_handoff = .init(core_handoff),
+        .core_handoff_saved = true,
+        .context_compacted = wire.context_compacted,
+        .unfinished_tools = unfinished_tools,
+        .unfinished_tool_names = unfinished_tool_names,
         .generation = wire.generation,
         .execution_generation = wire.execution_generation,
         .execution_protocol = parseEnum(task_state.Protocol, wire.execution_protocol) orelse
@@ -2676,7 +3159,8 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
             null,
         .file_changes = file_changes,
         .outputs = outputs,
-        .updated_output_ids = updated_output_ids,
+        .updated_outputs = updated_outputs,
+        .media_jobs = media_jobs,
         .file_changes_known_loss = interrupted or
             (wire.file_change_observation != null and
                 std.mem.eql(u8, wire.file_change_observation.?, "incomplete")),
@@ -2746,11 +3230,16 @@ fn restoreRunInput(
     projection: RestoreProjection,
     wire: RunInputWire,
 ) RestoreError!task_state.RunInputRecord {
+    if (std.mem.eql(u8, wire.kind, "retry")) return .retry;
+    if (std.mem.eql(u8, wire.kind, "goal")) return .{ .goal = .{ .run_id = wire.goal_run_id orelse return error.TaskStoreCorrupt } };
+    const quotes = try restoreQuotes(projection, wire.quotes);
+    errdefer freeRestoredQuotes(projection, quotes);
     if (std.mem.eql(u8, wire.kind, "text")) return .{ .text = .{
         .value = try projection.copy(
             wire.text orelse return error.TaskStoreCorrupt,
             projection.limits.max_user_message_bytes,
         ),
+        .quotes = quotes,
         .redacted = wire.redacted,
     } };
     if (std.mem.eql(u8, wire.kind, "multimodal")) {
@@ -2805,6 +3294,7 @@ fn restoreRunInput(
             .text = text,
             .attachments = items,
             .skill = skill,
+            .quotes = quotes,
             .redacted = wire.redacted,
         } };
     }
@@ -2844,19 +3334,53 @@ fn restoreRunInput(
         .invocation_name = invocation_name,
         .display_name = display_name,
         .argument_values = values,
+        .quotes = quotes,
         .redacted = wire.redacted,
     } };
 }
 
+/// A Run's outputs from history, read strictly and never written back while
+/// reading. Older history's two other shapes read through `legacy_outputs`:
+/// a delivery with no kind or place reads with neither, and shows at the end
+/// of the reply; a Host generation's marked reference reads as an output.
+fn restoreOutputs(projection: RestoreProjection, task_id: u64, wire: RunWire) RestoreError!std.ArrayList(task_state.OutputRecord) {
+    validateOutputs(wire.outputs) catch return error.TaskStoreCorrupt;
+    var outputs: std.ArrayList(task_state.OutputRecord) = .empty;
+    errdefer deinitRestoredOutputs(projection, &outputs);
+    try outputs.ensureTotalCapacityPrecise(projection.allocator, wire.outputs.len);
+    for (wire.outputs) |output| {
+        const locator = try projection.copy(output.locator, agent.OutputReceipt.max_path_bytes);
+        errdefer projection.free(locator);
+        const from = if (output.renamed) |renamed| try projection.copy(renamed.from, agent.OutputReceipt.max_path_bytes) else null;
+        outputs.appendAssumeCapacity(.{
+            .id = outputIdentity(16, output.id) catch unreachable,
+            .locator = locator,
+            .kind = if (output.kind) |kind| parseEnum(task_state.OutputKind, kind).? else null,
+            .anchor = output.anchor,
+            .digest = if (output.sha256) |digest| .{ .size_bytes = output.size_bytes.?, .sha256 = outputIdentity(32, digest) catch unreachable } else null,
+            .redacted = output.redacted or !std.mem.eql(u8, locator, output.locator),
+            .renamed = if (output.renamed) |renamed| .{ .from = from.?, .run_id = renamed.run_id, .redacted = !std.mem.eql(u8, from.?, renamed.from) } else null,
+        });
+    }
+    try legacy_outputs.appendGenerated(projection, task_id, wire, &outputs);
+    return outputs;
+}
+
+fn deinitRestoredOutputs(projection: RestoreProjection, outputs: *std.ArrayList(task_state.OutputRecord)) void {
+    for (outputs.items) |output| {
+        projection.free(output.locator);
+        if (output.renamed) |renamed| projection.free(renamed.from);
+    }
+    outputs.deinit(projection.allocator);
+}
+
 fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_state.ToolView {
-    const receipt_metadata = if (wire.file_refs) |refs| generated: {
-        for (refs) |reference| if (reference.generated_image or reference.isGeneratedVideo()) break :generated true;
-        break :generated false;
-    } else false;
-    const id = try projection.copyReference(receipt_metadata, wire.id, projection.limits.max_tool_field_bytes);
-    errdefer projection.freeReference(receipt_metadata, id);
-    const name = try projection.copyReference(receipt_metadata, wire.name, projection.limits.max_tool_field_bytes);
-    errdefer projection.freeReference(receipt_metadata, name);
+    const id = try projection.copy(wire.id, projection.limits.max_tool_field_bytes);
+    errdefer projection.free(id);
+    const name = try projection.copy(wire.name, projection.limits.max_tool_field_bytes);
+    errdefer projection.free(name);
+    const mcp_tool_name = if (wire.mcp_tool_name) |value| try projection.copy(value, task_state.max_mcp_tool_name_bytes) else null;
+    errdefer if (mcp_tool_name) |value| projection.free(value);
     const input = try projection.copy(wire.input, projection.limits.max_tool_field_bytes);
     errdefer projection.free(input);
     const progress = try projection.copy(wire.progress, projection.limits.max_tool_field_bytes);
@@ -2882,6 +3406,7 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
             file_refs[index] = try restoreFileReference(projection, reference);
     }
     var redacted = wire.redacted or !std.mem.eql(u8, id, wire.id) or !std.mem.eql(u8, name, wire.name);
+    if (mcp_tool_name) |value| redacted = redacted or !std.mem.eql(u8, value, wire.mcp_tool_name.?);
     if (wire.file_refs) |refs| for (refs, 0..) |reference, index| {
         inline for (.{ "id", "title", "display_path", "kind", "locator" }) |field|
             redacted = redacted or !std.mem.eql(u8, @field(file_refs[index].?, field), @field(reference, field));
@@ -2892,6 +3417,7 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
         .order = wire.order,
         .after_output_count = wire.after_output_count,
         .name = name,
+        .mcp_tool_name = mcp_tool_name,
         .input = input,
         .progress = progress,
         .content = content,
@@ -2903,7 +3429,6 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
         .progress_truncated = wire.progress_truncated,
         .content_truncated = wire.content_truncated,
         .redacted = redacted,
-        .receipt_metadata = receipt_metadata,
     };
 }
 
@@ -2913,12 +3438,9 @@ fn restoreFileReference(
 ) RestoreError!task_state.FileReferenceView {
     const locator_kind = parseEnum(task_state.FileReferenceLocatorKind, wire.locator_kind) orelse
         return error.TaskStoreCorrupt;
-    const video = wire.isGeneratedVideo();
-    const generated = wire.generated_image or video;
+    // A Host generation's marker, read from older history, made the file an
+    // output of the Run (`restoreOutputs`); the reference itself is ordinary.
     var reference = task_state.FileReferenceView{
-        .generated_image = wire.generated_image,
-        .generated_video = video,
-        .presentation_anchor = wire.presentation_anchor,
         .id = undefined,
         .title = undefined,
         .display_path = undefined,
@@ -2930,23 +3452,15 @@ fn restoreFileReference(
             .end = .{ .line = range.end.line, .column = range.end.column },
         } else null,
     };
-    reference.id = try projection.copyReference(generated, wire.id, projection.limits.max_file_ref_field_bytes);
-    errdefer projection.freeReference(generated, reference.id);
-    reference.title = try projection.copyReference(generated, wire.title, projection.limits.max_file_ref_field_bytes);
-    errdefer projection.freeReference(generated, reference.title);
-    reference.display_path = try projection.copyReference(
-        generated,
-        wire.display_path,
-        projection.limits.max_file_ref_field_bytes,
-    );
-    errdefer projection.freeReference(generated, reference.display_path);
-    reference.kind = try projection.copyReference(generated, wire.kind, projection.limits.max_file_ref_field_bytes);
-    errdefer projection.freeReference(generated, reference.kind);
-    reference.locator = try projection.copyReference(
-        generated,
-        wire.locator,
-        projection.limits.max_file_ref_field_bytes,
-    );
+    reference.id = try projection.copy(wire.id, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.id);
+    reference.title = try projection.copy(wire.title, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.title);
+    reference.display_path = try projection.copy(wire.display_path, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.display_path);
+    reference.kind = try projection.copy(wire.kind, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.kind);
+    reference.locator = try projection.copy(wire.locator, projection.limits.max_file_ref_field_bytes);
     return reference;
 }
 
@@ -3109,15 +3623,17 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .item_count = wire.item_count,
         .detail_truncated = wire.detail_truncated,
         .redacted = wire.redacted,
+        .tool_order = wire.tool_order,
     };
     result.review_authority = wire.review_authority;
     result.grant_id = wire.grant_id;
     result.policy_basis = if (wire.policy_basis) |basis| parseEnum(task_state.UiRecord.PolicyBasis, basis).? else null;
     if (wire.answered_by) |source| {
         result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else if (std.mem.eql(u8, source, "policy")) .policy else .user;
-    } else if (result.state != .cancelled and result.state != .unanswered) {
+    } else if (result.state != .cancelled and result.state != .unanswered and result.state != .skipped_for_input) {
         // Previously supported history could only contain user answers.
-        // A cancelled or unanswered request names no one: nobody answered.
+        // A cancelled, unanswered or skipped request names no one: nobody
+        // answered.
         result.answered_by = .user;
     }
     if (wire.review) |review| {
@@ -3203,11 +3719,11 @@ fn deinitRestoredFileReference(
     projection: RestoreProjection,
     reference: *task_state.FileReferenceView,
 ) void {
-    projection.freeReference(reference.generated(), reference.id);
-    projection.freeReference(reference.generated(), reference.title);
-    projection.freeReference(reference.generated(), reference.display_path);
-    projection.freeReference(reference.generated(), reference.kind);
-    projection.freeReference(reference.generated(), reference.locator);
+    projection.free(reference.id);
+    projection.free(reference.title);
+    projection.free(reference.display_path);
+    projection.free(reference.kind);
+    projection.free(reference.locator);
     reference.* = undefined;
 }
 
@@ -3222,8 +3738,9 @@ fn deinitRestoredFileChange(
 }
 
 fn deinitRestoredTool(projection: RestoreProjection, tool: *task_state.ToolView) void {
-    projection.freeReference(tool.receipt_metadata, tool.id);
-    projection.freeReference(tool.receipt_metadata, tool.name);
+    projection.free(tool.id);
+    projection.free(tool.name);
+    if (tool.mcp_tool_name) |name| projection.free(name);
     projection.free(tool.input);
     projection.free(tool.progress);
     projection.free(tool.content);
@@ -3274,7 +3791,9 @@ fn deinitRestoredRunInput(
     projection: RestoreProjection,
     input: *task_state.RunInputRecord,
 ) void {
+    freeRestoredQuotes(projection, input.quoted());
     switch (input.*) {
+        .retry, .goal => {},
         .text => |text| projection.free(text.value),
         .multimodal => |multimodal| {
             if (multimodal.text) |text| projection.free(text);
@@ -3301,6 +3820,10 @@ fn deinitRestoredRunInput(
 
 fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) void {
     std.debug.assert(run.execution == null);
+    for (run.unfinished_tools) |*tool| deinitRestoredTool(projection, tool);
+    projection.allocator.free(run.unfinished_tools);
+    for (run.unfinished_tool_names) |name| projection.free(name);
+    projection.allocator.free(run.unfinished_tool_names);
     for (run.tools) |*entry| {
         const tool = &(entry.* orelse continue);
         deinitRestoredTool(projection, tool);
@@ -3313,12 +3836,14 @@ fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) 
         deinitRestoredFileChange(projection, change);
     }
     projection.allocator.free(run.file_changes);
-    for (run.outputs) |entry| if (entry) |output| projection.allocator.free(output.locator);
-    projection.allocator.free(run.updated_output_ids);
+    deinitRestoredOutputs(projection, &run.outputs);
+    projection.allocator.free(run.updated_outputs);
+    run.media_jobs.deinit(projection.allocator);
     projection.allocator.free(run.commentary_ends);
     deinitRestoredRunInput(projection, &run.input);
     for (run.additional_inputs) |entry| if (entry) |record| {
         projection.free(record.text);
+        freeRestoredQuotes(projection, record.quotes);
         projection.release_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
     };
     projection.allocator.free(run.additional_inputs);
@@ -3365,6 +3890,35 @@ const MetaWire = struct {
     next_task_recent_order: u64,
 };
 
+/// The history a data directory starts with: no Workspace or Task, and new
+/// Tasks in the first-install mode, written out. A history without a mode was
+/// written before the mode was kept and reads as the mode its profile implies
+/// (`recoveredDefaults`), so an upgrade keeps what it held.
+pub fn newHistory(owned_task_floor: u64) StateWire {
+    const mode = task_state.ApprovalMode.first_install;
+    return .{
+        .default_permission_profile = @tagName(mode.profile()),
+        .default_approval_mode = @tagName(mode),
+        .next_workspace_id = 1,
+        .next_workspace_recent_order = 1,
+        .next_task_id = 1,
+        .next_task_recent_order = 1,
+        .owned_task_floor = owned_task_floor,
+        .workspaces = &.{},
+        .tasks = &.{},
+    };
+}
+
+test "a new history starts new Tasks in the first-install mode" {
+    const fresh = newHistory(7);
+    try std.testing.expectEqualStrings("auto_review", fresh.default_approval_mode.?);
+    try std.testing.expectEqualStrings("approval_required", fresh.default_permission_profile);
+    try std.testing.expectEqual(@as(u64, 7), fresh.owned_task_floor);
+    const defaults = recoveredDefaults(fresh);
+    try std.testing.expectEqual(task_state.ApprovalMode.auto_review, defaults.mode);
+    try std.testing.expect(!defaults.degraded);
+}
+
 /// Preferences follow Runtime recovery policy, independently of Task facts.
 pub fn recoveredDefaults(state: StateWire) struct { mode: task_state.ApprovalMode, degraded: bool } {
     var degraded = false;
@@ -3408,15 +3962,17 @@ test "approval mode metadata only accepts JSON strings" {
     try std.testing.expectEqualStrings("auto_review", valid.value.value);
 }
 
-pub fn validateCandidate(state: *const StateWire, limits: Limits) ?ValidationFailure {
+/// What is wrong with `state`, or null. Running out of memory while checking
+/// says nothing about it.
+pub fn validateCandidate(allocator: std.mem.Allocator, state: *const StateWire, limits: Limits) std.mem.Allocator.Error!?ValidationFailure {
     for (state.tasks) |task| {
-        validateTask(task, limits) catch return .{
+        validateTask(allocator, task, limits) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{
             .scope = .task,
             .entity_id = task.id,
             .code = .invalid_task_record,
         };
     }
-    validate(state, limits) catch return .{
+    validate(allocator, state, limits) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{
         .scope = .state,
         .entity_id = 0,
         .code = .invalid_workbench_state,
@@ -3426,7 +3982,7 @@ pub fn validateCandidate(state: *const StateWire, limits: Limits) ?ValidationFai
 
 /// Diagnostic work is only needed after a rejected prepare, not twice on saves.
 pub fn diagnoseCandidate(allocator: std.mem.Allocator, state: *const StateWire, limits: Limits) ?ValidationFailure {
-    if (validateCandidate(state, limits)) |failure| return failure;
+    if (validateCandidate(allocator, state, limits) catch return null) |failure| return failure;
     for (state.tasks) |task| validateRestorableTask(allocator, task, limits) catch |err| {
         if (err == error.OutOfMemory) return null;
         return .{ .scope = .task, .entity_id = task.id, .code = .invalid_task_record };
@@ -3435,7 +3991,7 @@ pub fn diagnoseCandidate(allocator: std.mem.Allocator, state: *const StateWire, 
 }
 
 pub fn encodeAlloc(allocator: std.mem.Allocator, state: StateWire, preserved: PreservedFrames, limits: Limits) (Error || std.mem.Allocator.Error)![]u8 {
-    if (validateCandidate(&state, limits) != null) return error.TaskStoreEncodeFailed;
+    if (try validateCandidate(allocator, &state, limits) != null) return error.TaskStoreEncodeFailed;
     for (state.tasks) |task| validateActivityIdentities(allocator, task) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.TaskStoreEncodeFailed,
@@ -3469,7 +4025,7 @@ pub fn encodePreserving(
     preserved: PreservedFrames,
     limits: Limits,
 ) Error![]const u8 {
-    if (validateCandidate(&state, limits) != null)
+    if ((validateCandidate(std.heap.page_allocator, &state, limits) catch return error.TaskStoreEncodeFailed) != null)
         return error.TaskStoreEncodeFailed;
     return encodeUncheckedImpl(output, state, preserved);
 }
@@ -3533,10 +4089,8 @@ pub fn decode(
         recovered.deinit();
         return error.TaskStoreCorrupt;
     }
-    if (validateCandidate(&recovered.value, limits) != null) {
-        recovered.deinit();
-        return error.TaskStoreCorrupt;
-    }
+    errdefer recovered.deinit();
+    if (try validateCandidate(allocator, &recovered.value, limits) != null) return error.TaskStoreCorrupt;
     return recovered;
 }
 
@@ -3906,7 +4460,7 @@ pub fn decodeRecovering(
             try retained_values.append(arena_allocator, frame);
             continue;
         }
-        validateRecoveredTask(task, limits, workspace_storage[0..workspace_len], task_storage[0..task_len]) catch |err| switch (err) {
+        validateRecoveredTask(arena_allocator, task, limits, workspace_storage[0..workspace_len], task_storage[0..task_len]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 degraded = true;
@@ -4117,6 +4671,7 @@ fn validateRecoveredWorkspace(
 }
 
 fn validateRecoveredTask(
+    allocator: std.mem.Allocator,
     task: TaskWire,
     limits: Limits,
     workspaces: []const WorkspaceWire,
@@ -4139,7 +4694,7 @@ fn validateRecoveredTask(
         !std.mem.eql(u8, workspace.canonical_root, task.workspace_root))
         return error.Invalid;
     for (previous) |value| if (value.id == task.id) return error.Invalid;
-    try validateTask(task, limits);
+    try validateTask(allocator, task, limits);
 }
 
 fn findRecoveredWorkspace(workspaces: []const WorkspaceWire, id: u64) ?WorkspaceWire {
@@ -4165,7 +4720,7 @@ fn nextAfterTask(current: u64, tasks: []const TaskWire, ids: bool) u64 {
     return if (result == 0) 1 else result;
 }
 
-fn validate(state: *const StateWire, limits: Limits) !void {
+fn validate(allocator: std.mem.Allocator, state: *const StateWire, limits: Limits) !void {
     if (state.default_approval_mode) |mode| {
         const parsed = parseEnum(task_state.ApprovalMode, mode) orelse return error.Invalid;
         if (!std.mem.eql(u8, @tagName(parsed.profile()), state.default_permission_profile)) return error.Invalid;
@@ -4223,7 +4778,7 @@ fn validate(state: *const StateWire, limits: Limits) !void {
             return error.Invalid;
         for (state.tasks[0..index]) |previous|
             if (previous.id == task.id) return error.Invalid;
-        try validateTask(task, limits);
+        try validateTask(allocator, task, limits);
         max_task_id = @max(max_task_id, task.id);
         max_task_order = @max(max_task_order, task.recent_order);
     }
@@ -4242,11 +4797,11 @@ fn validate(state: *const StateWire, limits: Limits) !void {
     }
 }
 
-fn validatePresentation(task: TaskWire, limits: Limits) !void {
+fn validatePresentation(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !void {
     if (task.presentation_format) |format| {
         if (format != 1 or task.next_presentation_order == null or task.next_presentation_order.? == 0) return error.Invalid;
     } else if (task.next_presentation_order != null) return error.Invalid;
-    var seen: std.AutoHashMap(u64, void) = .init(std.heap.page_allocator);
+    var seen: std.AutoHashMap(u64, void) = .init(allocator);
     defer seen.deinit();
     for (task.input_submissions) |record| try validatePresentationItem(task, record.submission.presentation_state, record.submission.presentation_order, record.submission.after_output_count, limits, &seen);
     for (task.runs) |run| {
@@ -4254,8 +4809,8 @@ fn validatePresentation(task: TaskWire, limits: Limits) !void {
         for (run.additional_inputs) |input| {
             if (input.submission) |record| try validatePresentationItem(task, record.presentation_state, record.presentation_order, record.after_output_count, limits, &seen);
         }
-        var generated_images: usize = 0;
-        var generated_video = false;
+        // The images and videos history marked on their Tools' references.
+        var generated: usize = 0;
         for (run.tools) |tool| if (tool.file_refs) |refs| {
             for (refs) |ref| {
                 const video = ref.isGeneratedVideo();
@@ -4264,18 +4819,16 @@ fn validatePresentation(task: TaskWire, limits: Limits) !void {
                     if (ref.presentation_anchor != null) return error.Invalid;
                     continue;
                 }
-                if (video) {
-                    if (generated_video or ref.generated_image or ref.presentation_anchor == null or
-                        !std.mem.eql(u8, ref.locator_kind, "workspace_path") or
-                        !std.mem.endsWith(u8, ref.locator, ".mp4")) return error.Invalid;
-                    generated_video = true;
-                } else {
-                    generated_images += 1;
-                    if (generated_images > agent.image_generation_limits.sends_per_run) return error.Invalid;
-                }
+                if (video and (ref.generated_image or ref.presentation_anchor == null or
+                    !std.mem.eql(u8, ref.locator_kind, "workspace_path") or
+                    !std.mem.endsWith(u8, ref.locator, ".mp4"))) return error.Invalid;
+                generated += 1;
+                if (generated > agent.max_generated_outputs_per_run) return error.Invalid;
                 try validatePresentationItem(task, ref.presentation_state, if (ref.presentation_anchor) |a| a.presentation_order else null, if (ref.presentation_anchor) |a| a.after_output_count else 0, limits, &seen);
             }
         };
+        for (run.outputs) |output| if (output.anchor) |anchor|
+            try validatePresentationItem(task, "anchored", anchor.presentation_order, anchor.after_output_count, limits, &seen);
     }
 }
 
@@ -4297,9 +4850,9 @@ fn validatePresentationItem(task: TaskWire, state: ?[]const u8, order: ?u64, cou
     if (entry.found_existing) return error.Invalid;
 }
 
-fn validateTask(task: TaskWire, limits: Limits) !void {
+fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !void {
     if (task.handoff) |link| if (!link.valid()) return error.Invalid;
-    try validatePresentation(task, limits);
+    try validatePresentation(allocator, task, limits);
     if (task.input_submissions.len > limits.max_pending_inputs_per_task) return error.Invalid;
     for (task.input_submissions, 0..) |record, index| {
         _ = restoreSubmission(record.submission) catch return error.Invalid;
@@ -4309,6 +4862,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         if ((record.failure_reason == .session_close_failed) != (record.blocking_task_id != null) or
             record.blocking_task_id == 0) return error.Invalid;
         try validateRunInput(record.input, limits);
+        // Never kept: the turn it was for offers it again (`submissionKept`).
+        if (oneOf(record.input.kind, &.{ "retry", "goal" })) return error.Invalid;
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
@@ -4317,10 +4872,17 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         try validatePermissionGrant(grant);
         for (task.permission_grants[0..index]) |previous| if (previous.id == grant.id) return error.Invalid;
     }
+    {
+        var shared = try sharedFromWire(allocator, task);
+        shared.deinit(allocator);
+        var segments = try segmentsFromWire(allocator, task.foreign_segments);
+        segments.deinit(allocator);
+    }
     if (task.model_intent) |intent| {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
     }
+    if (task.reasoning_effort) |name| if (std.meta.stringToEnum(task_state.KeptReasoningEffort, name) == null) return error.Invalid;
     // A schedule's auto-review mode delegates its Task too.
     if (task.permission_review_delegated and
         !std.mem.eql(u8, task.permission_profile, "approval_required"))
@@ -4330,6 +4892,31 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
     var completion_seen_valid = task.completion_seen_run_id == null or
         task.completion_seen_run_id.? == 0;
     for (task.runs, 0..) |run, index| {
+        // A continuation names an earlier Run of this same Task, as a
+        // transferred insertion names its target (#701).
+        if (run.recovery_source_run_id) |source_id| {
+            if (source_id == 0 or source_id >= run.id) return error.Invalid;
+            var found = false;
+            for (task.runs) |source| if (source.id == source_id) {
+                found = true;
+            };
+            if (!found) return error.Invalid;
+        } else if (std.mem.eql(u8, run.input.kind, "retry")) return error.Invalid;
+        if (run.input.goal_run_id) |goal_run_id| {
+            for (task.runs[0..index]) |message| {
+                if (message.id == goal_run_id and message.id < run.id and oneOf(message.input.kind, &.{ "text", "multimodal" })) break;
+            } else return error.Invalid;
+        }
+        if (run.execution_loss) |value| {
+            const outcome = if (run.outcome) |name| parseEnum(task_state.RunOutcome, name) else null;
+            const cause = if (run.cause) |name| parseEnum(task_state.RunCause, name) else null;
+            if (outcome == null or !task_state.executionLossBelongsTo(outcome.?, cause) or
+                parseEnum(task_state.ExecutionLoss, value) == null) return error.Invalid;
+        }
+        const shared_copy = parseEnum(shared_session.RunCopy, run.shared_copy) orelse return error.Invalid;
+        if (shared_copy != .unknown and !terminalRunPhase(run.phase)) return error.Invalid;
+        if (run.unfinished_tools.len > task_state.max_unfinished_tool_names) return error.Invalid;
+        for (run.unfinished_tools) |name| if (!validText(name.value, limits.max_tool_field_bytes, false)) return error.Invalid;
         if (run.submission) |metadata| {
             _ = restoreSubmission(metadata) catch return error.Invalid;
         }
@@ -4372,6 +4959,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             if (record.id <= previous_input_id or record.operation_id.len == 0 or record.operation_id.len > 64 or
                 !validText(record.text, limits.max_user_message_bytes, true) or
                 !oneOf(record.state, &.{ "pending", "adopted", "unadopted", "unknown", "transferred" })) return error.Invalid;
+            try validateQuotes(record.quotes, 1, limits);
             if (record.transferred_to_run_id) |target_id| {
                 if (!std.mem.eql(u8, record.state, "transferred") or target_id <= run.id or
                     run.outcome == null or !std.mem.eql(u8, run.outcome.?, "completed"))
@@ -4434,6 +5022,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             if (!validText(tool.id, limits.max_tool_field_bytes, false) or
                 tool.order == 0 or (tool.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
                 !validText(tool.name, limits.max_tool_field_bytes, false) or
+                (tool.mcp_tool_name != null and !task_state.validMcpToolName(tool.mcp_tool_name.?)) or
                 !validText(tool.input, limits.max_tool_field_bytes, true) or
                 !validText(tool.progress, limits.max_tool_field_bytes, true) or
                 !validText(tool.content, limits.max_tool_field_bytes, true) or
@@ -4461,7 +5050,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             }
         }
         try validateOutputs(run.outputs);
-        try validateUpdatedOutputIds(run.updated_output_ids);
+        try validateUpdatedOutputs(run.updated_outputs);
+        try validateMediaJobs(run.media_jobs);
         if ((run.file_change_observation == null) != (run.file_changes == null))
             return error.Invalid;
         if (run.file_change_observation) |observation| {
@@ -4601,10 +5191,12 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         if (record.request_id == 0 or record.run_id == 0 or record.order == 0 or
             (record.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
             !oneOf(record.kind, &.{"permission"}) or
-            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled", "unanswered" }) or
+            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled", "unanswered", "skipped_for_input" }) or
             !validText(record.detail, 512, true) or findRun(task.runs, record.run_id) == null)
             return error.Invalid;
         if (!validText(record.agent_request_id, 128, true)) return error.Invalid;
+        // The call is reported after it was asked about.
+        if (record.tool_order) |order| if (order <= record.order) return error.Invalid;
         try validateReviewAudit(record, task);
         if (record.permission) |permission| {
             if (!std.mem.eql(u8, record.kind, "permission") or
@@ -4643,7 +5235,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         for (run.tools) |tool| max_activity_order = @max(max_activity_order, tool.order);
         for (task.ui_history) |record| {
             if (record.run_id == run.id)
-                max_activity_order = @max(max_activity_order, record.order);
+                max_activity_order = @max(max_activity_order, record.tool_order orelse record.order);
         }
         if (run.next_activity_order <= max_activity_order) return error.Invalid;
     }
@@ -4693,7 +5285,7 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
         }
         return;
     };
-    if (std.mem.eql(u8, record.state, "unanswered")) return error.Invalid;
+    if (oneOf(record.state, &.{ "unanswered", "skipped_for_input" })) return error.Invalid;
     if (std.mem.eql(u8, source, "user")) {
         if (record.state.len == 0 or std.mem.eql(u8, record.state, "cancelled") or
             record.review_reason != null) return error.Invalid;
@@ -4743,6 +5335,16 @@ fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
 }
 
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {
+    const goal = std.mem.eql(u8, input.kind, "goal");
+    if (goal != (input.goal_run_id != null)) return error.Invalid;
+    if (goal or std.mem.eql(u8, input.kind, "retry")) {
+        if (input.text != null or input.skill_id != null or input.catalog_revision != null or
+            input.invocation_name != null or input.display_name != null or
+            input.argument_values != null or input.attachments != null or input.redacted or input.quotes != null)
+            return error.Invalid;
+        return;
+    }
+    try validateQuotes(input.quotes, agent.max_submitted_inputs, limits);
     if (std.mem.eql(u8, input.kind, "text")) {
         if (input.skill_id != null or input.catalog_revision != null or
             input.invocation_name != null or input.display_name != null or
@@ -5077,11 +5679,11 @@ test "framed imports arrive unpinned and a project pin needs its entry" {
 
     tasks[0].pinned = true;
     workspaces[0].project_pinned = true;
-    try std.testing.expect(validateCandidate(&state, testLimits()) == null);
+    try std.testing.expect(try validateCandidate(std.testing.allocator, &state, testLimits()) == null);
     workspaces[0].project_entry = false;
-    try std.testing.expect(validateCandidate(&state, testLimits()) != null);
+    try std.testing.expect(try validateCandidate(std.testing.allocator, &state, testLimits()) != null);
     state.workspaces[0].project_pinned = false;
-    try std.testing.expect(validateCandidate(&state, testLimits()) == null);
+    try std.testing.expect(try validateCandidate(std.testing.allocator, &state, testLimits()) == null);
 }
 
 test "damaged metadata does not block valid Task recovery" {
@@ -5981,66 +6583,66 @@ test "task store rejects states that would violate the product contract" {
         .workspaces = &workspaces,
         .tasks = &tasks,
     };
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
 
     runs[0].coverage = "unknown";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].coverage = "covered";
     compacts[0].coverage = "unknown";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     compacts[0].coverage = "covered";
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
 
     tasks[0].completion_seen_run_id = 1;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     tasks[0].completion_seen_run_id = 2;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     tasks[0].completion_seen_run_id = 0;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
 
     runs[0].assistant = "note done";
     runs[0].assistant_output_start = 5;
     runs[0].commentary_ends = &.{5};
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     runs[0].commentary_ends = &.{ 3, 3, 5 };
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     runs[0].commentary_ends = &.{ 4, 3, 5 };
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].commentary_ends = &.{4};
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant = "done";
     runs[0].assistant_output_start = 0;
     runs[0].commentary_ends = &.{};
 
     runs[0].assistant_output_start = 5;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant_output_start = 0;
 
     runs[0].assistant_output_kind = null;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant_output_kind = "final";
 
     runs[0].assistant = "好";
     runs[0].assistant_output_start = 1;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant = "done";
     runs[0].assistant_output_start = 0;
 
     runs[0].assistant_output_kind = "commentary";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant_output_kind = "final";
 
     runs[0].event_projection_failure = "unknown";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].event_projection_failure = null;
 
     tasks[0].completion_seen_run_id = 1;
     runs[0].event_projection_failure = "consumer_rejected";
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     runs[0].event_projection_failure = "dependency_contract_failure";
     runs[0].phase = "failed";
     runs[0].outcome = "dependency_contract_failure";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].phase = "completed";
     runs[0].outcome = "completed";
     tasks[0].completion_seen_run_id = 0;
@@ -6066,32 +6668,41 @@ test "task store rejects states that would violate the product contract" {
     state.tasks = &tasks;
 
     workspaces[0].recent_order = 0;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     workspaces[0].recent_order = 1;
 
     tasks[0].recent_order = 0;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     tasks[0].recent_order = 1;
 
     runs[0].outcome = "failed";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].outcome = "completed";
 
     tools[0].state = "failed";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     tools[0].state = "completed";
 
     compacts[0].after_run_id = 99;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     compacts[0].after_run_id = 1;
 
     compacts[0].cause = "user_cancel";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     compacts[0].cause = null;
+
+    // A connector's tool keeps a name of 1 to 256 bytes that can be shown.
+    tools[0].mcp_tool_name = "x" ** task_state.max_mcp_tool_name_bytes;
+    try validate(std.testing.allocator, &state, testLimits());
+    for ([_][]const u8{ "", " ", "a\nb", "\xff", "x" ** (task_state.max_mcp_tool_name_bytes + 1) }) |name| {
+        tools[0].mcp_tool_name = name;
+        try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
+    }
+    tools[0].mcp_tool_name = null;
 
     // An approval reusing a Tool order is an activity identity collision.
     ui_history[0].order = 1;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     try std.testing.expectError(error.TaskStoreCorrupt, validateActivityIdentities(std.testing.allocator, tasks[0]));
     try std.testing.expectError(error.TaskStoreCorrupt, validateRestorableTask(std.testing.allocator, tasks[0], testLimits()));
     ui_history[0].order = 2;
@@ -6379,6 +6990,7 @@ fn reviewTestRun() RunWire {
         .phase = "completed",
         .outcome = "completed",
         .cause = null,
+        .core_received_input = true,
         .usage = .{
             .input_tokens = 1,
             .output_tokens = 1,
@@ -6432,11 +7044,11 @@ test "permission review delegation persists only for approval-required Tasks, sc
     defer parsed.deinit();
     try std.testing.expect(parsed.value.tasks[0].permission_review_delegated);
     tasks[0].permission_profile = "full_access";
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     // A schedule's auto-review mode.
     tasks[0].permission_profile = "approval_required";
     tasks[0].permission_interaction = "noninteractive";
-    try validateTask(tasks[0], testLimits());
+    try validateTask(std.testing.allocator, tasks[0], testLimits());
 }
 
 test "only a scheduled Task holds an unattended Run, and only an unattended Run holds an unanswered request" {
@@ -6448,14 +7060,14 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
     task.runs = &runs;
     // An attended Task's Runs are all attended.
     runs[0].permission_interaction = "noninteractive";
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     // A scheduled Task: its occurrence's Run is unattended, a Run the user
     // started is not, and history written before Runs said so has every
     // Run unattended.
     task.permission_interaction = "noninteractive";
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     runs[1].permission_interaction = "noninteractive";
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     runs[1].permission_interaction = "interactive";
 
     var records = [_]UiRecordWire{.{
@@ -6470,7 +7082,7 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         .redacted = false,
     }};
     task.ui_history = &records;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     // A restart keeps nobody as its source, so the next commit of this
     // history writes it back as it was read.
     {
@@ -6480,21 +7092,32 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         try std.testing.expect(restored.durable.ui_history[0].?.answered_by == null);
         const projected = try projectTask(arena.allocator(), &restored, null);
         try std.testing.expect(projected.ui_history[0].answered_by == null);
-        try validateTask(projected, testLimits());
+        try validateTask(std.testing.allocator, projected, testLimits());
     }
     // The reviewer handed it to a person, who did not answer.
     records[0].review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Sends data out." };
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     records[0].review = null;
     // Nobody answers in an attended Run: it waits until somebody does.
     records[0].run_id = 2;
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    // An inserted message drops a step in either kind of Run, and nobody is
+    // its source after a restart either.
+    records[0].state = "skipped_for_input";
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const restored = try restoreTestTask(&arena, task);
+        try std.testing.expectEqual(task_state.UiRecordState.skipped_for_input, restored.durable.ui_history[0].?.state);
+        try std.testing.expect(restored.durable.ui_history[0].?.answered_by == null);
+    }
     records[0].run_id = 1;
     // Nobody answered, so nobody is named as the answer's source.
-    for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
+    for ([_][]const u8{ "unanswered", "skipped_for_input" }) |state| for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
+        records[0].state = state;
         records[0].answered_by = source;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
-    }
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    };
 
     // In an unattended Run the reviewer allows; it never denies, because a
     // step it would refuse goes to a person.
@@ -6512,13 +7135,13 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         .review_reason = "Bounded.",
         .review = .{ .outcome = "allow_once", .cause = null, .reason = "Bounded." },
     };
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     records[0].state = "denied";
     records[0].review = .{ .outcome = "deny", .cause = null, .reason = "Bounded." };
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     // In an attended Run of the same Task it may.
     records[0].run_id = 2;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
 }
 
 test "permission review audit restores bounded reviewer reasons and rejects invalid attribution" {
@@ -6590,6 +7213,13 @@ test "remembered grants and policy answers restore exactly and reject what histo
         if (grant.place) |place| try std.testing.expectEqualStrings(place, @tagName(restored.place.?)) else try std.testing.expect(restored.place == null);
         if (grant.access) |access| try std.testing.expectEqualStrings(access, @tagName(restored.access.?)) else try std.testing.expect(restored.access == null);
     }
+    // A read remembered while `.claude` was a sensitive place still restores.
+    var retired_place = grants[2];
+    retired_place.key = "c:/users/me/.claude/settings.json";
+    retired_place.place = "ai_tools";
+    const retired = try restorePermissionGrant(a, retired_place);
+    defer a.free(retired.key);
+    try std.testing.expectEqual(.ai_tools, retired.place.?);
     // A sensitive read names its place, and only it does; a host is a host.
     var placeless = grants[2];
     placeless.place = null;
@@ -6732,9 +7362,9 @@ test "input anchors require explicit history fields but may outlive discarded ou
     task.runs = &runs;
     task.next_run_generation = 1;
     // Only one final output survives; the second provisional slot was lost.
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     inputs[0].after_output_count = @intCast(testLimits().max_commentary_segments_per_run + 2);
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
 
     runs[0] = reviewTestRun();
     const old_json = try std.json.Stringify.valueAlloc(std.testing.allocator, runs[0], .{});
@@ -6769,14 +7399,14 @@ test "input transfers require an actual later Run and old inputs have no transfe
     var task = reviewTestTask();
     task.runs = &runs;
     task.next_run_generation = 2;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     for ([_]?u64{ null, 0, 1, 3 }) |target| {
         inputs[0].transferred_to_run_id = target;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     }
     inputs[0].transferred_to_run_id = 2;
     inputs[0].state = "unadopted";
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     const old = "{\"id\":1,\"after_output_count\":1,\"operation_id\":\"old\",\"text\":\"follow up\",\"redacted\":false,\"sequence\":1,\"adopted_turn\":null,\"order\":null,\"state\":\"unadopted\"}";
     var parsed = try std.json.parseFromSlice(AdditionalInputWire, std.testing.allocator, old, .{});
     defer parsed.deinit();
@@ -6815,7 +7445,6 @@ fn restoreTestTask(arena: *std.heap.ArenaAllocator, wire: TaskWire) RestoreError
         .allocator = restore.allocator,
         .limits = testLimits(),
         .copy_fn = Restore.copy,
-        .copy_receipt_fn = Restore.copy,
         .alloc_fn = Restore.alloc,
         .append_text_fn = Restore.append,
         .free_fn = Restore.free,
@@ -6955,6 +7584,62 @@ test "a stored identity that MetaWork would not mint is a corrupt record" {
     try std.testing.expectError(error.TaskStoreCorrupt, restoreTestTask(&arena, mediaTestTask(&mismatched)));
 }
 
+test "a stored message keeps what it quotes, and one written before quotes has none" {
+    const quotes = [_]QuoteWire{ .{ .source = "assistant", .text = "a\nb" }, .{ .source = "inbox", .text = "Ana" } };
+    var attachments = [_]AttachmentWire{.{ .kind = "file", .format = null, .display_name = "sales.xlsx", .size_bytes = 2403, .redacted = false }};
+    var arguments = [_][]const u8{"sum it"};
+    const multimodal = mediaTestTask(&attachments).runs[0].input;
+    var text = multimodal;
+    text.kind = "text";
+    text.attachments = null;
+    var skill = text;
+    skill.kind = "skill";
+    skill.text = null;
+    skill.skill_id = "id";
+    skill.catalog_revision = "1";
+    skill.invocation_name = "xlsx";
+    skill.display_name = "XLSX";
+    skill.argument_values = &arguments;
+    for ([_]RunInputWire{ text, multimodal, skill }) |kind| {
+        var task = mediaTestTask(&attachments);
+        task.runs[0].input = kind;
+        task.runs[0].input.quotes = &quotes;
+        try validateRunInput(task.runs[0].input, testLimits());
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const restored = try restoreTestTask(&arena, task);
+        const kept = restored.durable.runs[0].?.input.quoted();
+        try std.testing.expectEqual(@as(usize, 2), kept.len);
+        try std.testing.expectEqual(task_state.quote.Source.inbox, kept[1].source);
+        const wire = try projectInput(std.testing.allocator, restored.durable.runs[0].?.input);
+        defer freeInputWire(std.testing.allocator, wire);
+        try std.testing.expectEqualStrings(kind.kind, wire.kind);
+        try std.testing.expectEqualStrings("a\nb", wire.quotes.?[0].text);
+        try std.testing.expectEqualStrings("inbox", wire.quotes.?[1].source);
+        // The row says so only when there is something.
+        try std.testing.expect(try security.contains(std.testing.allocator, wire, "Ana"));
+        task.runs[0].input.quotes = null;
+        const plain = try restoreTestTask(&arena, task);
+        try std.testing.expectEqual(@as(usize, 0), plain.durable.runs[0].?.input.quoted().len);
+    }
+    for ([_][]const QuoteWire{
+        &.{},
+        &.{.{ .source = "tool", .text = "a" }},
+        &.{.{ .source = "user", .text = "" }},
+        &.{.{ .source = "user", .text = "\xff" }},
+    }) |invalid| try std.testing.expectError(error.Invalid, validateQuotes(invalid, 1, testLimits()));
+    const nine: [task_state.quote.max_per_message + 1]QuoteWire = @splat(quotes[0]);
+    try std.testing.expectError(error.Invalid, validateQuotes(&nine, 1, testLimits()));
+    try validateQuotes(&nine, 2, testLimits());
+    // As 0.3.11 wrote it, without the key at all.
+    const old =
+        \\{"kind":"text","text":"hi","skill_id":null,"catalog_revision":null,"invocation_name":null,"display_name":null,"argument_values":null,"attachments":null,"redacted":false}
+    ;
+    const parsed = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, old, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.quotes == null);
+}
+
 test "a multimodal row names its selected Skill with all four identity fields or none" {
     const skill_id = "0123456789abcdef" ** 4;
     var attachments = [_]AttachmentWire{.{ .kind = "file", .format = null, .display_name = "sales.xlsx", .size_bytes = 2403, .redacted = false }};
@@ -7039,6 +7724,7 @@ fn testLimits() Limits {
 test "Task model intent survives framed history independently of installed binding" {
     var tasks = [_]TaskWire{reviewTestTask()};
     tasks[0].model_intent = .{ .source_id = "other-connection", .model_id = "next-model", .revision = 7 };
+    tasks[0].reasoning_effort = "xhigh";
     var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
     var output: [64 * 1024]u8 = undefined;
     const bytes = try encode(&output, .{ .next_workspace_id = 2, .next_workspace_recent_order = 2, .next_task_id = 2, .next_task_recent_order = 2, .workspaces = &workspaces, .tasks = &tasks }, testLimits());
@@ -7048,6 +7734,7 @@ test "Task model intent survives framed history independently of installed bindi
     try std.testing.expectEqualStrings("other-connection", restored.model_intent.?.source_id);
     try std.testing.expectEqualStrings("next-model", restored.model_intent.?.model_id);
     try std.testing.expectEqual(@as(u64, 7), restored.model_intent.?.revision);
+    try std.testing.expectEqualStrings("xhigh", restored.reasoning_effort.?);
     try std.testing.expectEqualStrings("m", restored.binding.model);
     try std.testing.expectEqual(@as(u64, 1), restored.binding.epoch);
 }
@@ -7075,9 +7762,9 @@ test "failed input history round trips its reason and validates Session blockers
     try std.testing.expectEqual(.session_close_failed, parsed.value.tasks[0].input_submissions[0].failure_reason.?);
     try std.testing.expectEqual(@as(?u64, 1), parsed.value.tasks[0].input_submissions[0].blocking_task_id);
     submissions[0].blocking_task_id = null;
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     submissions[0].failure_reason = null;
-    try validateTask(tasks[0], testLimits());
+    try validateTask(std.testing.allocator, tasks[0], testLimits());
 }
 
 test "legacy Task missing model intent preserves unknown source" {
@@ -7090,11 +7777,11 @@ test "legacy Task missing model intent preserves unknown source" {
     var parsed = try std.json.parseFromSlice(TaskWire, allocator, legacy, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.model_intent == null);
-    try validateTask(parsed.value, testLimits());
+    try validateTask(std.testing.allocator, parsed.value, testLimits());
     try std.testing.expectEqualStrings("m", parsed.value.binding.model);
 }
 
-test "Task model intent rejects malformed identity and zero revision" {
+test "Task model intent rejects malformed identity and zero revision, and its effort any unknown name" {
     const invalid = [_]ModelIntentWire{
         .{ .source_id = "", .model_id = "model", .revision = 1 },
         .{ .source_id = "source", .model_id = "", .revision = 1 },
@@ -7106,7 +7793,16 @@ test "Task model intent rejects malformed identity and zero revision" {
     var task = reviewTestTask();
     for (invalid) |intent| {
         task.model_intent = intent;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    task.model_intent = null;
+    for ([_][]const u8{ "", "none", "turbo", "High" }) |name| {
+        task.reasoning_effort = name;
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    for ([_]?[]const u8{ null, "unset", "minimal", "max" }) |name| {
+        task.reasoning_effort = name;
+        try validateTask(std.testing.allocator, task, testLimits());
     }
     const extra = "{\"source_id\":\"source\",\"model_id\":\"model\",\"revision\":1,\"credential\":\"forbidden\"}";
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(ModelIntentWire, std.testing.allocator, extra, .{}));
@@ -7168,9 +7864,9 @@ test "legacy Task without approval revision restores the initial CAS revision" {
     var parsed = try std.json.parseFromSlice(TaskWire, allocator, legacy, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(u64, 1), parsed.value.approval_revision);
-    try validateTask(parsed.value, testLimits());
+    try validateTask(std.testing.allocator, parsed.value, testLimits());
     parsed.value.approval_revision = 0;
-    try std.testing.expectError(error.Invalid, validateTask(parsed.value, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, parsed.value, testLimits()));
 }
 
 test "indeterminate approval history retains its witness and resolves without another write" {
@@ -7224,8 +7920,8 @@ test "canonical approval resolution distinguishes the prior record from an unrel
     try std.testing.expectEqual(Commit.outcome_unknown, (Capability{ .enabled = true }).resolveCommit(@splat(1)));
 }
 
-test "Output metadata validates identities, safe locators, redaction, duplicates and capacity" {
-    var values = [_]OutputWire{.{ .id = "01" ** 16, .locator = "成果/report.docx", .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
+test "Output metadata validates identities, kinds, bytes, safe locators, redaction, duplicates and capacity" {
+    var values = [_]OutputWire{.{ .id = "01" ** 16, .locator = "成果/report.docx", .kind = "file", .anchor = .{ .after_output_count = 1, .presentation_order = 3 }, .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
     try validateOutputs(&values);
     for ([_][]const u8{ "", "0" ** 32, "A" ** 32, "01" ** 15, "01" ** 17 }) |id| {
         values[0].id = id;
@@ -7237,27 +7933,139 @@ test "Output metadata validates identities, safe locators, redaction, duplicates
         try std.testing.expectError(error.Invalid, validateOutputs(&values));
     }
     values[0].sha256 = "ab" ** 32;
+    values[0].kind = "document";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    // A kind is missing only beside bytes; bytes only for an image or a video.
+    values[0].kind = null;
+    try validateOutputs(&values);
+    values[0].size_bytes = null;
+    values[0].sha256 = null;
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].kind = "file";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    // Audio was never recorded without its bytes.
+    values[0].kind = "audio";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].kind = "video";
+    try validateOutputs(&values);
+    values[0].sha256 = "ab" ** 32;
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].size_bytes = 42;
     for ([_][]const u8{ "", "../x", "C:/x", "/x", "a//b", "a:stream" }) |path| {
         values[0].locator = path;
         try std.testing.expectError(error.Invalid, validateOutputs(&values));
     }
+    values[0].locator = "成果/report-v1.docx";
+    values[0].renamed = .{ .from = "成果/report.docx", .run_id = 2 };
+    try validateOutputs(&values);
+    for ([_]OutputWire.Renamed{ .{ .from = "../x", .run_id = 2 }, .{ .from = "***/x", .run_id = 2 }, .{ .from = "x", .run_id = 0 } }) |renamed| {
+        values[0].renamed = renamed;
+        try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    }
+    // A hidden output has no name of any time.
+    values[0].renamed = .{ .from = "x", .run_id = 2 };
     values[0].redacted = true;
+    values[0].locator = "";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].renamed = null;
     values[0].locator = "masked";
     try std.testing.expectError(error.Invalid, validateOutputs(&values));
     values[0].locator = "";
     try validateOutputs(&values);
     var duplicate = [_]OutputWire{ values[0], values[0] };
     try std.testing.expectError(error.Invalid, validateOutputs(&duplicate));
-    var excess = [_]OutputWire{values[0]} ** (agent.max_file_deliveries_per_run + 1);
+    var excess = [_]OutputWire{values[0]} ** (agent.max_outputs_per_run + 1);
     try std.testing.expectError(error.Invalid, validateOutputs(&excess));
 }
 
+test "An output record reads in the current shape or, strictly, in the shape written before kinds and places" {
+    const legacy =
+        \\[{"id":"01010101010101010101010101010101","locator":"old.docx","size_bytes":4,"sha256":"abababababababababababababababababababababababababababababababab","redacted":false}]
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const read = try std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), legacy, .{});
+    try std.testing.expectEqual(@as(?[]const u8, null), read[0].kind);
+    try std.testing.expect(read[0].anchor == null);
+    try std.testing.expectEqual(@as(?u64, 4), read[0].size_bytes);
+    try validateOutputs(read);
+    // Written back, it takes the current shape and reads the same.
+    const written = try std.json.Stringify.valueAlloc(arena.allocator(), read, .{});
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"kind\":null,\"anchor\":null") != null);
+    const again = try std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), written, .{});
+    try std.testing.expectEqualDeep(read[0], again[0]);
+    // One key more or less than either shape is refused, even when the
+    // rest of the history is read leniently.
+    for ([_][]const u8{
+        \\[{"id":"01010101010101010101010101010101","locator":"x","size_bytes":4,"sha256":"ab","redacted":false,"extra":1}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","size_bytes":4,"redacted":false}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","size_bytes":4,"sha256":"ab","redacted":false}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","anchor":null,"size_bytes":4,"sha256":"ab","redacted":false,"generated":true}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","anchor":null,"size_bytes":4,"sha256":"ab","redacted":false,"renamed":{"from":"y","run_id":2,"extra":1}}]
+        ,
+    }) |text| {
+        try std.testing.expect(std.meta.isError(std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), text, .{ .ignore_unknown_fields = true })));
+    }
+}
+
+test "A Host-generated reference in older history reads as an output of its Run, the same every time" {
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var wire = reviewTestRun();
+    var image_refs = [_]FileReferenceWire{.{ .generated_image = true, .presentation_state = "anchored", .presentation_anchor = .{ .after_output_count = 1, .presentation_order = 4 }, .id = "ref-1", .title = "", .display_path = "generated-images/a.png", .kind = "image", .locator_kind = "workspace_path", .locator = "generated-images/a.png" }};
+    var video_refs = [_]FileReferenceWire{.{ .generated_video = true, .presentation_state = "anchored", .presentation_anchor = .{ .after_output_count = 1, .presentation_order = 5 }, .id = "ref-2", .title = "", .display_path = "clips/v.mp4", .kind = "video", .locator_kind = "workspace_path", .locator = "clips/v.mp4" }};
+    // A path the Run already holds is not read twice.
+    var again_refs = [_]FileReferenceWire{.{ .generated_image = true, .id = "ref-3", .title = "", .display_path = "delivered.png", .kind = "image", .locator_kind = "workspace_path", .locator = "delivered.png" }};
+    var tools = [_]ToolWire{ testToolWire("call-1", &image_refs), testToolWire("call-2", &video_refs), testToolWire("call-3", &again_refs) };
+    wire.tools = &tools;
+    var delivered = [_]OutputWire{.{ .id = "07" ** 16, .locator = "delivered.png", .kind = null, .anchor = null, .size_bytes = 8, .sha256 = "cd" ** 32, .redacted = false }};
+    wire.outputs = &delivered;
+    var first = try restoreRun(projection, 7, wire);
+    defer deinitRestoredRun(projection, &first);
+    try std.testing.expectEqual(@as(usize, 3), first.outputs.items.len);
+    const image = first.outputs.items[1];
+    try std.testing.expectEqualStrings("generated-images/a.png", image.locator);
+    try std.testing.expectEqual(task_state.OutputKind.image, image.kind.?);
+    try std.testing.expectEqual(@as(u64, 4), image.anchor.?.presentation_order);
+    try std.testing.expect(image.digest == null);
+    try std.testing.expectEqual(task_state.OutputKind.video, first.outputs.items[2].kind.?);
+    // The reference itself is ordinary now.
+    try std.testing.expectEqualStrings("generated-images/a.png", first.tools[0].?.file_refs.?[0].?.locator);
+    var second = try restoreRun(projection, 7, wire);
+    defer deinitRestoredRun(projection, &second);
+    try std.testing.expectEqualSlices(u8, &image.id, &second.outputs.items[1].id);
+    try std.testing.expect(!std.mem.allEqual(u8, &image.id, 0));
+    // Written back, the Run keeps the same output, and no marker.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const projected = try projectRun(arena.allocator(), &first);
+    try std.testing.expectEqual(@as(usize, 3), projected.outputs.len);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(image.id, .lower), projected.outputs[1].id);
+    for (projected.tools) |tool| for (tool.file_refs.?) |reference| {
+        try std.testing.expect(!reference.generated_image and reference.generated_video == null and reference.presentation_anchor == null);
+    };
+    var restored_again = try restoreRun(projection, 7, projected);
+    defer deinitRestoredRun(projection, &restored_again);
+    try std.testing.expectEqual(@as(usize, 3), restored_again.outputs.items.len);
+    try std.testing.expectEqualSlices(u8, &image.id, &restored_again.outputs.items[1].id);
+}
+
+fn testToolWire(id: []const u8, refs: []FileReferenceWire) ToolWire {
+    return .{ .order = 1, .after_output_count = 0, .id = id, .name = "GenerateImage", .input = "{}", .progress = "", .content = "", .state = "completed", .is_error = false, .elapsed_ms = 1, .input_truncated = false, .progress_truncated = false, .content_truncated = false, .redacted = false, .file_refs = refs };
+}
+
 fn outputProjectionAllocationCase(allocator: std.mem.Allocator) !void {
-    var run: task_state.RunRecord = undefined;
-    run.outputs = @splat(null);
     var locator = [_]u8{'x'};
-    run.outputs[0] = .{ .id = @splat(1), .locator = &locator, .size_bytes = 1, .sha256 = @splat(2) };
-    run.outputs[1] = .{ .id = @splat(3), .locator = &locator, .size_bytes = 2, .sha256 = @splat(4), .redacted = true };
+    var records = [_]task_state.OutputRecord{
+        .{ .id = @splat(1), .locator = &locator, .kind = .file, .anchor = null, .digest = .{ .size_bytes = 1, .sha256 = @splat(2) } },
+        .{ .id = @splat(3), .locator = &locator, .kind = .image, .anchor = null, .digest = null, .redacted = true },
+    };
+    var run: task_state.RunRecord = undefined;
+    run.outputs = .fromOwnedSlice(&records);
     const values = try projectOutputs(allocator, &run);
     defer freeOutputWires(allocator, values);
     try std.testing.expectEqualStrings("x", values[0].locator);
@@ -7284,7 +8092,7 @@ test "Run history without Outputs retains its original fields and restores an em
     var task = reviewTestTask();
     task.next_run_generation = 1;
     task.runs = @constCast(&[_]RunWire{parsed.value});
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
 }
 
 test "presentation format distinguishes legacy from missing anchors and preserves high water" {
@@ -7292,29 +8100,64 @@ test "presentation format distinguishes legacy from missing anchors and preserve
     var run = reviewTestRun();
     var runs = [_]RunWire{run};
     task.runs = &runs;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     task.presentation_format = 1;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
     task.next_presentation_order = 4;
     run.submission = .{ .operation_id = "message", .presentation_state = "anchored", .presentation_order = 3, .after_output_count = @intCast(testLimits().max_commentary_segments_per_run + 1) };
     runs[0] = run;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     const restored = try restoreSubmission(run.submission.?);
     try std.testing.expectEqual(@as(?u64, 3), restored.presentation_order);
     const projected = submissionWire(&restored);
     try std.testing.expectEqualStrings("anchored", projected.presentation_state.?);
     task.next_presentation_order = 3;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
     task.next_presentation_order = 4;
     run.submission.?.presentation_order = null;
     runs[0] = run;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
     run.submission.?.presentation_state = "legacy";
     runs[0] = run;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     run.submission.?.presentation_state = null;
     runs[0] = run;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
+}
+
+test "a Run's generated images and videos read up to their one bound together, as history written under the old bounds does" {
+    const bound = agent.max_generated_outputs_per_run;
+    // Never below what history was written under: four images and a video.
+    try std.testing.expect(bound >= 5);
+    try std.testing.expect(agent.max_outputs_per_run >= agent.max_shown_outputs_per_run + 5);
+    var refs: [bound + 1]FileReferenceWire = undefined;
+    var tools: [bound + 1]ToolWire = undefined;
+    var paths: [bound + 1][16]u8 = undefined;
+    for (&refs, &tools, &paths, 0..) |*ref, *tool, *path, index| {
+        // Every third a video: more than one in a Run.
+        const video = index % 3 == 0;
+        const locator = std.fmt.bufPrint(path, "g/{d}.{s}", .{ index, if (video) "mp4" else "png" }) catch unreachable;
+        ref.* = .{ .generated_image = !video, .generated_video = if (video) true else null, .presentation_state = "anchored", .presentation_anchor = .{ .after_output_count = 0, .presentation_order = index + 1 }, .id = "ref", .title = "", .display_path = locator, .kind = if (video) "video" else "image", .locator_kind = "workspace_path", .locator = locator };
+        tool.* = testToolWire("call", ref[0..1]);
+    }
+    var task = reviewTestTask();
+    task.presentation_format = 1;
+    task.next_presentation_order = bound + 2;
+    var run = reviewTestRun();
+    run.submission = .{ .operation_id = "message", .presentation_state = "legacy", .presentation_order = null, .after_output_count = 0 };
+    var runs = [_]RunWire{run};
+    task.runs = &runs;
+    // What the old bounds allowed: four images, then a video.
+    var old_bounds = [_]ToolWire{ tools[1], tools[2], tools[4], tools[5], tools[0] };
+    run.tools = &old_bounds;
+    runs[0] = run;
+    try validatePresentation(std.testing.allocator, task, testLimits());
+    run.tools = tools[0..bound];
+    runs[0] = run;
+    try validatePresentation(std.testing.allocator, task, testLimits());
+    run.tools = &tools;
+    runs[0] = run;
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
 }
 
 // Exercises the real restoration owner with allocation failure injection.
@@ -7344,7 +8187,7 @@ const RestoreTestMemory = struct {
     fn reserve(_: *anyopaque, _: usize) error{ProjectionCapacity}!void {}
     fn release(_: *anyopaque, _: usize) void {}
     fn projection(self: *@This()) RestoreProjection {
-        return .{ .context = self, .allocator = self.allocator, .limits = testLimits(), .copy_fn = copy, .copy_receipt_fn = copy, .alloc_fn = alloc, .append_text_fn = append, .free_fn = free, .free_text_fn = freeText, .reserve_bytes_fn = reserve, .release_bytes_fn = release };
+        return .{ .context = self, .allocator = self.allocator, .limits = testLimits(), .copy_fn = copy, .alloc_fn = alloc, .append_text_fn = append, .free_fn = free, .free_text_fn = freeText, .reserve_bytes_fn = reserve, .release_bytes_fn = release };
     }
 };
 
@@ -7370,7 +8213,7 @@ fn restoreHistoryAllocationCase(allocator: std.mem.Allocator, with_model_error: 
     };
     var inputs = [_]AdditionalInputWire{.{ .id = 1, .after_output_count = 0, .operation_id = "input-1", .text = "constraint", .redacted = false, .sequence = null, .adopted_turn = null, .order = null, .state = "unknown" }};
     wire.additional_inputs = &inputs;
-    var restored = try restoreRun(projection, wire);
+    var restored = try restoreRun(projection, 1, wire);
     defer deinitRestoredRun(projection, &restored);
     try std.testing.expect(restored.execution == null);
     try std.testing.expectEqual(@as(usize, 1), restored.additional_inputs.len);
@@ -7389,6 +8232,186 @@ fn restoreHistoryAllocationCase(allocator: std.mem.Allocator, with_model_error: 
     try std.testing.expectEqualStrings(before, after);
 }
 
+test "why a message was not taken in is read back whole: its code, its words and that nothing was sent" {
+    const allocator = std.testing.allocator;
+    var memory: RestoreTestMemory = .{ .allocator = allocator };
+    const projection = memory.projection();
+    var wire = reviewTestRun();
+    wire.model_error = .{
+        .run_id = 7,
+        .category = .context_window,
+        .message = "The message is about 402K tokens. The model takes at most 197K tokens.",
+        .code = "message_exceeds_context_window",
+        .type = null,
+        .request_id = null,
+        .http_status = null,
+        .retry = .not_retryable,
+        .retry_after_ms = null,
+        .attempts = 0,
+        .truncated = false,
+        .host_redacted = false,
+        .host_truncated = false,
+    };
+    var restored = try restoreRun(projection, 1, wire);
+    defer deinitRestoredRun(projection, &restored);
+    const kept = restored.terminal_payload.model_error.?.detail.view();
+    try std.testing.expectEqualStrings(wire.model_error.?.code.?, kept.code.?);
+    try std.testing.expectEqualStrings(wire.model_error.?.message, kept.message);
+    try std.testing.expectEqual(0, kept.attempts);
+}
+
+test "a Run carries an execution loss only where every layer allows one" {
+    // The same table the Renderer's decoder is tested against
+    // (scripts/app-contract.test.mjs), and the rule history's triggers hold.
+    const Case = struct { phase: []const u8, outcome: []const u8, cause: ?[]const u8, executionLoss: ?[]const u8, legal: bool };
+    const cases = try std.json.parseFromSlice([]const Case, std.testing.allocator, @embedFile("execution_loss_terminals.fixture"), .{});
+    defer cases.deinit();
+    try std.testing.expect(cases.value.len >= 8);
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    for (cases.value) |case| {
+        var runs = [_]RunWire{reviewTestRun()};
+        runs[0].phase = case.phase;
+        runs[0].outcome = case.outcome;
+        runs[0].cause = case.cause;
+        runs[0].execution_loss = case.executionLoss;
+        runs[0].assistant = "";
+        runs[0].assistant_output_kind = null;
+        runs[0].assistant_output_start = null;
+        var task = reviewTestTask();
+        task.next_run_generation = runs[0].generation;
+        task.completion_seen_run_id = null;
+        task.runs = &runs;
+        if (case.legal) {
+            try validateTask(std.testing.allocator, task, testLimits());
+            var restored = try restoreRun(projection, 1, runs[0]);
+            defer deinitRestoredRun(projection, &restored);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const projected = try projectRun(arena.allocator(), &restored);
+            try std.testing.expectEqual(case.executionLoss == null, projected.execution_loss == null);
+        } else {
+            try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+            try std.testing.expectError(error.TaskStoreCorrupt, restoreRun(projection, 1, runs[0]));
+        }
+    }
+}
+
+test "a continuation names an earlier Run of its own Task" {
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun() };
+    runs[1].id = 2;
+    runs[1].generation = 2;
+    runs[1].recovery_source_run_id = 1;
+    var task = reviewTestTask();
+    task.next_run_generation = 2;
+    task.runs = &runs;
+    try validateTask(std.testing.allocator, task, testLimits());
+    for ([_]u64{ 0, 2, 3, 9 }) |source| {
+        runs[1].recovery_source_run_id = source;
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    // The unreported tools earlier history kept are a bounded list of names.
+    runs[1].recovery_source_run_id = 1;
+    runs[1].unfinished_tools = &.{.{ .value = "" }};
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    const many: [task_state.max_unfinished_tool_names + 1]UnfinishedToolName = @splat(.{ .value = "Bash" });
+    runs[1].unfinished_tools = &many;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[1].unfinished_tools = many[0..task_state.max_unfinished_tool_names];
+    try validateTask(std.testing.allocator, task, testLimits());
+    // Each name is a JSON string, wherever the wire is read from: the bytes
+    // of an array are refused, as an identity's are.
+    const names = try std.json.parseFromSlice([]const UnfinishedToolName, std.testing.allocator, "[\"Bash\",\"Write\"]", .{});
+    defer names.deinit();
+    try std.testing.expectEqualStrings("Write", names.value[1].value);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice([]const UnfinishedToolName, std.testing.allocator, "[[66,97,115,104]]", .{}));
+    const written = try std.json.Stringify.valueAlloc(std.testing.allocator, names.value, .{});
+    defer std.testing.allocator.free(written);
+    try std.testing.expectEqualStrings("[\"Bash\",\"Write\"]", written);
+}
+
+test "a goal's round is kept as a Run that names the message, and never as a waiting message" {
+    const round: RunInputWire = .{ .kind = "goal", .text = null, .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false, .goal_run_id = 1 };
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun(), reviewTestRun() };
+    for (runs[1..], 2..) |*run, id| {
+        run.id = id;
+        run.generation = id;
+        run.input = round;
+    }
+    var task = reviewTestTask();
+    task.next_run_generation = 3;
+    task.runs = &runs;
+    try validateTask(std.testing.allocator, task, testLimits());
+    // As it is written and read again. Rows from before have no such field.
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var restored = try restoreRun(projection, 1, runs[2]);
+    defer deinitRestoredRun(projection, &restored);
+    try std.testing.expectEqual(1, restored.input.goal.run_id);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(round, (try projectRun(arena.allocator(), &restored)).input);
+    const written = try std.json.Stringify.valueAlloc(std.testing.allocator, round, .{});
+    defer std.testing.allocator.free(written);
+    const read = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, written, .{});
+    defer read.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), read.value.goal_run_id);
+    const older = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, "{\"kind\":\"text\",\"text\":\"/goal x\",\"skill_id\":null,\"catalog_revision\":null,\"invocation_name\":null,\"display_name\":null,\"argument_values\":null,\"redacted\":false}", .{});
+    defer older.deinit();
+    try std.testing.expectEqual(@as(?u64, null), older.value.goal_run_id);
+    // It names an earlier message of the Task, and holds nothing else.
+    for ([_]?u64{ null, 0, 2, 3, 9 }) |id| {
+        runs[2].input.goal_run_id = id;
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    runs[2].input = round;
+    runs[2].input.text = "x";
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[2].input = runs[0].input;
+    runs[2].input.goal_run_id = 1;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[2].input = round;
+    var submissions = [_]InputSubmissionWire{.{ .submission = .{ .operation_id = "goal-2-7", .received_at_unix_ms = null, .anchor_run_id = null, .after_output_count = 0 }, .input = round, .state = "waiting" }};
+    task.input_submissions = &submissions;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+}
+
+test "a retry is kept as a Run with a source and nothing written, and never as a waiting message" {
+    const retry: RunInputWire = .{ .kind = "retry", .text = null, .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false };
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun() };
+    runs[1].id = 2;
+    runs[1].generation = 2;
+    runs[1].recovery_source_run_id = 1;
+    runs[1].input = retry;
+    var task = reviewTestTask();
+    task.next_run_generation = 2;
+    task.runs = &runs;
+    try validateTask(std.testing.allocator, task, testLimits());
+    // Restored and saved again as it was.
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var restored = try restoreRun(projection, 1, runs[1]);
+    defer deinitRestoredRun(projection, &restored);
+    try std.testing.expect(restored.input == .retry);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(retry, (try projectRun(arena.allocator(), &restored)).input);
+    // Without a source nothing says what it retried; with any content it is
+    // not a retry.
+    runs[1].recovery_source_run_id = null;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[1].recovery_source_run_id = 1;
+    runs[1].input.text = "";
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[1].input = retry;
+    runs[1].input.redacted = true;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[1].input = retry;
+    var submissions = [_]InputSubmissionWire{.{ .submission = .{ .operation_id = "retry-1", .received_at_unix_ms = null, .anchor_run_id = null, .after_output_count = 0 }, .input = retry, .state = "waiting" }};
+    task.input_submissions = &submissions;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+}
+
 test "a Run ended by the environment-fault breaker keeps the fault AgentCore named" {
     var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
     const projection = memory.projection();
@@ -7397,7 +8420,7 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     runs[0].outcome = "failed";
     runs[0].cause = "environment_unavailable";
     runs[0].environment_fault = .{ .tool = "mcp__metateam__0123456789abcdef", .code = "instance_unavailable" };
-    var restored = try restoreRun(projection, runs[0]);
+    var restored = try restoreRun(projection, 1, runs[0]);
     defer deinitRestoredRun(projection, &restored);
     const fault = restored.terminal_payload.environment_fault.?;
     try std.testing.expectEqualStrings("mcp__metateam__0123456789abcdef", fault.toolName());
@@ -7435,15 +8458,15 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     // A fault belongs only to the breaker's cause, and stays within the
     // Agent's bounds.
     runs[0].cause = "tool_failure";
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     runs[0].cause = "environment_unavailable";
     runs[0].environment_fault = .{ .tool = "", .code = "working_dir_unavailable" };
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     runs[0].environment_fault = .{ .tool = "x" ** 65, .code = "working_dir_unavailable" };
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     // The breaker's cause without a fault is a valid record.
     runs[0].environment_fault = null;
-    try validateTask(tasks[0], testLimits());
+    try validateTask(std.testing.allocator, tasks[0], testLimits());
 }
 
 // Which terminal values of a Run history accepts. Task's acceptance must only
@@ -7488,7 +8511,7 @@ test "terminal values history accepts are pinned (S2 table)" {
         tasks[0].runs = &runs;
         tasks[0].completion_seen_run_id = null;
         tasks[0].next_run_generation = runs[0].generation;
-        if (row.valid) try validateTask(tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(tasks[0], limits));
+        if (row.valid) try validateTask(std.testing.allocator, tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], limits));
     }
 }
 

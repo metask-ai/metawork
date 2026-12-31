@@ -74,6 +74,33 @@ test("managed Markdown links prevent WebView navigation and delegate the exact U
   assert.equal(link.getAttribute("target"), null);
 });
 
+test("clicking a bare URL opens it without the Chinese text after it", async () => {
+  const opened = [];
+  render(
+    createElement(
+      Markdown,
+      {
+        webLink: {
+          failedLabel: "Could not open",
+          async onOpen(href) {
+            opened.push(href);
+            return true;
+          },
+        },
+      },
+      "**https://example.com/app**，然后登录。（www.example.com）。",
+    ),
+  );
+  for (const name of ["https://example.com/app", "www.example.com"])
+    fireEvent.click(screen.getByRole("link", { name }));
+  await waitFor(() =>
+    assert.deepEqual(opened, [
+      "https://example.com/app",
+      "http://www.example.com",
+    ]),
+  );
+});
+
 test("managed Markdown links show a local error when the Host cannot open them", async () => {
   render(
     createElement(

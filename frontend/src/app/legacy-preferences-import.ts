@@ -4,9 +4,11 @@
  * settings that releases before the Host kept them stored in this WebView's
  * localStorage (display language, automatic error reports, model setup
  * introduction handled).
- * Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
- * the release that switches to the release identity.
- * Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+ * Remove when: 90 days have passed since <V>, the release that switches
+ * to the release identity, and at least two public releases have shipped
+ * after it.
+ * Upgrading from 0.3.x after removal: install the last release before the
+ * removal and open it once first.
  * Remove together: this file and its call in host-settings.ts; the Host side
  * (src/app/legacy_preferences_import.zig, whose comment lists the rest);
  * their guard entries and tests; the entry in docs/transition-compatibility.md.

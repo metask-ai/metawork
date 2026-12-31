@@ -2,7 +2,7 @@ import type { HostCommandOutcome } from "./host-command.ts";
 
 /**
  * What a view awaiting a Host command is rejected with when the command's
- * result arrives in a newer generation (plan §5.3, `stale`). It is not a
+ * result arrives in a newer generation (`stale`). It is not a
  * failure: the view shows nothing for it and returns, and its `finally`
  * still runs, so what it holds in flight ends. Tell it apart as AbortError
  * is told apart, with `isStaleHostCommand`.

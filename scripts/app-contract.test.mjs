@@ -1,22 +1,77 @@
 import { decodeAppSnapshot as decodeScopedSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
+import {
   initialViewScope,
   modelErrorCategories,
+  sharedStates,
 } from "../frontend/src/contracts/contracts.ts";
 import {
   decodeProductStateFixture as decodeAppSnapshot,
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
-import { decodeSendInputResult } from "../frontend/src/contracts/decode-contracts.ts";
+import {
+  decodeDeleteInputResult,
+  decodeStopInputResult,
+  decodeExecutionRestartResult,
+  decodeInsertInputResult,
+  decodeInterruptInputResult,
+  decodeSendInputResult,
+  decodeWithdrawInputResult,
+} from "../frontend/src/contracts/decode-contracts.ts";
+import {
+  decodeScheduledTasksPermissionPresentation,
+  decodeScheduledTasksToolResult,
+} from "../frontend/src/contracts/scheduled-tasks-tool.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runFileReferenceLinks } from "../frontend/src/stores/run-file-references.ts";
+
+test("App revokes turn reader wake before stopping the platform relay", () => {
+  const source = readFileSync(
+    new URL("../src/app.zig", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("fn stop(context: *anyopaque");
+  const end = source.indexOf("fn closeAfterRunner", start);
+  assert.ok(start >= 0 && end > start);
+  const stop = source.slice(start, end);
+  const revoke = stop.indexOf("control.revokeTurnStartWake()");
+  const relayStop = stop.indexOf("defer self.platform.stop(native_runtime)");
+  assert.ok(revoke >= 0 && relayStop > revoke);
+  assert.ok(
+    source.indexOf("initialized.finishTurnStartAfterLink()", end) > end,
+  );
+});
+
+test("archiving and deleting a Task prune turn readers before another deadline", () => {
+  const source = readFileSync(
+    new URL("../src/product/control/runtime.zig", import.meta.url),
+    "utf8",
+  );
+  const archive = source.slice(
+    source.indexOf("pub fn setTaskArchived("),
+    source.indexOf("pub fn markTaskCompletionSeen("),
+  );
+  const deletion = source.slice(
+    source.indexOf("pub fn deleteTask("),
+    source.indexOf("pub fn currentRevision("),
+  );
+  for (const action of [archive, deletion]) {
+    assert.match(action, /self\.pruneTurnStartWaits\(\)/);
+    assert.match(action, /self\.rearmTurnStartTimerNoFail\(\)/);
+  }
+});
 
 import {
   assertDisconnected,
   decodeAccountCommandResult,
   decodeExecutionCommandResult,
+  decodeProviderCreateResult,
   assertSignalAcknowledged,
   assertTaskArchived,
   assertTaskFlag,
@@ -59,6 +114,51 @@ const fixture = JSON.parse(
   ),
 );
 
+test("a reply names the files the Host places in the Workspace, and no name that is not one of them", () => {
+  const read = (name) =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          `../frontend/src/contracts/__fixtures__/${name}.fixture`,
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+  const view = read("product-view");
+  const run = view.taskPage.task.runs[0];
+  run.fileReferences = read("run-file-links");
+  const links = runFileReferenceLinks(
+    decodeScopedSnapshot(view).taskPage.task.runs[0],
+  );
+  assert.deepEqual(
+    Object.fromEntries([...links].map(([name, { path }]) => [name, path])),
+    {
+      "图表.md": "docs/图表.md",
+      "./图表.md": "docs/图表.md",
+      "100%25.md": "100%25.md",
+      "./100%25.md": "100%25.md",
+      "报告#2.md": "docs/报告#2.md",
+      "docs/报告#2.md": "docs/报告#2.md",
+      "./docs/报告#2.md": "docs/报告#2.md",
+    },
+  );
+  // A file outside opens nothing, and still takes its name from one inside.
+  run.fileReferences.links.push({
+    id: "inside",
+    title: "",
+    displayPath: "docs/外部.md",
+    path: "docs/外部.md",
+  });
+  const shared = runFileReferenceLinks(
+    decodeScopedSnapshot(view).taskPage.task.runs[0],
+  );
+  assert.equal(shared.has("外部.md"), false);
+  assert.equal(shared.get("docs/外部.md").path, "docs/外部.md");
+  delete run.fileReferences.links[0].path;
+  assert.throws(() => decodeScopedSnapshot(view), /missing \(1\): path/);
+});
+
 test("MCP installation operations are strict safe facts with terminal history", () => {
   const operation = {
     serverId: "mcp-01234567890123456789",
@@ -70,8 +170,8 @@ test("MCP installation operations are strict safe facts with terminal history", 
     phase: "ready",
     failure: null,
     authorizationFailure: null,
-    sourceOrigin: "https://source.example",
     targetOrigin: "https://target.example",
+    command: null,
     canCancel: false,
     missingCredentials: [],
   };
@@ -117,8 +217,8 @@ test("MCP authorization failure detail is bounded display text tied to its failu
     phase: "failed",
     failure: "authorization_failed",
     authorizationFailure,
-    sourceOrigin: "https://help.suno.com",
     targetOrigin: "https://api.suno.com",
+    command: null,
     canCancel: false,
     missingCredentials: [],
   };
@@ -190,6 +290,96 @@ function clone(value) {
   return structuredClone(value);
 }
 
+test("a Task says that it stopped sharing only with true, and only when the Host does", () => {
+  const decode = (told) => {
+    const value = clone(productViewFixture(fixture));
+    Object.assign(value.taskPage.task, told);
+    return decodeScopedSnapshot(value).taskPage.task;
+  };
+  for (const name of ["sharingEnded", "sharingOutgrown", "savedHereOnly"]) {
+    assert.equal(name in decode({}), false);
+    assert.equal(decode({ [name]: true })[name], true);
+    for (const wrong of [false, null, "true"])
+      assert.throws(() => decode({ [name]: wrong }), new RegExp(name));
+  }
+});
+
+test("nothing the Host tells of a shared conversation, or of one a Task left, is lost or taken on trust", () => {
+  const { tasks, row, states } = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/shared-task.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.deepEqual([...sharedStates].sort(), states.sort());
+  const decode = (told, listed = {}) => {
+    const value = clone(productViewFixture(fixture));
+    Object.assign(value.taskPage.task, clone(told));
+    Object.assign(value.taskIndex[0], listed);
+    return decodeScopedSnapshot(value);
+  };
+  for (const [name, told] of Object.entries(tasks)) {
+    const { task } = decode(told).taskPage;
+    for (const field of Object.keys(told))
+      assert.deepEqual(task[field], told[field], `${name}: ${field}`);
+  }
+  assert.deepEqual(decode({}, row).taskIndex[0].sharing, row.sharing);
+
+  const large = tasks.tooLarge.sharing;
+  const { canKeep, ...unsaid } = large;
+  assert.equal(canKeep, true);
+  assert.equal(tasks.tooLargeWithoutCheckpoint.sharing.canKeep, false);
+  for (const sharing of [
+    unsaid,
+    { ...large, canKeep: null },
+    { ...large, canKeep: "true" },
+    // Only of one that nobody can open.
+    { ...large, state: "free" },
+  ])
+    assert.throws(() => decode({ sharing }), /sharing/);
+});
+
+test("a Task tells where others wrote in its history, in order", () => {
+  const view = productViewFixture(fixture);
+  assert.equal(
+    "sharedSegments" in decodeScopedSnapshot(view).taskPage.task,
+    false,
+  );
+  const segments = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/shared-segments.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const decode = (change = () => {}) => {
+    const value = clone(productViewFixture(fixture));
+    value.taskPage.task.sharedSegments = clone(segments);
+    change(value.taskPage.task.sharedSegments);
+    return decodeScopedSnapshot(value).taskPage.task.sharedSegments;
+  };
+  assert.deepEqual(decode(), segments);
+  assert.equal(
+    decode((value) => Object.assign(value, { state: "gone", version: null }))
+      .state,
+    "gone",
+  );
+  for (const change of [
+    (value) => value.items.reverse(),
+    (value) => (value.items[1].first = 3),
+    (value) => (value.items[1].last = 7),
+    (value) => (value.items = []),
+    (value) => (value.items[0].kind = "someone"),
+    (value) => (value.state = "later"),
+  ])
+    assert.throws(() => decode(change), /sharedSegments/);
+});
+
 test("Task index and detail require their Host action blockers", () => {
   const view = productViewFixture(fixture);
   const decoded = decodeScopedSnapshot(view);
@@ -206,6 +396,35 @@ test("Task index and detail require their Host action blockers", () => {
   const misplaced = clone(view);
   misplaced.taskPage.task.archiveBlocker = null;
   assert.throws(() => decodeScopedSnapshot(misplaced), /unexpected fields: 1/);
+});
+
+test("a turn-start question is a strict Task page fact", () => {
+  const view = productViewFixture(fixture);
+  const question = {
+    state: "question",
+    operationId: "input-1",
+    revision: "1",
+    projectUnreadable: true,
+    referencesUnresolved: true,
+    previousUnreturned: false,
+    projectReason: "io_error",
+    globalReason: null,
+    skillSkipped: false,
+  };
+  view.taskPage.turnStart = question;
+  assert.deepEqual(decodeScopedSnapshot(view).taskPage.turnStart, question);
+  const missing = clone(view);
+  delete missing.taskPage.turnStart.revision;
+  assert.throws(() => decodeScopedSnapshot(missing), /revision/);
+  const unknown = clone(view);
+  unknown.taskPage.turnStart.projectReason = "network_disk";
+  assert.throws(() => decodeScopedSnapshot(unknown), /projectReason/);
+  const unnamed = clone(view);
+  unnamed.taskPage.turnStart.operationId = null;
+  assert.throws(
+    () => decodeScopedSnapshot(unnamed),
+    /turn-start message identity/,
+  );
 });
 
 test("project entry removal is a strict fact independent of Task directory and Workspace authorization", () => {
@@ -324,6 +543,7 @@ test("review audit only describes once-only reviewer decisions and keeps legal o
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -361,6 +581,7 @@ test("a policy answer is one allow or denial, with no reviewer reason or authori
     detailTruncated: false,
     redacted: false,
     answeredBy: "policy",
+    policyBasis: "grant",
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -397,6 +618,7 @@ const emptyAccountSummary = {
     errorCode: "none",
     safeDiagnostic: "",
   },
+  vipLevel: null,
 };
 
 test("Automatic Workspace root projection and mutation results are strict", () => {
@@ -555,12 +777,24 @@ test("External uninstall requires a current personal .agents Skill", () => {
   assert.deepEqual(decodePersonal(candidate), candidate);
   for (const overrides of [
     { origin: null },
-    { origin: { ecosystem: "claude", scope: "personal" } },
+    { origin: { ecosystem: "agents", scope: "project" } },
     { skillId: null },
   ]) {
     const invalid = clone(candidate);
     Object.assign(invalid.management.assets[0], overrides);
     assert.throws(() => decodePersonal(invalid), /external uninstall requires/);
+  }
+  // Any other ecosystem is not part of the contract, whatever the asset allows.
+  for (const canUninstall of [true, false]) {
+    const invalid = clone(candidate);
+    Object.assign(invalid.management.assets[0], {
+      origin: { ecosystem: "claude", scope: "personal" },
+      canUninstall,
+    });
+    assert.throws(
+      () => decodePersonal(invalid),
+      /origin\.ecosystem.*unexpected value for enum/,
+    );
   }
 });
 
@@ -795,21 +1029,47 @@ function terminal(outcome, cause = null, diagnosticDisposition = "absent") {
     cause,
     diagnosticDisposition,
     recordingIncomplete: false,
-    feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+    feedback: { guidance: "none", reason: null },
     environmentFault: null,
     modelError: null,
+    executionLoss: null,
   };
 }
 
-test("collapsed process groups require bounded tool counts, the first target and sampled thinking duration", () => {
+// The fixture's Task with its one Run ended in `phase` with `ended`.
+function endedFixture(phase, ended) {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  Object.assign(task, {
+    activeOperation: null,
+    currentRunId: "0",
+    currentRunPhase: null,
+  });
+  Object.assign(task.runs[0], { phase, activity: null, terminal: ended });
+  return value;
+}
+
+test("process groups require consistent counts and results, their last step and sampled thinking duration", () => {
   const view = productViewFixture(fixture);
+  const lastTool = {
+    order: "21",
+    kind: "edit",
+    target: "x.md",
+    connectorNamespace: null,
+    state: "failed",
+  };
   const group = {
     afterOutputCount: 0,
     firstOrder: "1",
     lastOrder: "21",
-    tools: { read: 20 },
-    firstTool: { kind: "read", target: "x.md" },
-    failed: 0,
+    tools: { read: 17, write: 1, edit: 2 },
+    completed: { read: 9, write: 1, edit: 1 },
+    changedFiles: [
+      { kind: "write", path: "page.html" },
+      { kind: "edit", path: "style.css" },
+    ],
+    lastTool,
+    failed: 1,
     thinking: 1,
     thinkingElapsedMs: "5000",
     unfinished: 0,
@@ -822,15 +1082,56 @@ test("collapsed process groups require bounded tool counts, the first target and
     decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
     [group],
   );
+  // However many calls there are between two texts, they are one group.
+  for (const read of [18, 57]) {
+    const lastOrder = String(read + 4);
+    const long = {
+      ...group,
+      lastOrder,
+      tools: { read, write: 1, edit: 2 },
+      lastTool: { ...lastTool, order: lastOrder },
+    };
+    process.segments = [long];
+    assert.deepEqual(
+      decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
+      [long],
+    );
+  }
+  // Too many changed files to name: only their number is known.
+  process.segments = [
+    { ...group, completed: { read: 9, write: 1, edit: 2 }, changedFiles: [] },
+  ];
+  assert.doesNotThrow(() => decodeScopedSnapshot(view));
   for (const change of [
-    { tools: { read: 21 } },
-    { firstTool: null },
-    { firstTool: { kind: "edit", target: "x.md" } },
+    { lastTool: null },
+    { lastTool: { ...lastTool, kind: "bash" } },
+    { lastTool: { ...lastTool, order: "22" } },
+    { lastTool: { ...lastTool, state: "unfinished" } },
+    // A last step that failed is one of the failures.
+    { failed: 0 },
+    // More successes than calls, of one kind or in all.
+    { completed: { read: 9, write: 2, edit: 1 }, changedFiles: [] },
+    { completed: { read: 9, bash: 1 }, changedFiles: [] },
+    { completed: { read: 17, write: 1, edit: 2 }, changedFiles: [] },
+    { completed: { read: 0 }, changedFiles: [] },
+    // Changed files are named together or not at all.
+    { changedFiles: [group.changedFiles[0]] },
+    { changedFiles: [...group.changedFiles, group.changedFiles[1]] },
+    { changedFiles: [{ kind: "read", path: "page.html" }] },
+    { changedFiles: [{ kind: "write", path: "" }, group.changedFiles[1]] },
     { thinkingElapsedMs: 5000 },
     { thinking: 0 },
     { failed: 21 },
     { unfinished: 21 },
-    { tools: {}, firstTool: null, thinking: 0, thinkingElapsedMs: "0" },
+    {
+      tools: {},
+      completed: {},
+      changedFiles: [],
+      lastTool: null,
+      failed: 0,
+      thinking: 0,
+      thinkingElapsedMs: "0",
+    },
   ]) {
     process.segments = [{ ...group, ...change }];
     assert.throws(() => decodeScopedSnapshot(view));
@@ -866,11 +1167,7 @@ test("Run feedback cannot disagree between a visible Run and its manifest", () =
     activity: null,
     terminal: {
       ...terminal("stopped", "tool_failure"),
-      feedback: {
-        guidance: "review_changes",
-        reason: null,
-        offerInputPreparation: true,
-      },
+      feedback: { guidance: "review_changes", reason: null },
     },
   });
   const view = productViewFixture(value);
@@ -878,11 +1175,7 @@ test("Run feedback cannot disagree between a visible Run and its manifest", () =
   const manifestRun = view.taskPage.runManifest[0];
   manifestRun.terminal = {
     ...manifestRun.terminal,
-    feedback: {
-      guidance: "review_changes",
-      reason: null,
-      offerInputPreparation: false,
-    },
+    feedback: { guidance: "wait", reason: null },
   };
   assert.throws(() => decodeScopedSnapshot(view), /manifest/);
 });
@@ -906,15 +1199,18 @@ test("model error details accept the Host fixture and reject malformed or author
     ...terminal("failed", "provider_failure"),
     environmentFault: null,
     modelError: detail,
-    feedback: {
-      guidance: "account_settings",
-      reason: null,
-      offerInputPreparation: true,
-    },
+    feedback: { guidance: "account_settings", reason: null },
   };
   assert.deepEqual(
     decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError,
     detail,
+  );
+  // AgentCore did not send this turn's message, so no service answered.
+  const unsent = { ...detail, attempts: "0", httpStatus: null };
+  run.terminal.modelError = unsent;
+  assert.deepEqual(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError,
+    unsent,
   );
   for (const patch of [
     { agentRunId: "0" },
@@ -934,26 +1230,91 @@ test("model error details accept the Host fixture and reject malformed or author
     run.terminal.modelError = { ...detail, ...patch };
     assert.throws(() => decodeAppSnapshot(value), /modelError/);
   }
+  // Nothing was sent, so nobody answered.
+  const answered = run.terminal;
+  run.terminal = {
+    ...run.terminal,
+    modelError: {
+      ...detail,
+      category: "context_window",
+      code: "message_exceeds_context_window",
+      httpStatus: null,
+      attempts: "0",
+    },
+    feedback: { guidance: "review_context", reason: null },
+  };
+  assert.equal(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError.attempts,
+    "0",
+  );
+  assert.equal(
+    "refusedInput" in decodeAppSnapshot(value).tasks[0].runs[0],
+    false,
+  );
+  for (const refusedInput of [
+    {
+      kind: "message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: null,
+    },
+    {
+      kind: "earlier_message_too_long",
+      returned: false,
+      replacedTurnGone: true,
+      goBackTo: "7",
+    },
+  ]) {
+    run.refusedInput = refusedInput;
+    assert.deepEqual(
+      decodeAppSnapshot(value).tasks[0].runs[0].refusedInput,
+      refusedInput,
+    );
+  }
+  for (const refusedInput of [
+    null,
+    { kind: "message_too_long", returned: true },
+    {
+      kind: "too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: null,
+    },
+    {
+      kind: "message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: "7",
+    },
+    {
+      kind: "earlier_message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: "0",
+    },
+  ]) {
+    run.refusedInput = refusedInput;
+    assert.throws(() => decodeAppSnapshot(value), /refusedInput/);
+  }
+  delete run.refusedInput;
+  run.terminal = answered;
   run.terminal.modelError = { ...detail, source: "custom_provider" };
   assert.throws(() => decodeAppSnapshot(value), /Metask/);
   run.terminal = {
     ...terminal("failed", "agent_failure"),
     environmentFault: null,
     modelError: detail,
-    feedback: {
-      guidance: "prepare_retry",
-      reason: null,
-      offerInputPreparation: true,
-    },
+    feedback: { guidance: "none", reason: null },
   };
   assert.doesNotThrow(() => decodeAppSnapshot(value));
   run.terminal.feedback.guidance = "account_settings";
   assert.throws(() => decodeAppSnapshot(value), /primary model error/);
   for (const feedback of [
-    { guidance: "unknown", reason: null, offerInputPreparation: false },
-    { guidance: "none", reason: null, offerInputPreparation: 1 },
-    { guidance: "none", reason: "future", offerInputPreparation: false },
-    { guidance: "none", offerInputPreparation: false },
+    { guidance: "unknown", reason: null },
+    // Retired: the Renderer no longer prepares a Run's input again.
+    { guidance: "prepare_retry", reason: null },
+    { guidance: "none", reason: null, offerInputPreparation: false },
+    { guidance: "none", reason: "future" },
     { guidance: "none" },
   ]) {
     run.terminal.feedback = feedback;
@@ -983,12 +1344,12 @@ test("budget feedback and measured input refusals decode only with the matching 
   run.terminal.feedback = {
     guidance: "compact_conversation",
     reason: null,
-    offerInputPreparation: false,
     retryUnsent: true,
   };
   assert.doesNotThrow(() => decodeAppSnapshot(value));
-  run.terminal.feedback.offerInputPreparation = true;
+  run.terminal.feedback.guidance = "none";
   assert.throws(() => decodeAppSnapshot(value), /budget guidance/);
+  run.terminal.feedback.guidance = "compact_conversation";
   run.terminal.cause = "max_turns";
   assert.throws(() => decodeAppSnapshot(value), /budget-refused/);
 
@@ -1038,7 +1399,7 @@ test("settings guidance names only the page that can fix the model error's sourc
       ...terminal("failed", "provider_failure"),
       environmentFault: null,
       modelError: { ...detail, source, category },
-      feedback: { guidance, reason: null, offerInputPreparation: true },
+      feedback: { guidance, reason: null },
     };
     return decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback.guidance;
   };
@@ -1085,6 +1446,146 @@ test("settings guidance names only the page that can fix the model error's sourc
       () => decodedGuidance("metask", category, "account_settings"),
       /account guidance requires a Metask authentication or payment error/,
     );
+});
+
+test("network guidance and collapseDetails stay permissive across model error categories and require structural preconditions", () => {
+  const detail = JSON.parse(
+    readFileSync(
+      new URL("../src/product/control/model_error.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  task.activeOperation = null;
+  task.currentRunId = "0";
+  task.currentRunPhase = null;
+  const run = task.runs[0];
+  run.phase = "failed";
+  run.activity = null;
+
+  const decodeWith = (modelError, feedback, cause = "provider_failure") => {
+    run.terminal = {
+      ...terminal("failed", cause),
+      environmentFault: null,
+      modelError,
+      feedback,
+    };
+    return decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback;
+  };
+
+  // Host-decided network guidance + collapseDetails pass for connection and
+  // also for other categories/sources if Product expands them in the future.
+  for (const source of ["metask", "custom_provider", null]) {
+    for (const category of [
+      "connection",
+      "timeout",
+      "stream_interrupted",
+      "server_error",
+    ]) {
+      for (const guidance of ["check_network", "check_network_and_endpoint"]) {
+        assert.deepEqual(
+          decodeWith(
+            { ...detail, source, category },
+            { guidance, reason: null, collapseDetails: true },
+          ),
+          { guidance, reason: null, collapseDetails: true },
+        );
+      }
+    }
+  }
+  // Host may omit collapseDetails even on connection (renderer never guesses).
+  assert.deepEqual(
+    decodeWith(
+      { ...detail, source: "metask", category: "connection" },
+      { guidance: "none", reason: null },
+    ),
+    { guidance: "none", reason: null },
+  );
+
+  // collapseDetails must be literal true and requires a model error to display;
+  // it does not enforce Product's policy around first-party reasons.
+  assert.deepEqual(
+    decodeWith(
+      { ...detail, source: "metask", category: "payment_required" },
+      {
+        guidance: "recharge",
+        reason: "metask_insufficient_balance",
+        collapseDetails: true,
+      },
+    ),
+    {
+      guidance: "recharge",
+      reason: "metask_insufficient_balance",
+      collapseDetails: true,
+    },
+  );
+  for (const bad of [false, "true", 1, null]) {
+    assert.throws(
+      () =>
+        decodeWith(
+          { ...detail, source: "metask", category: "connection" },
+          { guidance: "none", reason: null, collapseDetails: bad },
+        ),
+      /collapseDetails/,
+    );
+  }
+  assert.throws(
+    () =>
+      decodeWith(null, {
+        guidance: "none",
+        reason: null,
+        collapseDetails: true,
+      }),
+    /collapseDetails/,
+  );
+  assert.throws(
+    () =>
+      decodeWith(
+        { ...detail, source: "metask", category: "connection" },
+        { guidance: "none", reason: null, collapseDetails: true },
+        "agent_failure",
+      ),
+    /collapseDetails/,
+  );
+
+  // Scoped snapshot decodes collapseDetails identically in body, history page, and manifest.
+  const collapsed = {
+    ...terminal("failed", "provider_failure"),
+    environmentFault: null,
+    modelError: {
+      ...detail,
+      source: "custom_provider",
+      category: "connection",
+    },
+    feedback: {
+      guidance: "check_network_and_endpoint",
+      reason: null,
+      collapseDetails: true,
+    },
+  };
+  const scoped = endedFixture("failed", collapsed);
+  scoped.tasks[0].runs.unshift({
+    ...clone(scoped.tasks[0].runs[0]),
+    id: "6",
+    terminal: collapsed,
+  });
+  const decoded = decodeScopedSnapshot(
+    productViewFixture(scoped, {
+      ...initialViewScope,
+      taskId: scoped.tasks[0].id,
+      runLimit: 1,
+      beforeRunId: scoped.tasks[0].runs[1].id,
+    }),
+  );
+  assert.deepEqual(
+    [
+      ...decoded.historyPage.runs,
+      ...decoded.taskPage.task.runs,
+      ...decoded.taskPage.runManifest,
+    ].map((entry) => entry.terminal.feedback),
+    Array.from({ length: 4 }, () => collapsed.feedback),
+  );
 });
 
 test("Metask balance reason accepts the Host fixture and stays bound to a primary Metask model error", () => {
@@ -1134,8 +1635,122 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
     run.terminal.feedback = feedback;
     assert.throws(() => decodeAppSnapshot(value), /feedback/);
   }
-  run.terminal.feedback = { guidance: "recharge", offerInputPreparation: true };
+  run.terminal.feedback = { ...sample.feedback, offerInputPreparation: true };
   assert.throws(() => decodeAppSnapshot(value), /expected keys/);
+});
+
+test("each first-party reason decodes only with the guidance the Host gives it, in body, history page and manifest", () => {
+  const sample = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/control/model_error_metask_balance.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const suspended = {
+    ...sample.modelError,
+    category: "permission",
+    message: "account suspended",
+    code: "account_suspended",
+    type: "account_suspended",
+    httpStatus: 403,
+  };
+  const level = {
+    ...suspended,
+    message: "VIP 3 or above",
+    code: "vip_level_required",
+    type: "permission_error",
+  };
+  const busy = {
+    ...sample.modelError,
+    category: "rate_limited",
+    message: "too many requests at once",
+    code: "concurrency_limited",
+    type: "rate_limit_error",
+    httpStatus: 429,
+    retry: "retryable",
+  };
+  const ended = (modelError, guidance, reason) => ({
+    ...terminal("failed", "provider_failure"),
+    modelError,
+    feedback: { guidance, reason },
+  });
+  const plain = ended(sample.modelError, "none", null);
+  // One Run per page: the older Run is on the history page, the newer one
+  // is the Task's visible Run, and the manifest names both.
+  const view = (older, newer) => {
+    const value = endedFixture("failed", newer);
+    const task = value.tasks[0];
+    const run = task.runs[0];
+    task.runs.unshift({ ...clone(run), id: "6", terminal: older });
+    return productViewFixture(value, {
+      ...initialViewScope,
+      taskId: task.id,
+      runLimit: 1,
+      beforeRunId: run.id,
+    });
+  };
+  // What Product produces passes, and reads the same in all three.
+  for (const facts of [
+    ended(suspended, "none", "metask_account_suspended"),
+    ended(sample.modelError, "recharge", "metask_insufficient_balance"),
+    ended(level, "membership", "metask_vip_level_required"),
+    ended(busy, "none", "metask_concurrency_limited"),
+    plain,
+  ]) {
+    const decoded = decodeScopedSnapshot(view(facts, facts));
+    assert.deepEqual(
+      [
+        ...decoded.historyPage.runs,
+        ...decoded.taskPage.task.runs,
+        ...decoded.taskPage.runManifest,
+      ].map((run) => run.terminal),
+      [facts, facts, facts, facts],
+    );
+  }
+  for (const [modelError, guidance, reason] of [
+    [sample.modelError, "recharge", null],
+    [sample.modelError, "none", "metask_insufficient_balance"],
+    [sample.modelError, "account_settings", "metask_insufficient_balance"],
+    [sample.modelError, "wait", "metask_insufficient_balance"],
+    [suspended, "recharge", "metask_account_suspended"],
+    [suspended, "wait", "metask_account_suspended"],
+    [suspended, "review_context", "metask_account_suspended"],
+    [level, "membership", null],
+    [level, "none", "metask_vip_level_required"],
+    [level, "recharge", "metask_vip_level_required"],
+    [busy, "wait", "metask_concurrency_limited"],
+    [busy, "membership", "metask_concurrency_limited"],
+  ]) {
+    const facts = ended(modelError, guidance, reason);
+    for (const wire of [view(facts, plain), view(plain, facts)])
+      assert.throws(
+        () => decodeScopedSnapshot(wire),
+        /feedback: guidance must match its provider reason/,
+        `${guidance} with ${reason}`,
+      );
+  }
+  // The manifest alone meets the same rule: its Run is on neither page.
+  const manifestOnly = (facts) => {
+    const wire = view(facts, plain);
+    wire.scope.beforeRunId = null;
+    wire.historyPage = null;
+    return wire;
+  };
+  assert.doesNotThrow(() =>
+    decodeScopedSnapshot(
+      manifestOnly(ended(suspended, "none", "metask_account_suspended")),
+    ),
+  );
+  assert.throws(
+    () =>
+      decodeScopedSnapshot(
+        manifestOnly(ended(suspended, "recharge", "metask_account_suspended")),
+      ),
+    /runManifest.*feedback: guidance must match its provider reason/,
+  );
 });
 
 test("typed Bash presentation rejects contradictory or malformed detail", () => {
@@ -1158,6 +1773,9 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
     },
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
+    approvalRequestId: null,
     input: "{}",
     progress: "",
     content: "raw",
@@ -1189,6 +1807,153 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
   }
 });
 
+test("ManageScheduledTasks presentations carry the Host's preview and result text", () => {
+  const plan = {
+    id: "7",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "weekly", time: "09:00", weekdays: [1, 3] },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T09:00+08:00",
+    model: "DeepSeek V3",
+    approvalMode: "auto_review",
+  };
+  const update = decodeScheduledTasksPermissionPresentation(
+    {
+      kind: "scheduled_tasks",
+      action: "update",
+      task: plan,
+      after: {
+        schedule: { kind: "daily", time: "10:00" },
+        timezone: "Asia/Shanghai",
+        nextRun: "2026-12-17T10:00+08:00",
+      },
+    },
+    "pendingUi.presentation",
+    "host",
+    "ManageScheduledTasks",
+  );
+  assert.equal(update.action, "update");
+  assert.deepEqual(update.task.schedule.weekdays, [1, 3]);
+  assert.equal(update.after.schedule.time, "10:00");
+  assert.equal(update.after.title, null);
+  const refusal = decodeScheduledTasksPermissionPresentation(
+    { kind: "scheduled_tasks", action: "update", refusal: "too_wide" },
+    "pendingUi.presentation",
+    "host",
+    "ManageScheduledTasks",
+  );
+  assert.equal(refusal.refusal, "too_wide");
+  // Only the Host's own tool carries the preview.
+  assert.throws(() =>
+    decodeScheduledTasksPermissionPresentation(
+      { kind: "scheduled_tasks", action: "list" },
+      "pendingUi.presentation",
+      "mcp",
+      "ManageScheduledTasks",
+    ),
+  );
+  assert.throws(() =>
+    decodeScheduledTasksPermissionPresentation(
+      {
+        kind: "scheduled_tasks",
+        action: "create",
+        task: { ...plan, extra: 1 },
+      },
+      "pendingUi.presentation",
+      "host",
+      "ManageScheduledTasks",
+    ),
+  );
+
+  const item = {
+    id: "7",
+    revision: "3",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "daily", time: "10:00" },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T10:00+08:00",
+    state: "active",
+    approvalMode: "auto_review",
+    model: "DeepSeek V3",
+    editableHere: true,
+  };
+  const updated = decodeScheduledTasksToolResult(
+    JSON.stringify({
+      status: "updated",
+      changed: ["schedule"],
+      before: {
+        schedule: { kind: "daily", time: "09:00" },
+        timezone: "Asia/Shanghai",
+      },
+      task: item,
+      message: "Updated.",
+    }),
+    "result",
+  );
+  assert.equal(updated.status, "updated");
+  assert.deepEqual(updated.changed, ["schedule"]);
+  assert.equal(updated.beforeSchedule.time, "09:00");
+  assert.equal(updated.task.nextRun, "2026-12-17T10:00+08:00");
+  assert.deepEqual(
+    decodeScheduledTasksToolResult(
+      '{"status":"refused","reason":"needs_attention","attention":"signed_out","message":"m"}',
+      "result",
+    ),
+    { status: "refused", reason: "needs_attention", message: "m" },
+  );
+  // Text that is not the Host's result shape shows no card.
+  assert.equal(
+    decodeScheduledTasksToolResult("Permission denied", "result"),
+    null,
+  );
+
+  const candidate = clone(fixture);
+  const tool = {
+    afterOutputCount: null,
+    id: "tool-1",
+    order: "1",
+    name: "ManageScheduledTasks",
+    bash: null,
+    presentation: {
+      kind: "scheduled_tasks",
+      action: "create",
+      paused: null,
+      result: JSON.stringify({
+        status: "created",
+        task: item,
+        message: "Created.",
+      }),
+    },
+    errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
+    approvalRequestId: null,
+    input: "{}",
+    progress: "",
+    content: "result",
+    state: "completed",
+    isError: false,
+    elapsedMs: "1",
+    inputTruncated: false,
+    progressTruncated: false,
+    contentTruncated: false,
+    redacted: false,
+    fileRefs: [],
+  };
+  candidate.tasks[0].runs[0].tools = [tool];
+  const decoded = decodeAppSnapshot(candidate).tasks[0].runs[0].tools[0];
+  assert.equal(decoded.presentation.result.status, "created");
+  assert.equal(decoded.presentation.result.task.title, "AI news");
+  const running = clone(fixture);
+  running.tasks[0].runs[0].tools = [{ ...tool, state: "running" }];
+  assert.throws(() => decodeAppSnapshot(running));
+  const misnamed = clone(fixture);
+  misnamed.tasks[0].runs[0].tools = [{ ...tool, name: "ManageMcp" }];
+  assert.throws(() => decodeAppSnapshot(misnamed));
+});
+
 test("typed built-in Tool presentations remain identity-bound and terminal-safe", () => {
   const presentations = [
     [
@@ -1197,6 +1962,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
     ],
     ["Write", { kind: "write", target: "/workspace/main.ts" }],
     ["Edit", { kind: "edit", target: "/workspace/main.ts" }],
+    ["Skill", { kind: "skill", target: "frontend-design" }],
     ["Glob", { kind: "glob", pattern: "**/*.ts", scope: "/workspace" }],
     [
       "Grep",
@@ -1248,6 +2014,9 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
         bash: null,
         presentation,
         errorDetail: null,
+        mcpToolName: null,
+        connectorNamespace: null,
+        approvalRequestId: null,
         input: "{}",
         progress: "",
         content: "result",
@@ -1274,6 +2043,9 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
       bash: null,
       presentation: { kind: "web_search", query: "wrong identity" },
       errorDetail: null,
+      mcpToolName: null,
+      connectorNamespace: null,
+      approvalRequestId: null,
       input: "{}",
       progress: "",
       content: "",
@@ -1434,6 +2206,7 @@ test("durable Metask intent remains decodable when the current catalog is unavai
     errorCode: "none",
     safeDiagnostic: "",
     summary: emptyAccountSummary,
+    avatarRevision: null,
   };
   catalogUnavailable.newTaskAdmission = {
     available: true,
@@ -1459,25 +2232,75 @@ test("Account publishes no concurrency allowance, wallet or usage totals", () =>
   }
 });
 
-test("Models recovery-required health crosses the strict snapshot decoder", () => {
-  const recoveryRequired = clone(fixture);
-  recoveryRequired.models.availability = "unavailable";
-  recoveryRequired.models.persistenceHealth = "recovery_required";
-  recoveryRequired.models.errorCode = "persistence_unavailable";
-  recoveryRequired.newTaskAdmission = {
-    available: true,
-    reason: "none",
-    metask: "none",
-  };
+test("the VIP level is a whole number the Host learned, or not known, and only a signed-in account's", () => {
+  for (const vipLevel of [null, 0, 1, 5, 99]) {
+    const candidate = clone(fixture);
+    candidate.account.summary.vipLevel = vipLevel;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const vipLevel of [undefined, -1, 1.5, 100, "1", true, {}]) {
+    const candidate = clone(fixture);
+    if (vipLevel === undefined) delete candidate.account.summary.vipLevel;
+    else candidate.account.summary.vipLevel = vipLevel;
+    assert.throws(() => decodeAppSnapshot(candidate), /summary/);
+  }
+  const checking = clone(fixture);
+  Object.assign(checking.account, {
+    state: "checking",
+    accountId: "",
+    displayName: "",
+    emailHint: "",
+    phoneHint: "",
+  });
+  assert.doesNotThrow(() => decodeAppSnapshot(checking));
+  checking.account.summary.vipLevel = 0;
+  assert.throws(
+    () => decodeAppSnapshot(checking),
+    /a non-authenticated Account must hide its summary/,
+  );
+});
 
-  assert.deepEqual(decodeAppSnapshot(recoveryRequired), recoveryRequired);
-  const retained = clone(fixture);
-  retained.models.errorCode = "credentials_retained";
-  assert.deepEqual(decodeAppSnapshot(retained), retained);
-  // Only the whole store has keys a reset left behind.
-  const retainedByProvider = clone(fixture);
-  retainedByProvider.models.providers[0].errorCode = "credentials_retained";
-  assert.throws(() => decodeAppSnapshot(retainedByProvider), /errorCode/);
+test("a catalog model's VIP lock names the level that opens it, or none", () => {
+  for (const vipLock of [
+    null,
+    { minLevel: null },
+    { minLevel: 1 },
+    { minLevel: 5 },
+  ]) {
+    const candidate = clone(fixture);
+    candidate.models.providers[0].models[0].vipLock = vipLock;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const vipLock of [
+    undefined,
+    true,
+    {},
+    { minLevel: 0 },
+    { minLevel: 100 },
+    { minLevel: "3" },
+    { minLevel: 3, locked: true },
+  ]) {
+    const candidate = clone(fixture);
+    const model = candidate.models.providers[0].models[0];
+    if (vipLock === undefined) delete model.vipLock;
+    else model.vipLock = vipLock;
+    assert.throws(() => decodeAppSnapshot(candidate));
+  }
+});
+
+test("Models health that cannot be trusted crosses the strict snapshot decoder", () => {
+  for (const health of ["read_failed", "outcome_unknown"]) {
+    const untrusted = clone(fixture);
+    untrusted.models.availability = "unavailable";
+    untrusted.models.persistenceHealth = health;
+    untrusted.models.errorCode = "persistence_unavailable";
+    untrusted.newTaskAdmission = {
+      available: true,
+      reason: "none",
+      metask: "none",
+    };
+    assert.deepEqual(decodeAppSnapshot(untrusted), untrusted);
+  }
   const suspended = clone(fixture);
   suspended.models.providers[0].errorCode = "account_suspended";
   assert.deepEqual(decodeAppSnapshot(suspended), suspended);
@@ -1567,6 +2390,37 @@ test("a multimodal message's selected Skill decodes from the independent Host fi
   const nameless = clone(snapshot);
   nameless.tasks[0].runs[0].input.skill.invocationName = "";
   assert.throws(() => decodeAppSnapshot(nameless), /invocationName/);
+});
+
+test("what a message quotes decodes from the independent Host fixture, beside its words", () => {
+  const snapshot = clone(fixture);
+  const input = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/quoted-input.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  snapshot.tasks[0].runs[0].input = input;
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
+  assert.deepEqual(
+    input.quotes.map((quote) => quote.source),
+    ["assistant", "user", "inbox"],
+  );
+  // The key is there only for something quoted, and each quote is exact.
+  for (const quotes of [
+    [],
+    null,
+    [{ source: "tool", text: "a" }],
+    [{ source: "user", text: " " }],
+    [{ source: "user", text: "a", runId: "1" }],
+  ]) {
+    const invalid = clone(snapshot);
+    invalid.tasks[0].runs[0].input.quotes = quotes;
+    assert.throws(() => decodeAppSnapshot(invalid));
+  }
 });
 
 test("multimodal Run history keeps only ordered safe attachment metadata", () => {
@@ -1669,7 +2523,7 @@ test("model metadata preserves nullable declarations and exact positive u64 limi
 test("a catalog model's reasoning effort is Host's offered efforts and its choice, or nothing", () => {
   for (const reasoningEffort of [
     null,
-    { efforts: ["low", "high"], selected: null },
+    { efforts: ["low", "high"], selected: "low" },
     { efforts: ["low", "high", "max"], selected: "max" },
     { efforts: ["minimal", "medium", "xhigh"], selected: "medium" },
   ]) {
@@ -1680,17 +2534,33 @@ test("a catalog model's reasoning effort is Host's offered efforts and its choic
   for (const reasoningEffort of [
     undefined,
     { efforts: ["high"], selected: "high" },
-    { efforts: ["low", "low"], selected: null },
-    { efforts: ["none", "high"], selected: null },
-    { efforts: ["low", "turbo"], selected: null },
+    { efforts: ["low", "low"], selected: "low" },
+    { efforts: ["none", "high"], selected: "high" },
+    { efforts: ["low", "turbo"], selected: "low" },
     { efforts: ["low", "high"], selected: "max" },
+    { efforts: ["low", "high"], selected: null },
     { efforts: ["low", "high"] },
-    { efforts: ["low", "high"], selected: null, default: "high" },
+    { efforts: ["low", "high"], selected: "high", default: "high" },
   ]) {
     const candidate = clone(fixture);
     const model = candidate.models.providers[0].models[0];
     if (reasoningEffort === undefined) delete model.reasoningEffort;
     else model.reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeAppSnapshot(candidate));
+  }
+});
+
+test("a Task shows the effort of its next Run, or none", () => {
+  for (const reasoningEffort of [null, "minimal", "medium", "max"]) {
+    const candidate = clone(fixture);
+    candidate.tasks[0].reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const reasoningEffort of [undefined, "none", "unset", "", 1]) {
+    const candidate = clone(fixture);
+    if (reasoningEffort === undefined)
+      delete candidate.tasks[0].reasoningEffort;
+    else candidate.tasks[0].reasoningEffort = reasoningEffort;
     assert.throws(() => decodeAppSnapshot(candidate));
   }
 });
@@ -1767,6 +2637,9 @@ test("file references expose only preview identity and presentation", () => {
       bash: null,
       presentation: null,
       errorDetail: null,
+      mcpToolName: null,
+      connectorNamespace: null,
+      approvalRequestId: null,
       input: "{}",
       progress: "",
       content: "ok",
@@ -2004,7 +2877,8 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
       modelError: null,
       environmentFault: fault,
       recordingIncomplete: false,
-      feedback: { guidance, reason: null, offerInputPreparation: true },
+      feedback: { guidance, reason: null },
+      executionLoss: null,
     };
     return value;
   };
@@ -2023,11 +2897,8 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
   for (const [fault, guidance] of [
     [connector, "review_connector"],
     [folder, "review_workspace"],
-    [
-      { ...folder, kind: "command_start", code: "spawn_failed" },
-      "prepare_retry",
-    ],
-    [null, "prepare_retry"],
+    [{ ...folder, kind: "command_start", code: "spawn_failed" }, "none"],
+    [null, "none"],
   ]) {
     const value = terminal(fault, guidance);
     assert.deepEqual(
@@ -2039,7 +2910,7 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
     // A fault belongs to the breaker's cause.
     terminal(folder, "review_workspace", "tool_failure"),
     // Guidance follows the fault.
-    terminal(connector, "prepare_retry"),
+    terminal(connector, "none"),
     terminal(null, "review_connector"),
     terminal(folder, "review_connector"),
     // Only a connector names a connector.
@@ -2050,9 +2921,416 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
     terminal({ ...folder, code: "x".repeat(65) }, "review_workspace"),
   ])
     assert.throws(() => decodeAppSnapshot(value));
-  const missing = terminal(null, "prepare_retry");
+  const missing = terminal(null, "none");
   delete missing.tasks[0].runs[0].terminal.environmentFault;
   assert.throws(() => decodeAppSnapshot(missing), /expected keys/);
+});
+
+test("Run feedback is guidance and reason only: the retired input preparation is rejected", () => {
+  const value = endedFixture("failed", terminal("failed", "agent_failure"));
+  const run = value.tasks[0].runs[0];
+  assert.deepEqual(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback,
+    { guidance: "none", reason: null },
+  );
+  for (const offerInputPreparation of [true, false]) {
+    run.terminal.feedback = {
+      guidance: "none",
+      reason: null,
+      offerInputPreparation,
+    };
+    assert.throws(
+      () => decodeAppSnapshot(value),
+      /feedback: expected keys mismatch; missing \(0\): none; unexpected fields: 1/,
+    );
+  }
+  run.terminal.feedback = { guidance: "prepare_retry", reason: null };
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /feedback\.guidance: unexpected value for enum/,
+  );
+});
+
+test("an execution loss is recorded only for the turn a lost execution process took", () => {
+  const ended = (outcome, cause, executionLoss) =>
+    endedFixture(outcome, { ...terminal(outcome, cause), executionLoss });
+  for (const loss of [null, "resource_exhaustion", "unexpected"])
+    assert.equal(
+      decodeAppSnapshot(ended("interrupted", "session_close", loss)).tasks[0]
+        .runs[0].terminal.executionLoss,
+      loss,
+    );
+  for (const value of [
+    ended("interrupted", "app_shutdown", "unexpected"),
+    ended("failed", "agent_failure", "resource_exhaustion"),
+    ended("cancelled", "user_cancel", "unexpected"),
+    ended("completed", null, "resource_exhaustion"),
+  ])
+    assert.throws(
+      () => decodeAppSnapshot(value),
+      /an execution loss belongs to a turn its process took/,
+    );
+  assert.throws(
+    () => decodeAppSnapshot(ended("interrupted", "session_close", "crashed")),
+    /executionLoss: unexpected value for enum/,
+  );
+  const missing = ended("interrupted", "session_close", null);
+  delete missing.tasks[0].runs[0].terminal.executionLoss;
+  assert.throws(
+    () => decodeAppSnapshot(missing),
+    /terminal: expected keys mismatch; missing \(1\): executionLoss/,
+  );
+});
+
+test("the Renderer allows an execution loss exactly where the Host's history and restore do", () => {
+  // The same table the Host's restore is tested against
+  // (src/product/task/persistence.zig), and the rule its store's triggers
+  // hold: a loss belongs to a turn that ended interrupted because its
+  // Session closed.
+  const cases = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/task/execution_loss_terminals.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(cases.length >= 8);
+  for (const { phase, outcome, cause, executionLoss, legal } of cases) {
+    const value = endedFixture(phase, {
+      ...terminal(outcome, cause),
+      executionLoss,
+    });
+    if (legal)
+      assert.equal(
+        decodeAppSnapshot(value).tasks[0].runs[0].terminal.executionLoss,
+        executionLoss,
+      );
+    else assert.throws(() => decodeAppSnapshot(value));
+  }
+});
+
+test("a retry's Run says only that it is one, and its manifest excerpt is empty", () => {
+  const value = endedFixture("failed", terminal("failed", "agent_failure"));
+  const run = value.tasks[0].runs[0];
+  run.input = { kind: "retry" };
+  assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].input, {
+    kind: "retry",
+  });
+  for (const extra of [{ text: "" }, { redacted: false }]) {
+    run.input = { kind: "retry", ...extra };
+    assert.throws(() => decodeAppSnapshot(value), /input: expected keys/);
+  }
+  const view = productViewFixture(fixture);
+  view.taskPage.runManifest[0].excerpt = "";
+  assert.equal(decodeAppSnapshot(view).taskPage.runManifest[0].excerpt, "");
+});
+
+test("a goal is what the Host tells of it, and its rounds are Runs without a message", () => {
+  const goals = hostFixture("task-goal");
+  const value = endedFixture("failed", terminal("failed", "agent_failure"));
+  const task = value.tasks[0];
+  assert.equal("goal" in decodeAppSnapshot(value).tasks[0], false);
+  for (const goal of goals) {
+    task.goal = goal;
+    assert.deepEqual(decodeAppSnapshot(value).tasks[0].goal, goal);
+  }
+  for (const wrong of [
+    null,
+    { ...goals[0], stopped: "done" },
+    { ...goals[0], runId: "1" },
+    { ...goals[0], rounds: -1 },
+  ]) {
+    task.goal = wrong;
+    assert.throws(() => decodeAppSnapshot(value));
+  }
+  delete task.goal;
+  task.runs[0].input = { kind: "goal" };
+  assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].input, {
+    kind: "goal",
+  });
+  task.runs[0].input = { kind: "goal", text: "" };
+  assert.throws(() => decodeAppSnapshot(value), /input: expected keys/);
+  // One that waits is nobody's message, and is never told.
+  task.runs[0].input = { kind: "retry" };
+  task.inputSubmissions = hostFixture("messages-returned").slice(0, 1);
+  decodeAppSnapshot(value);
+  task.inputSubmissions[0].input = { kind: "goal" };
+  assert.throws(() => decodeAppSnapshot(value), /unexpected goal round/);
+});
+
+test("a Run's recovery is the Host's offer to retry or continue, or why a lost turn cannot be, and only for an ended turn", () => {
+  const value = endedFixture("interrupted", {
+    ...terminal("interrupted", "session_close"),
+    executionLoss: "unexpected",
+  });
+  const run = value.tasks[0].runs[0];
+  for (const recovery of [
+    null,
+    { action: "retry", blocker: null },
+    { action: "continue", blocker: null },
+    { action: null, blocker: "insertion_unknown" },
+    { action: null, blocker: "request_unavailable" },
+    { action: null, blocker: "record_unavailable" },
+  ]) {
+    run.recovery = recovery;
+    assert.deepEqual(
+      decodeAppSnapshot(value).tasks[0].runs[0].recovery,
+      recovery,
+    );
+  }
+  // A Run that simply ended carries its recovery the same way.
+  const failed = endedFixture("failed", terminal("failed", "agent_failure"));
+  failed.tasks[0].runs[0].recovery = { action: "continue", blocker: null };
+  assert.deepEqual(decodeAppSnapshot(failed).tasks[0].runs[0].recovery, {
+    action: "continue",
+    blocker: null,
+  });
+  for (const [recovery, pattern] of [
+    // An offered recovery has nothing blocking it.
+    [
+      { action: "continue", blocker: "insertion_unknown" },
+      /recovery\.blocker: an offered recovery has no blocker/,
+    ],
+    [
+      { action: "retry", blocker: "insertion_unknown" },
+      /recovery\.blocker: an offered recovery has no blocker/,
+    ],
+    [{ action: null, blocker: null }, /recovery\.blocker/],
+    [{ action: null, blocker: "future" }, /recovery\.blocker/],
+    [{ action: "resume", blocker: null }, /recovery\.action/],
+    [{ action: "continue" }, /recovery: expected keys/],
+    [
+      { action: "continue", blocker: null, text: "go on" },
+      /recovery: expected keys/,
+    ],
+    ["continue", /recovery: expected object/],
+  ]) {
+    run.recovery = recovery;
+    assert.throws(() => decodeAppSnapshot(value), pattern);
+  }
+  delete run.recovery;
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /expected keys mismatch; missing \(1\): recovery/,
+  );
+  // The running fixture Run has not ended, so nothing can be offered for it.
+  for (const recovery of [
+    { action: "continue", blocker: null },
+    { action: null, blocker: "record_unavailable" },
+  ]) {
+    const running = clone(fixture);
+    running.tasks[0].runs[0].recovery = recovery;
+    assert.throws(
+      () => decodeAppSnapshot(running),
+      /recovery: only an ended turn offers a recovery/,
+    );
+  }
+});
+
+test("a Run says whether the model has lost it for good, and only one the Conversation left out with no recovery can be", () => {
+  const value = endedFixture("interrupted", {
+    ...terminal("interrupted", "session_close"),
+    executionLoss: "unexpected",
+  });
+  const run = value.tasks[0].runs[0];
+  for (const conversationCoverage of ["included", "excluded"]) {
+    run.conversationCoverage = conversationCoverage;
+    run.forgotten = false;
+    assert.equal(decodeAppSnapshot(value).tasks[0].runs[0].forgotten, false);
+  }
+  run.forgotten = true;
+  assert.equal(decodeAppSnapshot(value).tasks[0].runs[0].forgotten, true);
+  const refused =
+    /forgotten: only an excluded turn with no recovery is forgotten/;
+  for (const recovery of [
+    { action: "continue", blocker: null },
+    { action: null, blocker: "record_unavailable" },
+  ]) {
+    run.recovery = recovery;
+    assert.throws(() => decodeAppSnapshot(value), refused);
+  }
+  run.recovery = null;
+  run.conversationCoverage = "included";
+  assert.throws(() => decodeAppSnapshot(value), refused);
+  run.forgotten = "true";
+  assert.throws(() => decodeAppSnapshot(value), /forgotten: expected boolean/);
+  delete run.forgotten;
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /expected keys mismatch; missing \(1\): forgotten/,
+  );
+});
+
+test("a Run says how it left the shared conversation, and nothing when it did not", () => {
+  const value = endedFixture("completed", terminal("completed"));
+  const run = value.tasks[0].runs[0];
+  assert.equal(
+    "leftConversation" in decodeAppSnapshot(value).tasks[0].runs[0],
+    false,
+  );
+  for (const conversationCoverage of ["included", "excluded"])
+    for (const leftConversation of ["rewound", "not_saved"]) {
+      Object.assign(run, { conversationCoverage, leftConversation });
+      assert.equal(
+        decodeAppSnapshot(value).tasks[0].runs[0].leftConversation,
+        leftConversation,
+      );
+    }
+  for (const leftConversation of [null, "saved", true]) {
+    run.leftConversation = leftConversation;
+    assert.throws(() => decodeAppSnapshot(value), /leftConversation/);
+  }
+});
+
+test("an ended Run says how many files still come and how many will not, and nothing when there are none", () => {
+  const value = endedFixture("stopped", terminal("stopped"));
+  const run = value.tasks[0].runs[0];
+  assert.equal("mediaJobs" in decodeAppSnapshot(value).tasks[0].runs[0], false);
+  // As the Host writes it (src/product/control/runtime.zig, "media fetch").
+  const mediaJobs = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/media-jobs.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  run.mediaJobs = mediaJobs;
+  assert.deepEqual(
+    decodeAppSnapshot(value).tasks[0].runs[0].mediaJobs,
+    mediaJobs,
+  );
+  for (const invalid of [
+    null,
+    { video: mediaJobs.video },
+    { ...mediaJobs, audio: { ...mediaJobs.audio, making: -1 } },
+    { ...mediaJobs, audio: { ...mediaJobs.audio, id: "vid_1" } },
+    { ...mediaJobs, audio: { making: 0, lost: 0 } },
+  ]) {
+    run.mediaJobs = invalid;
+    assert.throws(() => decodeAppSnapshot(value), /mediaJobs/);
+  }
+});
+
+test("the snapshot context says what starting the execution process meets now", () => {
+  for (const availability of ["available", "held", "deferred", "paused"])
+    for (const restartAvailable of availability === "available"
+      ? [false]
+      : [false, true]) {
+      const value = clone(fixture);
+      value.execution = { availability, restartAvailable };
+      assert.deepEqual(decodeAppSnapshot(value).execution, value.execution);
+    }
+  for (const refusal of ["shared_folder_moved", "shared_folder_unusable"]) {
+    const value = clone(fixture);
+    value.execution = {
+      availability: "paused",
+      restartAvailable: true,
+      refusal,
+    };
+    assert.deepEqual(decodeAppSnapshot(value).execution, value.execution);
+  }
+  for (const [execution, pattern] of [
+    // Nothing holds starts back, so there is nothing to restart.
+    [
+      { availability: "available", restartAvailable: true },
+      /execution: nothing holds starts back/,
+    ],
+    [
+      { availability: "stopped", restartAvailable: false },
+      /execution\.availability: unexpected value for enum/,
+    ],
+    [
+      { availability: "paused", restartAvailable: "yes" },
+      /execution\.restartAvailable: expected boolean/,
+    ],
+    [{ availability: "paused" }, /execution: expected keys/],
+    // Only a refusal pauses starts for a reason, and only a known one.
+    [
+      {
+        availability: "held",
+        restartAvailable: true,
+        refusal: "shared_folder_moved",
+      },
+      /execution: a refusal pauses starts/,
+    ],
+    [
+      { availability: "paused", restartAvailable: true, refusal: null },
+      /execution\.refusal/,
+    ],
+    [
+      { availability: "paused", restartAvailable: true, reason: "lost" },
+      /execution: expected keys/,
+    ],
+    [null, /execution: expected object/],
+  ]) {
+    const value = clone(fixture);
+    value.execution = execution;
+    assert.throws(() => decodeAppSnapshot(value), pattern);
+  }
+  const view = productViewFixture(fixture);
+  delete view.context.execution;
+  assert.throws(
+    () => decodeScopedSnapshot(view),
+    /\$\.context: expected keys mismatch; missing \(1\): execution/,
+  );
+});
+
+test("a message stopped before it started may keep its copy for one resend, as a failed one may", () => {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  const submission = (operationId) => ({
+    operationId,
+    receivedAtUnixMs: "1792390000000",
+    presentationOrder: null,
+    anchorRunId: task.runs[0].id,
+    afterOutputCount: 0,
+  });
+  task.inputSubmissions = [
+    {
+      submission: submission("stopped"),
+      input: { kind: "text", text: "later", redacted: false },
+      state: "cancelled",
+      reason: null,
+      queue: null,
+      retryAvailable: true,
+    },
+    {
+      submission: submission("failed"),
+      input: { kind: "text", text: "refused", redacted: false },
+      state: "failed",
+      reason: "previous_run_ended",
+      queue: null,
+      retryAvailable: true,
+    },
+  ];
+  assert.deepEqual(decodeAppSnapshot(value), value);
+  // Without its copy, a stopped message can still be deleted, not resent.
+  const withoutCopy = clone(value);
+  delete withoutCopy.tasks[0].inputSubmissions[0].retryAvailable;
+  assert.deepEqual(decodeAppSnapshot(withoutCopy), withoutCopy);
+  for (const change of [
+    (input) => (input.retryAvailable = false),
+    (input) => (input.state = "interrupted"),
+    (input) => {
+      input.state = "waiting";
+      input.queue = {
+        phase: "queued",
+        insertBlocker: null,
+        insertNotice: null,
+      };
+    },
+  ]) {
+    const invalid = clone(value);
+    change(invalid.tasks[0].inputSubmissions[0]);
+    assert.throws(
+      () => decodeAppSnapshot(invalid),
+      /Retry requires a failed or stopped input/,
+    );
+  }
 });
 
 test("Task model intent is a source-qualified durable fact independent of installed and default models", () => {
@@ -2268,6 +3546,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
         modelRef: { sourceId: "metask", modelId: "fixture-model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -2297,6 +3576,18 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     },
   ];
   assert.deepEqual(decodeAppSnapshot(scheduled), scheduled);
+  for (const reasoningEffort of ["low", "max"]) {
+    const kept = clone(scheduled);
+    kept.scheduledTasks[0].binding.reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeAppSnapshot(kept), kept);
+  }
+  for (const reasoningEffort of [undefined, "none", "unset", 1]) {
+    const unknown = clone(scheduled);
+    if (reasoningEffort === undefined)
+      delete unknown.scheduledTasks[0].binding.reasoningEffort;
+    else unknown.scheduledTasks[0].binding.reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeAppSnapshot(unknown), /reasoningEffort/);
+  }
 
   const blockerHistory = clone(scheduled);
   blockerHistory.scheduledTasks[0].occurrences = JSON.parse(
@@ -2458,6 +3749,7 @@ test("MCP management is capability-gated and identity checked", () => {
     applyFailureCount: 0,
     runtimeUncertain: false,
     runtimeTimeoutLimitMs: 120000,
+    closeWarning: null,
     authorizationOperation: { kind: "idle" },
     desiredGeneration: "1",
     runtimeAlignment: "current",
@@ -2489,8 +3781,14 @@ test("MCP management is capability-gated and identity checked", () => {
         runtimeStatus: "ready",
         connectionRecovery: null,
         newTaskAccess: "available",
-        safeDiagnostic: "",
-        connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+        diagnostic: null,
+        connectionTest: {
+          status: "untested",
+          toolCount: 0,
+          issueCount: 0,
+          diagnostic: null,
+          httpStatus: null,
+        },
         authorizationFailure: null,
         tools: [
           {
@@ -2527,14 +3825,96 @@ test("MCP management is capability-gated and identity checked", () => {
         runtimeStatus: "needs_authentication",
         connectionRecovery: null,
         newTaskAccess: "unavailable",
-        safeDiagnostic: "Sign in again.",
-        connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+        diagnostic: "credential_unavailable",
+        connectionTest: {
+          status: "untested",
+          toolCount: 0,
+          issueCount: 0,
+          diagnostic: null,
+          httpStatus: null,
+        },
         authorizationFailure: null,
         tools: [],
       },
     ],
   };
   assert.deepEqual(decodeAppSnapshot(withMcp), withMcp);
+  // Every reason code Product writes decodes: the Zig MCP tests check that
+  // Product writes exactly the codes of this shared fixture. A sentence, as
+  // Product wrote before PR 5, never does.
+  const diagnostics = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(diagnostics.length >= 19);
+  for (const diagnostic of diagnostics) {
+    const coded = clone(withMcp);
+    coded.mcp.servers[1].diagnostic = diagnostic;
+    assert.deepEqual(decodeAppSnapshot(coded), coded);
+  }
+  const sentence = clone(withMcp);
+  sentence.mcp.servers[1].diagnostic = "Server is unavailable";
+  assert.throws(() => decodeAppSnapshot(sentence), /diagnostic/);
+
+  // A connection test's result: a failure names its cause with a row's
+  // reason code, and the failing HTTP status when one was observed; no
+  // other result carries either.
+  for (const connectionTest of [
+    {
+      status: "failed",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: "server_unavailable",
+      httpStatus: 503,
+    },
+    {
+      status: "failed",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: "process_stdio_closed",
+      httpStatus: null,
+    },
+    {
+      status: "connected",
+      toolCount: 1,
+      issueCount: 1,
+      diagnostic: null,
+      httpStatus: null,
+    },
+    {
+      status: "unavailable",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
+  ]) {
+    const tested = clone(withMcp);
+    tested.mcp.servers[0].connectionTest = connectionTest;
+    assert.deepEqual(decodeAppSnapshot(tested), tested);
+  }
+  for (const [connectionTest, field] of [
+    [{ status: "failed", diagnostic: null, httpStatus: null }, /diagnostic/],
+    [{ status: "connected", diagnostic: "server_unavailable" }, /diagnostic/],
+    [{ status: "unavailable", httpStatus: 503 }, /httpStatus/],
+    [
+      { status: "failed", diagnostic: "server_unavailable", httpStatus: 700 },
+      /httpStatus/,
+    ],
+    [{ status: "failed", diagnostic: "Server is unavailable" }, /diagnostic/],
+  ]) {
+    const invalid = clone(withMcp);
+    Object.assign(invalid.mcp.servers[0].connectionTest, connectionTest);
+    assert.throws(() => decodeAppSnapshot(invalid), field);
+  }
+  const countOnly = clone(withMcp);
+  delete countOnly.mcp.servers[0].connectionTest.diagnostic;
+  assert.throws(() => decodeAppSnapshot(countOnly), /connectionTest/);
 
   for (const limit of [
     undefined,
@@ -2875,6 +4255,75 @@ test("Execution command acknowledgements stay outside the Account error domain",
   );
 });
 
+test("a provider create's receipt names the committed source only when accepted, and always its epoch", () => {
+  const wire = readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  );
+  const accepted = JSON.parse(wire);
+  assert.deepEqual(decodeProviderCreateResult(accepted), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+    provider: {
+      id: "custom-provider-0123456789abcdef0123456789abcdef",
+      providerRevision: "7",
+      sourceGeneration: "11",
+      catalogGeneration: "13",
+    },
+    securityEpoch: "2",
+  });
+  const refused = {
+    accepted: false,
+    errorCode: "credential_store_write_failed",
+    attemptId: null,
+    provider: null,
+    securityEpoch: "3",
+  };
+  assert.deepEqual(decodeProviderCreateResult(refused), refused);
+  const rejects = (value, pattern) =>
+    assert.throws(() => decodeProviderCreateResult(value), pattern);
+  // Accepted names its source; refused names none.
+  rejects({ ...accepted, provider: null }, /expected object/);
+  rejects(
+    { ...refused, provider: accepted.provider },
+    /a refused create names no source/,
+  );
+  // Every key, always: the epoch too, refused or not.
+  const { provider: _provider, ...withoutProvider } = accepted;
+  rejects(withoutProvider, /expected keys mismatch/);
+  const { securityEpoch: _epoch, ...withoutEpoch } = refused;
+  rejects(withoutEpoch, /expected keys mismatch/);
+  rejects({ ...accepted, extra: true }, /expected keys mismatch/);
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, displayName: "x" } },
+    /expected keys mismatch/,
+  );
+  // The epoch and the generations are positive u64 wire integers, as in a snapshot.
+  rejects({ ...accepted, securityEpoch: "0" }, /positive/);
+  rejects({ ...refused, securityEpoch: 3 }, /expected string/);
+  for (const key of [
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ])
+    rejects(
+      { ...accepted, provider: { ...accepted.provider, [key]: "0" } },
+      /positive/,
+    );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "" } },
+    /invalid source identity/,
+  );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "x".repeat(129) } },
+    /invalid source identity/,
+  );
+  // The Execution result's own rules still hold.
+  rejects({ ...accepted, errorCode: "custom_provider_invalid" }, /must agree/);
+  rejects({ ...refused, attemptId: "4" }, /expected null/);
+});
+
 test("Task metadata mutation acknowledgements are identity-checked and exact", () => {
   assert.deepEqual(
     decodeTaskCreateResult({
@@ -2893,6 +4342,22 @@ test("Task metadata mutation acknowledgements are identity-checked and exact", (
       mcpAuthority: { kind: "ready", selection: "none" },
       reason: null,
     },
+  );
+  // The first message of a shared Task opens its Session: until then nothing
+  // is known of its MCP servers.
+  const unopened = {
+    accepted: true,
+    taskId: "3",
+    bindingEpoch: "7",
+    projectId: null,
+    mcpAuthority: null,
+    reason: null,
+  };
+  assert.deepEqual(decodeTaskCreateResult(unopened), unopened);
+  for (const field of ["taskId", "bindingEpoch"])
+    assert.throws(() => decodeTaskCreateResult({ ...unopened, [field]: null }));
+  assert.throws(() =>
+    decodeTaskCreateResult({ ...unopened, reason: "catalog_loading" }),
   );
   assert.throws(
     () =>
@@ -3088,6 +4553,7 @@ test("Custom Provider readiness survives an isolated failed retest", () => {
     errorCode: "none",
     safeDiagnostic: "",
     summary: emptyAccountSummary,
+    avatarRevision: null,
   };
   const customMetadata = clone(snapshot.models.providers[0].models[0].metadata);
   snapshot.models = {
@@ -3160,6 +4626,27 @@ test("Conversation recovery projection is one coherent continuation state", () =
   task.continuationUnavailableReason = "session_recovery_required";
   task.continuationRecoveryAvailable = true;
   assert.deepEqual(decodeAppSnapshot(recoverable), recoverable);
+
+  // The size kept with its checkpoint is known before a Session is restored;
+  // what Core warned of ended with the Session it warned in.
+  const measured = clone(recoverable);
+  measured.tasks[0].context.usage = {
+    usedTokens: "90000",
+    windowTokens: "200000",
+  };
+  assert.deepEqual(decodeAppSnapshot(measured), measured);
+  measured.tasks[0].context.pressure = {
+    sourceRunId: "7",
+    currentTokens: "90000",
+    warningThreshold: "80000",
+    autoCompactThreshold: "95000",
+    blockingLimit: "99000",
+    severity: "warning",
+  };
+  assert.throws(
+    () => decodeAppSnapshot(measured),
+    /detached Task cannot expose Conversation context observations/,
+  );
 
   const restoring = clone(recoverable);
   restoring.tasks[0].activeOperation = { kind: "restore", id: "12" };
@@ -3324,24 +4811,43 @@ test("Agent output activity and Conversation context are strict typed facts", ()
     max: "3",
     delayMs: "250",
   };
-  observed.tasks[0].context = {
-    pressure: {
-      sourceRunId: "7",
-      currentTokens: "90",
-      warningThreshold: "80",
-      autoCompactThreshold: "100",
-      blockingLimit: "120",
-      severity: "warning",
-    },
-    lastAutoCompact: {
-      sourceRunId: "7",
-      dropped: "4",
-      kept: "8",
-      beforeTokens: "110",
-      afterTokens: "70",
-    },
-  };
+  // What the Host's own serializer writes, held to this file by its test.
+  const context = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/conversation-context.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(context.usage.windowTokens, "128");
+  assert.equal(context.pressure.severity, "warning");
+  observed.tasks[0].context = context;
+  observed.tasks[0].runs[0].contextCompacted = true;
   assert.deepEqual(decodeAppSnapshot(observed), observed);
+  for (const contextCompacted of [undefined, null, 1]) {
+    const invalid = clone(observed);
+    invalid.tasks[0].runs[0].contextCompacted = contextCompacted;
+    assert.throws(() => decodeAppSnapshot(invalid), /contextCompacted/);
+  }
+
+  for (const [usage, expected] of [
+    [{ ...context.usage, windowTokens: "0" }, /windowTokens/],
+    [{ ...context.usage, usedTokens: 90 }, /usedTokens/],
+    [{ ...context.usage, usedTokens: "-1" }, /usedTokens/],
+    [{ ...context.usage, percent: "70" }, /expected keys/],
+    [undefined, /expected keys/],
+  ]) {
+    const invalid = clone(observed);
+    invalid.tasks[0].context.usage = usage;
+    if (usage === undefined) delete invalid.tasks[0].context.usage;
+    assert.throws(() => decodeAppSnapshot(invalid), expected);
+  }
+  // Core counts what it would send, which may be more than the window holds.
+  const over = clone(observed);
+  over.tasks[0].context.usage.usedTokens = "140";
+  assert.deepEqual(decodeAppSnapshot(over), over);
 
   const legacyOutput = clone(fixture);
   legacyOutput.tasks[0].runs[0].assistant = "legacy";
@@ -3391,7 +4897,7 @@ test("Agent output activity and Conversation context are strict typed facts", ()
   );
 
   const foreignContext = clone(observed);
-  foreignContext.tasks[0].context.lastAutoCompact.sourceRunId = "99";
+  foreignContext.tasks[0].context.pressure.sourceRunId = "99";
   assert.throws(
     () => decodeAppSnapshot(foreignContext),
     /must reference projected Run history/,
@@ -3647,6 +5153,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
       errorCode: "none",
       safeDiagnostic: "",
     },
+    vipLevel: 1,
   };
   assert.deepEqual(decodeAppSnapshot(readySummary), readySummary);
   for (const mutate of [
@@ -3686,6 +5193,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     errorCode: "none",
     safeDiagnostic: "",
     summary: emptyAccountSummary,
+    avatarRevision: null,
   };
   signedOut.models.availability = "needs_authentication";
   signedOut.models.providers[0].catalogState = "needs_authentication";
@@ -3799,6 +5307,9 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     bash: null,
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
+    approvalRequestId: null,
     input: "false",
     progress: "",
     content: "exit 1",
@@ -3866,6 +5377,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -3886,6 +5398,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3908,6 +5421,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3939,6 +5453,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -3955,6 +5470,52 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     scope: "exact_arguments",
   };
   assert.doesNotThrow(() => decodeAppSnapshot(sessionPermission));
+  // A card that allows only once may say why; nothing else may.
+  for (const onceOnly of ["reviewer_denied", "hidden_content", "runs_code"]) {
+    const once = clone(pendingPermission);
+    once.tasks[0].pendingUi.onceOnly = onceOnly;
+    assert.equal(decodeAppSnapshot(once).tasks[0].pendingUi.onceOnly, onceOnly);
+  }
+  for (const [mutate, message] of [
+    [(p) => (p.onceOnly = "denied_session"), /onceOnly/],
+    [(p) => delete p.onceOnly, /onceOnly/],
+    // A card that offers the remembered allow states no reason.
+    [
+      (p) => {
+        p.onceOnly = "hidden_content";
+        p.candidate = { ruleId: "rule-9", scope: "exact_arguments" };
+        p.availableChoices = ["deny_once", "allow_once", "allow_session"];
+      },
+      /allows once and offers nothing to remember/,
+    ],
+    // Nor a card without "allow once".
+    [
+      (p) => {
+        p.onceOnly = "hidden_content";
+        p.availableChoices = ["deny_once"];
+      },
+      /allows once and offers nothing to remember/,
+    ],
+    // Only built-in Bash runs code.
+    [
+      (p) => {
+        p.onceOnly = "runs_code";
+        p.toolNamespace = "mcp";
+      },
+      /runs_code belongs to built-in Bash/,
+    ],
+  ]) {
+    const refused = clone(pendingPermission);
+    mutate(refused.tasks[0].pendingUi);
+    assert.throws(() => decodeAppSnapshot(refused), message);
+  }
+  // No card offers a remembered denial: a Host that published one broke the contract.
+  const deniedSession = clone(sessionPermission);
+  deniedSession.tasks[0].pendingUi.availableChoices.push("deny_session");
+  assert.throws(
+    () => decodeAppSnapshot(deniedSession),
+    /pendingUi\.availableChoices\[3\]/,
+  );
 
   const filePermission = clone(sessionPermission);
   Object.assign(filePermission.tasks[0].pendingUi, {
@@ -4010,6 +5571,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4037,6 +5599,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4064,6 +5627,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "agent-request-11",
@@ -4106,6 +5670,9 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     bash: null,
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
+    approvalRequestId: null,
     input: "",
     progress: "",
     content: "done",
@@ -4396,7 +5963,7 @@ test("a sensitive read fixture matches the Host pending serializer and its remem
     [(value) => (value.remember.place = "anywhere"), /place/],
     [
       (value) => (value.availableChoices = ["deny_once", "allow_once"]),
-      /both Session choices/,
+      /the Session choice/,
     ],
     [
       (value) => (value.remember = { kind: "domain", host: "example.com" }),
@@ -4456,6 +6023,7 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -4593,8 +6161,16 @@ test("active input shared fixture preserves exact receipts and adoption history"
     terminal: terminal("failed"),
   });
   assert.throws(() => decodeAppSnapshot(failedSource));
+  // An edited message replaced the turn it went into, so no page has that Run.
   transferred.tasks[0].runs.pop();
-  assert.throws(() => decodeAppSnapshot(transferred));
+  Object.assign(transferred.tasks[0], {
+    currentRunId: "0",
+    currentRunPhase: null,
+    activeOperation: null,
+  });
+  assert.deepEqual(decodeAppSnapshot(transferred), transferred);
+  sourceRun.additionalInputs[0].transferredToRunId = "1";
+  assert.throws(() => decodeAppSnapshot(transferred), /later Run/);
   assert.throws(() => decodeSendInputResult(wire.accepted, "1", "other"));
   assert.throws(() =>
     decodeSendInputResult(
@@ -4785,10 +6361,22 @@ test("Task waiting input and reception metadata are strict safe projections", ()
       input: { kind: "text", text: "waiting", redacted: false },
       state: "waiting",
       reason: null,
+      queue: { phase: "queued", insertBlocker: "no_run", insertNotice: null },
     },
   ];
   assert.deepEqual(decodeAppSnapshot(value), value);
   for (const change of [
+    (t) => delete t.inputSubmissions[0].queue,
+    (t) => (t.inputSubmissions[0].queue.phase = "paused"),
+    (t) => (t.inputSubmissions[0].queue.insertBlocker = "busy"),
+    (t) => (t.inputSubmissions[0].queue.insertNotice = "too_late"),
+    (t) => {
+      // A notice belongs to a message back in the queue, not one being
+      // inserted.
+      t.inputSubmissions[0].queue.phase = "inserting";
+      t.inputSubmissions[0].queue.insertNotice = "resource_limit";
+    },
+    (t) => (t.inputSubmissions[0].state = "interrupted"),
     (t) => (t.inputAcceptance.reason = "task_busy"),
     (t) => (t.inputSubmissions[0].state = "submitting"),
     (t) => (t.inputSubmissions[0].reason = "capacity_reached"),
@@ -4804,7 +6392,10 @@ test("Task waiting input and reception metadata are strict safe projections", ()
     change(invalid.tasks[0]);
     assert.throws(() => decodeAppSnapshot(invalid));
   }
+  task.inputSubmissions[0].queue.insertNotice = "combined_input_too_large";
+  assert.deepEqual(decodeAppSnapshot(value), value);
   task.inputSubmissions[0].state = "interrupted";
+  task.inputSubmissions[0].queue = null;
   assert.deepEqual(decodeAppSnapshot(value), value);
 });
 
@@ -4853,7 +6444,6 @@ test("file preview admits only bounded ready original image descriptors", () => 
   );
   const decoded = decodeFilePreview(value);
   assert.equal(decoded.image.sizeBytes, 10485760);
-  assert.equal(decoded.image.chunkBytes, 262143);
   for (const invalid of [
     { ...value, state: "missing" },
     { ...value, state: "busy" },
@@ -4861,14 +6451,16 @@ test("file preview admits only bounded ready original image descriptors", () => 
     { ...value, truncated: true },
     ...[
       { mediaType: "image/svg+xml" },
-      { token: "file:///image.png" },
+      { address: "file:///image.png" },
+      { address: "https://native-sdk-app.localhost/preview/image.png" },
+      { version: "a1" },
+      { token: "0".repeat(48) },
       { sizeBytes: "10485761" },
       { sizeBytes: "01" },
       { width: 0 },
       { height: 8193 },
       { width: 4097, height: 4097 },
       { width: 1.5 },
-      { chunkBytes: "262144" },
       { securityEpoch: "0" },
       { dataBase64: "iVBORw0KGgo=" },
     ].map((change) => ({ ...value, image: { ...value.image, ...change } })),
@@ -4899,7 +6491,6 @@ test("file image preview matches the Host shared fixture", () => {
     image: {
       ...value.image,
       sizeBytes: Number(value.image.sizeBytes),
-      chunkBytes: Number(value.image.chunkBytes),
     },
   });
 });
@@ -4964,7 +6555,7 @@ test("disabled MCP management rejects a nonbaseline redaction state", () => {
   );
 });
 
-test("presentation anchors are strict and lossless for both messages and generated images", () => {
+test("presentation anchors are strict and lossless for both messages and outputs", () => {
   const value = clone(fixture);
   const run = value.tasks[0].runs[0];
   run.submission = {
@@ -4974,61 +6565,138 @@ test("presentation anchors are strict and lossless for both messages and generat
     afterOutputCount: 1,
     presentationOrder: "18446744073709551614",
   };
-  const tool = {
-    afterOutputCount: null,
-    id: "tool-1",
-    order: "1",
-    name: "Read",
-    bash: null,
-    presentation: null,
-    errorDetail: null,
-    input: "{}",
-    progress: "",
-    content: "ok",
-    state: "completed",
-    isError: false,
-    elapsedMs: "1",
-    inputTruncated: false,
-    progressTruncated: false,
-    contentTruncated: false,
-    redacted: false,
-  };
-  tool.fileRefs = [
+  run.outputs = [
     {
-      id: "image",
-      title: "",
+      id: "0a".repeat(16),
       displayPath: "image.png",
-      generatedImage: true,
-      presentationAnchor: {
+      kind: "image",
+      anchor: {
         afterOutputCount: 1,
         presentationOrder: "18446744073709551613",
       },
+      sizeBytes: "3",
+      contentVersion: "0a0a0a0a0a0a0a0a",
+      redacted: false,
     },
   ];
-  run.tools = [tool];
   assert.deepEqual(decodeAppSnapshot(value), value);
-  const video = clone(value);
-  const videoReference = video.tasks[0].runs[0].tools[0].fileRefs[0];
-  delete videoReference.generatedImage;
-  videoReference.generatedVideo = true;
-  videoReference.displayPath = "generated-videos/clip.mp4";
-  assert.deepEqual(decodeAppSnapshot(video), video);
-  const conflicting = clone(video);
-  conflicting.tasks[0].runs[0].tools[0].fileRefs[0].generatedImage = true;
-  assert.throws(() => decodeAppSnapshot(conflicting), /generated media/);
-  videoReference.presentationAnchor = null;
-  assert.throws(() => decodeAppSnapshot(video), /generated media/);
   for (const order of ["0", "18446744073709551616", 1, "01"]) {
     const candidate = clone(value);
-    candidate.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor.presentationOrder =
-      order;
+    candidate.tasks[0].runs[0].outputs[0].anchor.presentationOrder = order;
     assert.throws(() => decodeAppSnapshot(candidate));
   }
   const missing = clone(value);
   delete missing.tasks[0].runs[0].submission.presentationOrder;
   assert.throws(() => decodeAppSnapshot(missing), /presentationOrder/);
-  delete value.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor;
-  assert.throws(() => decodeAppSnapshot(value), /presentationAnchor/);
+  // An output always says whether it has a place.
+  const unplaced = clone(value);
+  delete unplaced.tasks[0].runs[0].outputs[0].anchor;
+  assert.throws(() => decodeAppSnapshot(unplaced));
+});
+
+test("an output is read by its kind and place, never by how it was made", () => {
+  const value = clone(fixture);
+  const run = value.tasks[0].runs[0];
+  const row = (values) => ({
+    id: "0a".repeat(16),
+    displayPath: "results/clip.mp4",
+    kind: "video",
+    anchor: null,
+    sizeBytes: "3",
+    contentVersion: "0a0a0a0a0a0a0a0a",
+    redacted: false,
+    ...values,
+  });
+  for (const output of [
+    row({}),
+    // From older history: a delivery with no kind or place, and media
+    // generated before outputs were read, with no bytes.
+    row({ kind: null }),
+    row({ sizeBytes: null, contentVersion: null }),
+    // A hidden path keeps its size alone.
+    row({ displayPath: "", redacted: true, contentVersion: null }),
+  ]) {
+    run.outputs = [output];
+    assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].outputs, [
+      output,
+    ]);
+  }
+  for (const output of [
+    row({ kind: null, sizeBytes: null, contentVersion: null }),
+    row({ kind: "file", sizeBytes: null, contentVersion: null }),
+    // A version is of the bytes the size is of, and of no hidden file.
+    row({ sizeBytes: null }),
+    row({ contentVersion: null }),
+    row({ displayPath: "", redacted: true }),
+    row({ contentVersion: "0A0a0a0a0a0a0a0a" }),
+    row({ contentVersion: "0a0a0a0a0a0a0a" }),
+    row({ contentVersion: "0a".repeat(32) }),
+    row({ contentVersion: 7 }),
+    row({ contentVersion: undefined }),
+    row({ kind: "document" }),
+    row({ generated: "video" }),
+    row({ fileReferenceId: "file-3-5-2-1" }),
+  ]) {
+    run.outputs = [output];
+    assert.throws(() => decodeAppSnapshot(value), JSON.stringify(output));
+  }
+  // A reference is only a reference.
+  run.outputs = [];
+  run.tools = [];
+  const reference = clone(value);
+  reference.tasks[0].runs[0].tools = [
+    {
+      afterOutputCount: null,
+      id: "tool-1",
+      order: "1",
+      name: "GenerateImage",
+      bash: null,
+      presentation: null,
+      errorDetail: null,
+      mcpToolName: null,
+      connectorNamespace: null,
+      approvalRequestId: null,
+      input: "{}",
+      progress: "",
+      content: "ok",
+      state: "completed",
+      isError: false,
+      elapsedMs: "1",
+      inputTruncated: false,
+      progressTruncated: false,
+      contentTruncated: false,
+      redacted: false,
+      fileRefs: [
+        {
+          id: "image",
+          title: "",
+          displayPath: "image.png",
+          generatedImage: true,
+        },
+      ],
+    },
+  ];
+  assert.throws(() => decodeAppSnapshot(reference));
+});
+
+// Outputs are shown by kind and place alone: no output contract carries how
+// a file became one.
+test("no output contract names how an output was made", () => {
+  const source = readFileSync(
+    new URL("../frontend/src/contracts/contracts.ts", import.meta.url),
+    "utf8",
+  );
+  for (const name of [
+    "OutputView",
+    "ConversationOutputView",
+    "FileReferenceView",
+    "RunFileReferences",
+  ]) {
+    const start = source.indexOf(`export type ${name} =`);
+    assert.notEqual(start, -1, name);
+    const end = source.indexOf("\nexport ", start + 1);
+    assert.doesNotMatch(source.slice(start, end), /generated/i, name);
+  }
 });
 
 test("handoff history keeps model advice separate from user and cancellation attribution", () => {
@@ -5044,6 +6712,7 @@ test("handoff history keeps model advice separate from user and cancellation att
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5094,6 +6763,7 @@ test("a review audit carries its time and usage, and refuses spending no review 
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5220,7 +6890,54 @@ test("a review audit carries its time and usage, and refuses spending no review 
   assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.state = "allowed_once";
   record.answeredBy = "policy";
+  record.policyBasis = "grant";
   assert.throws(() => decodeAppSnapshot(value), /superseded|review/);
+});
+
+test("a policy answer names why MetaWork's rules answered, and no other answer names a basis", () => {
+  // Product writes these exact records (task/view.zig pins them).
+  const records = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/permission-policy-records.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  value.tasks[0].uiHistory.push(...records);
+  assert.deepEqual(
+    decodeAppSnapshot(value)
+      .tasks[0].uiHistory.slice(-records.length)
+      .map((record) => [record.answeredBy, record.policyBasis]),
+    [
+      ["policy", "grant"],
+      ["policy", "hard_limit"],
+      ["policy", "user_named_host"],
+      ["reviewer", null],
+      ["user", null],
+    ],
+  );
+  const rejects = (index, change) => {
+    const broken = clone(value);
+    const tail = broken.tasks[0].uiHistory.length - records.length;
+    Object.assign(broken.tasks[0].uiHistory[tail + index], change);
+    assert.throws(() => decodeAppSnapshot(broken), /policy|basis/);
+  };
+  // A policy answer without its basis, or with one Product never writes.
+  rejects(0, { policyBasis: null });
+  rejects(0, { policyBasis: "whim" });
+  // Nobody else names one.
+  rejects(3, { policyBasis: "grant" });
+  rejects(4, { policyBasis: "hard_limit" });
+  // A hard limit only denies; a host the user wrote only allows.
+  rejects(1, { state: "allowed_once" });
+  rejects(2, { state: "denied" });
+  // A remembered choice does either.
+  const denied = clone(value);
+  denied.tasks[0].uiHistory.at(-records.length).state = "denied";
+  assert.doesNotThrow(() => decodeAppSnapshot(denied));
 });
 
 test("every review audit Product writes decodes, for each way a request ends at each review phase", () => {
@@ -5236,6 +6953,10 @@ test("every review audit Product writes decodes, for each way a request ends at 
     ),
   );
   assert.ok(shapes.length >= 16);
+  assert.ok(
+    shapes.some((shape) => shape.path === "unattended_reviewer_answer"),
+    "a scheduled run's reviewer answer is among Product's records",
+  );
   const usage = {
     input: "11",
     output: "7",
@@ -5245,6 +6966,9 @@ test("every review audit Product writes decodes, for each way a request ends at 
   for (const shape of shapes) {
     const value = clone(fixture);
     const reason = shape.review?.reason ? "A reviewer's reason." : null;
+    // The record sits in a Run like the one Product wrote it in: a
+    // scheduled occurrence's Run is noninteractive.
+    value.tasks[0].runs[0].permissionInteraction = shape.interaction;
     value.tasks[0].uiHistory.push({
       requestId: "18",
       runId: "7",
@@ -5256,6 +6980,7 @@ test("every review audit Product writes decodes, for each way a request ends at 
       detailTruncated: false,
       redacted: false,
       answeredBy: shape.answeredBy,
+      policyBasis: shape.policyBasis,
       reviewReason: shape.answeredBy === "reviewer" ? reason : null,
       agentRequestId: "",
       permission: null,
@@ -5273,6 +6998,16 @@ test("every review audit Product writes decodes, for each way a request ends at 
     assert.doesNotThrow(
       () => decodeAppSnapshot(value),
       `${shape.path} at ${shape.phase}`,
+    );
+    if (shape.path !== "unattended_reviewer_answer") continue;
+    // Product never writes the reviewer's refusal in an unattended Run: a
+    // step it would refuse there goes to a person.
+    const refused = clone(value);
+    Object.assign(refused.tasks[0].uiHistory.at(-1), { state: "denied" });
+    refused.tasks[0].uiHistory.at(-1).review.outcome = "deny";
+    assert.throws(
+      () => decodeAppSnapshot(refused),
+      /unattended Run's reviewer only allows once/,
     );
   }
 });
@@ -5547,4 +7282,154 @@ test("handoff contracts distinguish an empty confirmed history, ambiguous defaul
     existing: true,
   };
   assert.deepEqual(decodeTaskCreateResult(result), result);
+});
+
+test("insert, withdraw and delete results name the message and say why not", () => {
+  const identity = { taskId: "3", operationId: "op-1" };
+  assert.deepEqual(
+    decodeInsertInputResult(
+      { ...identity, accepted: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, accepted: true, reason: null },
+  );
+  for (const reason of ["skill_run", "not_waiting", "task_unavailable"])
+    assert.equal(
+      decodeInsertInputResult(
+        { ...identity, accepted: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
+  assert.equal(
+    decodeWithdrawInputResult(
+      { ...identity, withdrawn: false, reason: "starting" },
+      "3",
+      "op-1",
+    ).reason,
+    "starting",
+  );
+  // A queued message taken back to edit stops, or says why not.
+  assert.deepEqual(
+    decodeStopInputResult(
+      { ...identity, stopped: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, stopped: true, reason: null },
+  );
+  for (const reason of ["not_waiting", "starting", "task_unavailable"])
+    assert.equal(
+      decodeStopInputResult(
+        { ...identity, stopped: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
+  // A message the user stopped is deleted from the record, or says why not.
+  assert.deepEqual(
+    decodeDeleteInputResult(
+      { ...identity, deleted: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, deleted: true, reason: null },
+  );
+  for (const reason of ["not_stopped", "task_unavailable"])
+    assert.equal(
+      decodeDeleteInputResult(
+        { ...identity, deleted: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
+  for (const [decode, done, reason] of [
+    [decodeInsertInputResult, "accepted", "skill_run"],
+    [decodeWithdrawInputResult, "withdrawn", "starting"],
+    [decodeStopInputResult, "stopped", "starting"],
+    [decodeDeleteInputResult, "deleted", "not_stopped"],
+  ])
+    for (const invalid of [
+      { ...identity, [done]: true, reason },
+      { ...identity, [done]: false, reason: null },
+      { ...identity, [done]: false, reason: "too_late" },
+      { ...identity, operationId: "op-2", [done]: true, reason: null },
+      { ...identity, [done]: true, reason: null, runId: "4" },
+    ])
+      assert.throws(() => decode(invalid, "3", "op-1"));
+});
+
+test("nothing of what the Host says of messages it gave back, or of a conversation that is lost, is lost", () => {
+  const returned = { inputSubmissions: hostFixture("messages-returned") };
+  assert.deepEqual(decodedTaskFields(returned), returned);
+  const gone = hostFixture("conversation-lost");
+  assert.deepEqual(decodedTaskFields(gone, { atRest: true }), gone);
+});
+
+test("a message asked for in place of a Run is accepted, or says why that Run goes on", () => {
+  const identity = { taskId: "3", operationId: "op-1" };
+  const decode = (result) =>
+    decodeInterruptInputResult({ ...identity, ...result }, "3", "op-1");
+  assert.deepEqual(decode({ accepted: true, reason: null }), {
+    ...identity,
+    accepted: true,
+    reason: null,
+  });
+  for (const reason of [
+    "run_changed",
+    "history_unconfirmed",
+    "run_finishing",
+    "not_waiting",
+    "task_unavailable",
+  ])
+    assert.equal(decode({ accepted: false, reason }).reason, reason);
+  for (const invalid of [
+    { accepted: true, reason: "run_changed" },
+    { accepted: false, reason: null },
+    { accepted: false, reason: "too_late" },
+    { accepted: true, reason: null, operationId: "op-2" },
+    { accepted: true, reason: null, runId: "4" },
+  ])
+    assert.throws(() => decode(invalid));
+  // An insert names no Run, so none can have changed, and stops none either.
+  for (const reason of ["run_changed", "history_unconfirmed"])
+    assert.throws(() =>
+      decodeInsertInputResult(
+        { ...identity, accepted: false, reason },
+        "3",
+        "op-1",
+      ),
+    );
+});
+
+test("a continuation is answered like any message, and refused when the turn cannot be continued", () => {
+  const rejected = {
+    taskId: "3",
+    operationId: "recover-1",
+    outcome: "rejected",
+    reason: "continue_unavailable",
+  };
+  assert.equal(
+    decodeSendInputResult(rejected, "3").reason,
+    "continue_unavailable",
+  );
+  assert.throws(() =>
+    decodeSendInputResult({ ...rejected, reason: "not_continuable" }, "3"),
+  );
+});
+
+test("an execution restart answers only with what it met", () => {
+  for (const outcome of ["resumed", "not_held", "shutting_down"])
+    assert.equal(decodeExecutionRestartResult({ outcome }), outcome);
+  for (const invalid of [
+    { outcome: "restarted" },
+    { outcome: "resumed", taskId: "3" },
+    {},
+    null,
+  ])
+    assert.throws(() => decodeExecutionRestartResult(invalid));
 });

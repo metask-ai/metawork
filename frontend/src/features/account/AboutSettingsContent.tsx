@@ -1,30 +1,40 @@
 import { useRef, useState } from "react";
-import { productVersion } from "./product-identity.ts";
-import type { UpdateView } from "../../contracts/contracts.ts";
+import { officialWebsite, productVersion } from "./product-identity.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
-import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
+import { presentUpdate, updatesShown, type Updates } from "./update-model.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 
 export function AboutSettingsContent({
   updates,
-  updateControls,
   onOpenExternalLink,
 }: {
-  updates: UpdateView;
-  updateControls: UpdateControls;
+  updates: Updates;
   onOpenExternalLink: (url: string) => Promise<boolean>;
 }) {
   const { t } = useI18n();
   const checkButton = useRef<HTMLButtonElement>(null);
   const [showCheck, setShowCheck] = useState(false);
-  const actions = useUpdateActions(updates, updateControls);
-  const linksDisabled = updateControls.disabled || actions.pending !== null;
+  // One browser handoff at a time; a failed one says so until the next.
+  const [linkPending, setLinkPending] = useState(false);
+  const [linkFailed, setLinkFailed] = useState(false);
+  const status = updates.status;
+  const view =
+    status !== null && updatesShown(status)
+      ? presentUpdate(status, desktopPlatform())
+      : null;
+  const canCheck = view !== null && view.canCheck && updates.pending === null;
 
-  function visit(open: () => Promise<boolean>) {
+  async function visit(url: string) {
+    if (linkPending) return;
     setShowCheck(false);
-    void actions.act("website", open);
+    setLinkPending(true);
+    setLinkFailed(false);
+    const opened = await onOpenExternalLink(url).catch(() => false);
+    setLinkPending(false);
+    setLinkFailed(!opened);
   }
 
   return (
@@ -38,29 +48,33 @@ export function AboutSettingsContent({
             </span>
           </div>
           <div className="settings-about-actions">
-            <Button
-              ref={checkButton}
-              size="sm"
-              variant="secondary"
-              disabled={actions.checkDisabled}
-              onClick={() => {
-                setShowCheck(true);
-                void actions.act("check");
-              }}
-            >
-              {t("updates.check")}
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={actions.browserDisabled}
-              onClick={() => {
-                setShowCheck(false);
-                void actions.downloadInBrowser();
-              }}
-            >
-              {t("updates.download")}
-            </Button>
+            {view !== null && (
+              <Button
+                ref={checkButton}
+                size="sm"
+                variant="secondary"
+                disabled={!canCheck}
+                onClick={() => {
+                  setLinkFailed(false);
+                  setShowCheck(true);
+                  updates.act("check");
+                }}
+              >
+                {t("updates.check")}
+              </Button>
+            )}
+            {/* Only where the in-app update cannot get the new version. */}
+            {(view === null || view.website) && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={linkPending}
+                onClick={() => void visit(officialWebsite)}
+              >
+                {t("updates.website")}
+                <Icon name="external-link" />
+              </Button>
+            )}
           </div>
         </div>
         <div className="settings-about-row">
@@ -69,8 +83,8 @@ export function AboutSettingsContent({
             <Button
               size="sm"
               variant="secondary"
-              disabled={linksDisabled}
-              onClick={() => visit(updateControls.website)}
+              disabled={linkPending}
+              onClick={() => void visit(officialWebsite)}
             >
               {t("about.visit_website")}
               <Icon name="external-link" />
@@ -78,13 +92,9 @@ export function AboutSettingsContent({
             <Button
               size="sm"
               variant="secondary"
-              disabled={linksDisabled}
+              disabled={linkPending}
               onClick={() =>
-                visit(() =>
-                  onOpenExternalLink(
-                    "https://metawork.metask-ai.com/contact.html",
-                  ),
-                )
+                void visit("https://metawork.metask-ai.com/contact.html")
               }
             >
               {t("about.contact_us")}
@@ -93,18 +103,18 @@ export function AboutSettingsContent({
           </div>
         </div>
       </div>
-      {!showCheck && actions.commandError && (
+      {linkFailed && (
         <p role="alert" className="about-update-error">
-          {actions.commandError}
+          {t("about.browser_failed")}
         </p>
       )}
-      {showCheck && (
-        <CheckForUpdatesDialog
-          updates={updates}
-          actions={actions}
-          returnFocus={checkButton}
-        />
-      )}
+      <CheckForUpdatesDialog
+        open={showCheck}
+        onOpenChange={setShowCheck}
+        updates={updates}
+        returnFocus={checkButton}
+        onOpenWebsite={() => void visit(officialWebsite)}
+      />
     </>
   );
 }

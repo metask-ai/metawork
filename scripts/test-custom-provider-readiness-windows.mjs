@@ -123,7 +123,7 @@ try {
     );
   credentialTarget = nativeCredentialTarget(service, configuredProvider.id);
 
-  const registryPath = path.join(dataRoot, "account", "models.json");
+  const registryPath = path.join(dataRoot, "settings", "models.json");
   const registryBytes = await readFile(registryPath);
   if (registryBytes.includes(Buffer.from(credential)))
     throw new Error(

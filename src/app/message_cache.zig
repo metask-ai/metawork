@@ -74,12 +74,7 @@ pub const Opened = struct {
 /// could be set aside; otherwise a memory database for this run. A file a
 /// newer client wrote, or one that could not be opened for a passing reason,
 /// is never touched. Null only when not even memory works.
-pub fn open(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, sink: ?log.Sink) ?Opened {
-    const path = std.fs.path.join(allocator, &.{ directory, inbox.cache_database_name }) catch |err| {
-        log.storageOpenFailed(sink, .inbox, err);
-        return openMemory(io, allocator, sink);
-    };
-    defer allocator.free(path);
+pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, sink: ?log.Sink) ?Opened {
     const database = sqlite.Database.create(io, allocator, .{ .file = path }, &migrations) catch |err| db: {
         log.storageOpenFailed(sink, .inbox, err);
         switch (err) {
@@ -1409,6 +1404,22 @@ test "inbox cache: a page keeps to its size and text budget; changes go on from 
     try testing.expect(reads >= 2);
 }
 
+test "inbox cache: a merged migration never changes" {
+    // Name and SHA-256 of the SQL, one line each; a new migration appends its
+    // own. A cache that ran another text is thrown away and fetched again.
+    const merged = [_]struct { []const u8, []const u8 }{
+        .{ "message_cache", "a5a67059185a0d1b36f6e6592f40985aef4c74ee9e5620f2b3b719afacfbc2a9" },
+        .{ "rebuild_receipt_keys", "2bcf2c342bd445e715fe802bce228b0143649122d85bb231ce53ede30b1fbae1" },
+    };
+    try testing.expectEqual(merged.len, migrations.len);
+    for (migrations, merged) |migration, expected| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(migration.sql, &digest, .{});
+        try testing.expectEqualStrings(expected[0], migration.name);
+        try testing.expectEqualStrings(expected[1], &std.fmt.bytesToHex(digest, .lower));
+    }
+}
+
 test "inbox cache: upgrading v1 rebuilds each scope and preserves the connection owner" {
     var temp = testing.tmpDir(.{});
     defer temp.cleanup();
@@ -1438,7 +1449,7 @@ test "inbox cache: upgrading v1 rebuilds each scope and preserves the connection
         }, .expected_changes = .{ .exactly = scopes.len } }}) == .committed);
     }
 
-    const opened = open(testing.io, testing.allocator, dir, null).?;
+    const opened = open(testing.io, testing.allocator, path, null).?;
     defer opened.database.destroy() catch unreachable;
     try testing.expectEqual(Storage.persistent, opened.storage);
     try testing.expectEqual(migrations.len, opened.database.schemaVersion());
@@ -1474,7 +1485,7 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
     }
     {
         var records: log.testing.Records = .{ .only = .@"storage.open_failed" };
-        const opened = open(testing.io, testing.allocator, dir, records.sink()).?;
+        const opened = open(testing.io, testing.allocator, path, records.sink()).?;
         defer opened.database.destroy() catch unreachable;
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "inbox", .@"error" = "Corrupt", .origin = "unknown" });
         try testing.expectEqual(1, records.count);
@@ -1511,7 +1522,7 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
     const before = try temp.dir.statFile(testing.io, inbox.cache_database_name, .{});
     {
         var records: log.testing.Records = .{ .only = .@"storage.open_failed" };
-        const opened = open(testing.io, testing.allocator, dir, records.sink()).?;
+        const opened = open(testing.io, testing.allocator, path, records.sink()).?;
         defer opened.database.destroy() catch unreachable;
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "inbox", .@"error" = "VersionUnknown", .origin = "user" });
         try testing.expectEqual(1, records.count);

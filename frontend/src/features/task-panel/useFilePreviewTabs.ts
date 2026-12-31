@@ -6,31 +6,69 @@ import type {
   FileTarget,
 } from "../../contracts/contracts.ts";
 import {
-  createTaskPanelPreviewTab,
-  createTaskPanelWorkspaceTab,
+  taskPanelFileTarget,
+  type TaskPanelFileTab,
 } from "./task-panel-state.ts";
 type FilePreviewIdentity = {
   tabId: string;
   target: FileTarget;
   reference: FileReferenceView;
-  requestGeneration: number;
 };
 export type FilePreviewTabState =
   | (FilePreviewIdentity & {
       kind: "loading";
     })
   | (FilePreviewIdentity & {
-      kind: "ready";
+      kind: "ready" | "failed";
       preview: FilePreview;
-    })
-  | (FilePreviewIdentity & {
-      kind: "failed";
-      preview: FilePreview;
+      /** The file is being read again: `preview` is the read before it. */
+      rereading: boolean;
+      /** The picture that read gave, which takes over once it is decoded. */
+      next?: FilePreview;
     });
 type FilePreviewLoader = (
   target: FileTarget,
   options?: FilePreviewLoadOptions,
 ) => Promise<FilePreview>;
+
+const unreadable: FilePreview = {
+  state: "error",
+  content: "",
+  truncated: false,
+  redacted: false,
+};
+
+function release(resource: FilePreviewTabState | undefined) {
+  if (!resource || resource.kind === "loading") return;
+  resource.preview.release?.();
+  resource.next?.release?.();
+}
+
+/**
+ * Whether two reads gave the same content. What is shown then stays as it is:
+ * a player keeps playing, and nothing is highlighted, decoded or drawn again.
+ * One let go meanwhile, as by a player that failed, shows nothing to keep.
+ */
+function sameContent(shown: FilePreview, read: FilePreview): boolean {
+  const [had, has] = [shown, read].map(
+    ({ image, video, audio, document }) => image ?? video ?? audio ?? document,
+  );
+  return (
+    shown.state === "ready" &&
+    read.state === "ready" &&
+    shown.content === read.content &&
+    shown.truncated === read.truncated &&
+    shown.redacted === read.redacted &&
+    had?.version === has?.version &&
+    (had?.valid() ?? true)
+  );
+}
+
+/**
+ * What each file tab of the Task panel shows. Opening a file always reads it,
+ * whether or not its tab is open; selecting a tab reads nothing. A tab that
+ * already shows a result keeps it until the new read settles.
+ */
 export function useFilePreviewTabs(
   activeTaskId: string | null,
   validTabIds: ReadonlySet<string>,
@@ -53,112 +91,114 @@ export function useFilePreviewTabs(
     resourcesRef.current = next;
     setResourceState(next);
   }
-  function invalidate(tabId: string) {
+  /** Ends the tab's read under way: its answer no longer applies. */
+  function supersede(tabId: string): number {
     controllers.current.get(tabId)?.abort();
     controllers.current.delete(tabId);
-    const resource = resourcesRef.current[tabId];
-    if (resource && "preview" in resource) resource.preview.release?.();
-    generations.current.set(tabId, (generations.current.get(tabId) ?? 0) + 1);
+    const generation = (generations.current.get(tabId) ?? 0) + 1;
+    generations.current.set(tabId, generation);
+    return generation;
   }
-  function request(
+  function invalidate(tabId: string) {
+    supersede(tabId);
+    release(resourcesRef.current[tabId]);
+  }
+  async function read(
     tabId: string,
     target: FileTarget,
     reference: FileReferenceView,
   ) {
-    const { taskId } = target;
-    invalidate(tabId);
+    const generation = supersede(tabId);
     const controller = new AbortController();
     controllers.current.set(tabId, controller);
-    const requestGeneration = (generations.current.get(tabId) ?? 0) + 1;
-    generations.current.set(tabId, requestGeneration);
-    const identity: FilePreviewIdentity = {
-      tabId,
-      target,
-      reference,
-      requestGeneration,
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      generations.current.get(tabId) === generation &&
+      activeTaskIdRef.current === target.taskId;
+    const attempt = async () => {
+      try {
+        return await load(target, {
+          signal: controller.signal,
+          priority: "interactive",
+        });
+      } catch {
+        return unreadable;
+      }
     };
-    setResources((current) => ({
-      ...current,
-      [tabId]: { kind: "loading", ...identity },
-    }));
-    void load(target, { signal: controller.signal, priority: "interactive" })
-      .then((preview) => {
-        if (
-          controller.signal.aborted ||
-          generations.current.get(tabId) !== requestGeneration ||
-          activeTaskIdRef.current !== taskId
-        ) {
-          preview.release?.();
-          return;
-        }
-        setResources((current) => {
-          const resource = current[tabId];
-          if (!resource || resource.requestGeneration !== requestGeneration) {
-            preview.release?.();
-            return current;
-          }
-          return {
-            ...current,
-            [tabId]:
-              preview.state === "ready"
-                ? { ...resource, kind: "ready", preview }
-                : { ...resource, kind: "failed", preview },
-          };
-        });
-      })
-      .catch(() => {
-        if (
-          controller.signal.aborted ||
-          generations.current.get(tabId) !== requestGeneration ||
-          activeTaskIdRef.current !== taskId
-        )
-          return;
-        setResources((current) => {
-          const resource = current[tabId];
-          if (!resource || resource.requestGeneration !== requestGeneration)
-            return current;
-          return {
-            ...current,
-            [tabId]: {
-              ...resource,
-              kind: "failed",
-              preview: {
-                state: "error",
-                content: "",
-                truncated: false,
-                redacted: false,
-              },
-            },
-          };
-        });
+    const identity: FilePreviewIdentity = { tabId, target, reference };
+    const show = (resource: FilePreviewTabState) =>
+      setResources((current) => ({ ...current, [tabId]: resource }));
+    const shown = resourcesRef.current[tabId];
+    let kept = shown && shown.kind !== "loading" ? shown.preview : null;
+    if (shown && shown.kind !== "loading") {
+      shown.next?.release?.();
+      show({
+        ...identity,
+        kind: shown.kind,
+        preview: shown.preview,
+        rereading: true,
       });
-  }
-  function refresh(
-    taskId: string,
-    runId: string,
-    reference: FileReferenceView,
-  ) {
-    request(
-      createTaskPanelPreviewTab(taskId, runId, reference).tabId,
-      { kind: "reference", taskId, runId, fileReferenceId: reference.id },
-      reference,
-    );
-  }
-  function open(taskId: string, runId: string, reference: FileReferenceView) {
-    const tab = createTaskPanelPreviewTab(taskId, runId, reference);
-    const current = resourcesRef.current[tab.tabId];
-    if (current) {
-      if (
-        current.reference.title !== reference.title ||
-        current.reference.displayPath !== reference.displayPath
-      )
-        setResources((resources) => ({
-          ...resources,
-          [tab.tabId]: { ...current, reference },
-        }));
+    } else show({ ...identity, kind: "loading" });
+
+    let preview = await attempt();
+    if (isCurrent() && preview.reason === "capacity" && kept?.release) {
+      // The picture or video still shown may hold the room this read needs.
+      kept.release();
+      kept = null;
+      show({ ...identity, kind: "loading" });
+      preview = await attempt();
+    }
+    const unchanged =
+      isCurrent() && kept !== null && sameContent(kept, preview);
+    if (!isCurrent()) {
+      preview.release?.();
       return;
     }
-    refresh(taskId, runId, reference);
+    if (kept && unchanged) {
+      preview.release?.();
+      show({ ...identity, kind: "ready", preview: kept, rereading: false });
+      return;
+    }
+    if (kept?.image?.valid() && preview.image) {
+      show({
+        ...identity,
+        kind: "ready",
+        preview: kept,
+        rereading: true,
+        next: preview,
+      });
+      return;
+    }
+    kept?.release?.();
+    show({
+      ...identity,
+      kind: preview.state === "ready" ? "ready" : "failed",
+      preview,
+      rereading: false,
+    });
+  }
+  /** The picture read again is decoded, or cannot be: it is shown now. */
+  function showNext(tabId: string, next: FilePreview) {
+    const resource = resourcesRef.current[tabId];
+    if (!resource || resource.kind === "loading" || resource.next !== next)
+      return;
+    resource.preview.release?.();
+    setResources((current) => ({
+      ...current,
+      [tabId]: {
+        ...resource,
+        preview: next,
+        next: undefined,
+        rereading: false,
+      },
+    }));
+  }
+  function open(tab: TaskPanelFileTab) {
+    void read(tab.tabId, taskPanelFileTarget(tab), {
+      id: tab.path,
+      title: tab.title,
+      displayPath: tab.displayPath,
+    });
   }
   function close(tabId: string) {
     invalidate(tabId);
@@ -168,39 +208,6 @@ export function useFilePreviewTabs(
       delete next[tabId];
       return next;
     });
-  }
-  function openWorkspace(
-    taskId: string,
-    workspaceId: string,
-    workspaceEpoch: string,
-    path: string,
-  ) {
-    const { tabId } = createTaskPanelWorkspaceTab(
-      taskId,
-      workspaceId,
-      workspaceEpoch,
-      path,
-    );
-    if (!resourcesRef.current[tabId])
-      refreshWorkspace(taskId, workspaceId, workspaceEpoch, path);
-  }
-  function refreshWorkspace(
-    taskId: string,
-    workspaceId: string,
-    workspaceEpoch: string,
-    path: string,
-  ) {
-    const tab = createTaskPanelWorkspaceTab(
-      taskId,
-      workspaceId,
-      workspaceEpoch,
-      path,
-    );
-    request(
-      tab.tabId,
-      { kind: "workspace", taskId, workspaceId, workspaceEpoch, path },
-      { id: path, title: tab.title, displayPath: path },
-    );
   }
   function clear() {
     for (const controller of controllers.current.values()) controller.abort();
@@ -215,9 +222,7 @@ export function useFilePreviewTabs(
     return () => {
       for (const controller of controllers.current.values()) controller.abort();
       controllers.current.clear();
-      for (const resource of Object.values(resourcesRef.current)) {
-        if ("preview" in resource) resource.preview.release?.();
-      }
+      Object.values(resourcesRef.current).forEach(release);
     };
   }, [activeTaskId]);
   useEffect(() => {
@@ -227,9 +232,7 @@ export function useFilePreviewTabs(
   return {
     resources,
     open,
-    openWorkspace,
-    refreshWorkspace,
-    refresh,
+    showNext,
     close,
     clear,
   };

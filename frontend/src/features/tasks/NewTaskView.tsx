@@ -11,13 +11,11 @@ export function TaskWorkspace({
   newTask,
   taskContent,
   composer,
-  pendingContent,
   starterConfig,
 }: {
   newTask: boolean;
   taskContent?: ReactNode;
   composer: ReactNode;
-  pendingContent?: ReactNode;
   starterConfig?: CapabilityStarterProps;
 }) {
   const { t } = useI18n();
@@ -36,7 +34,6 @@ export function TaskWorkspace({
           ) : (
             taskContent
           )}
-          {newTask && pendingContent}
           {composer}
         </div>
       </section>

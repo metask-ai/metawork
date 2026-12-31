@@ -56,6 +56,21 @@ def bytecode(name):
     return base.endswith(".pyc") or bool(marker and rest.isdigit() and rest.isascii())
 
 
+def omitted(name):
+    """pip and ensurepip, which the installer leaves out of the runtime, as its `omitted` rule."""
+    for launchers in ("python/bin/", "python/Scripts/"):
+        if name.startswith(launchers):
+            rest = name[len(launchers):]
+            return "/" not in rest and rest.startswith("pip")
+    parts = name.split("/")[:-1]
+    for parent, part in zip([""] + parts, parts):
+        if parent == "site-packages" and (part == "pip" or (part.startswith("pip-") and part.endswith(".dist-info"))):
+            return True
+        if part == "ensurepip" and (parent == "Lib" or parent.startswith("python3")):
+            return True
+    return False
+
+
 def inventory(runtimes, wheels, platform, target, python):
     entries = {}
     size = 0
@@ -70,7 +85,7 @@ def inventory(runtimes, wheels, platform, target, python):
             if entry.isfile():
                 if not entry.name.startswith("python/") or any(p in ("", ".", "..") for p in entry.name.split("/")):
                     raise ValueError(entry.name)
-                if bytecode(entry.name):
+                if bytecode(entry.name) or omitted(entry.name):
                     continue
                 with archive.extractfile(entry) as stream:
                     add(entry.name, stream, entry.size)

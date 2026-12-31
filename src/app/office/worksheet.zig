@@ -263,15 +263,47 @@ fn writeArea(out: *std.ArrayList(u8), a: Allocator, area: Area) !void {
 pub const Summary = struct {
     rows: u32 = 0,
     used: ?Area = null,
+    /// Rows with content that are hidden.
+    hidden_rows: u32 = 0,
 };
+
+/// At most this many hidden column ranges are listed in an overview.
+pub const max_listed_hidden_columns = 16;
+
+/// Writes `,"hiddenColumns":[…]` for the hidden columns inside `used`.
+pub fn writeHiddenColumns(out: *std.ArrayList(u8), a: Allocator, hidden: []const Area, used: Area) !void {
+    var listed: usize = 0;
+    var truncated = false;
+    for (hidden) |h| {
+        if (!h.overlapsColumns(used)) continue;
+        if (listed == max_listed_hidden_columns) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(a, if (listed == 0) ",\"hiddenColumns\":[" else ",");
+        var first: [3]u8 = undefined;
+        var last: [3]u8 = undefined;
+        const c1 = @max(h.c1, used.c1);
+        const c2 = @min(h.c2, used.c2);
+        if (c1 == c2) try out.print(a, "\"{s}\"", .{columnName(&first, c1)}) else try out.print(a, "\"{s}:{s}\"", .{ columnName(&first, c1), columnName(&last, c2) });
+        listed += 1;
+    }
+    if (listed != 0) try out.append(a, ']');
+    if (truncated) try out.appendSlice(a, ",\"hiddenColumnsTruncated\":true");
+}
+
+fn on(value: ?[]const u8) bool {
+    const v = value orelse return false;
+    return eq(u8, v, "1") or eq(u8, v, "true");
+}
 
 const Shared = struct { ref: []const u8, formula: []const u8, fragment: ?[]const u8 = null };
 
-const Cell = struct {
+pub const Cell = struct {
     column: u32,
     value: []const u8,
-    formula: ?[]const u8,
-    shared: ?u32,
+    formula: ?[]const u8 = null,
+    shared: ?u32 = null,
 };
 
 pub const Filter = struct {
@@ -280,8 +312,10 @@ pub const Filter = struct {
 };
 
 /// The block of one sheet on this page: its name, the merged and shared
-/// formula ranges that touch its rows, and the rows themselves.
+/// formula ranges that touch its rows, and the rows themselves. A delimited
+/// text file's only table has no name.
 const Block = struct {
+    /// The name as JSON, or empty for a table without one.
     name: []const u8,
     merged: std.ArrayList([]const u8) = .empty,
     shared: std.ArrayList([]const u8) = .empty,
@@ -295,18 +329,25 @@ const Block = struct {
     }
     fn size(b: *const Block, extra_merged: usize, extra_merged_bytes: usize, extra_shared: usize, extra_shared_bytes: usize, row_bytes: usize) usize {
         const rows = b.rows.items.len + 1;
-        return "{\"sheet\":".len + b.name.len +
+        // Without a name, the first list has no comma before it; only rows
+        // are listed then.
+        const head = if (b.name.len == 0) "{".len - ",".len else "{\"sheet\":".len + b.name.len;
+        return head +
             listSize(b.merged.items.len + extra_merged, b.merged_bytes + extra_merged_bytes, ",\"merged\":[".len) +
             listSize(b.shared.items.len + extra_shared, b.shared_bytes + extra_shared_bytes, ",\"sharedFormulas\":[".len) +
             ",\"rows\":[".len + b.rows_bytes + row_bytes + rows - 1 + "]}".len;
     }
     fn render(b: *const Block, a: Allocator) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(a, "{\"sheet\":");
-        try out.appendSlice(a, b.name);
+        try out.append(a, '{');
+        if (b.name.len != 0) {
+            try out.appendSlice(a, "\"sheet\":");
+            try out.appendSlice(a, b.name);
+        }
         inline for (.{ .{ "merged", &b.merged }, .{ "sharedFormulas", &b.shared }, .{ "rows", &b.rows } }) |list| {
             if (list[1].items.len != 0) {
-                try out.appendSlice(a, ",\"" ++ list[0] ++ "\":[");
+                if (out.items.len != 1) try out.append(a, ',');
+                try out.appendSlice(a, "\"" ++ list[0] ++ "\":[");
                 for (list[1].items, 0..) |item, i| {
                     if (i != 0) try out.append(a, ',');
                     try out.appendSlice(a, item);
@@ -346,7 +387,14 @@ pub const Sheet = struct {
     shared_in_block: std.AutoHashMapUnmanaged(u32, void) = .empty,
     used_shared: bool = false,
 
+    /// Column ranges the sheet hides, in file order, and the same columns as
+    /// a set once the content pass has them.
+    hidden_columns: std.ArrayList(Area) = .empty,
+    hidden_set: ?std.DynamicBitSetUnmanaged = null,
+    row_hidden: bool = false,
+
     data_depth: ?usize = null,
+    cols_depth: ?usize = null,
     row_depth: ?usize = null,
     cell_depth: ?usize = null,
     merge_depth: ?usize = null,
@@ -385,6 +433,16 @@ pub const Sheet = struct {
         const n = el.name;
         if (depth == 2 and n.is(.sheet, "sheetData")) s.data_depth = depth;
         if (depth == 2 and n.is(.sheet, "mergeCells")) s.merge_depth = depth;
+        if (depth == 2 and n.is(.sheet, "cols")) s.cols_depth = depth;
+        if (s.cols_depth != null and depth == s.cols_depth.? + 1 and n.is(.sheet, "col") and on(el.attr(.none, "hidden"))) {
+            const first = std.fmt.parseUnsigned(u32, el.attr(.none, "min") orelse return error.InvalidDocument, 10) catch return error.InvalidDocument;
+            const last = std.fmt.parseUnsigned(u32, el.attr(.none, "max") orelse return error.InvalidDocument, 10) catch return error.InvalidDocument;
+            if (first == 0 or first > last or last > max_columns) return error.InvalidDocument;
+            const items = s.hidden_columns.items;
+            if (items.len != 0 and items[items.len - 1].c2 + 1 == first) {
+                items[items.len - 1].c2 = last;
+            } else try s.hidden_columns.append(s.a, .{ .c1 = first, .c2 = last });
+        }
         if (s.mode == .scan and s.merge_depth != null and depth == s.merge_depth.? + 1 and n.is(.sheet, "mergeCell")) {
             if (s.merges.items.len == max_merges) return error.SizeLimit;
             const area = parseArea(el.attr(.none, "ref") orelse return error.InvalidDocument) catch return error.InvalidDocument;
@@ -396,6 +454,7 @@ pub const Sheet = struct {
             s.column = 0;
             s.row_depth = depth;
             s.row_counted = false;
+            s.row_hidden = on(el.attr(.none, "hidden"));
             s.cells.clearRetainingCapacity();
         }
         if (s.row_depth != null and depth == s.row_depth.? + 1 and n.is(.sheet, "c")) {
@@ -480,6 +539,30 @@ pub const Sheet = struct {
         }
         if (s.data_depth == depth) s.data_depth = null;
         if (s.merge_depth == depth) s.merge_depth = null;
+        if (s.cols_depth == depth) s.cols_depth = null;
+    }
+
+    fn columnHidden(s: *Sheet, column: u32) !bool {
+        if (s.hidden_columns.items.len == 0) return false;
+        const set = s.hidden_set orelse blk: {
+            var set = try std.DynamicBitSetUnmanaged.initEmpty(s.a, max_columns + 1);
+            for (s.hidden_columns.items) |h| set.setRangeValue(.{ .start = h.c1, .end = h.c2 + 1 }, true);
+            s.hidden_set = set;
+            break :blk set;
+        };
+        return set.isSet(column);
+    }
+
+    /// One record of a delimited text file, numbered as its row: its
+    /// non-empty fields become cells in column order.
+    pub fn addRecord(s: *Sheet, row: u32, fields: []const []const u8) !void {
+        s.row = row;
+        s.cells.clearRetainingCapacity();
+        for (fields, 1..) |value, column| {
+            if (value.len == 0 or !s.filter.area.hasColumn(@intCast(column))) continue;
+            try s.cells.append(s.a, .{ .column = @intCast(column), .value = value });
+        }
+        try s.endRow();
     }
 
     fn endCell(s: *Sheet) !void {
@@ -496,7 +579,10 @@ pub const Sheet = struct {
                 area.c2 = @max(area.c2, s.column);
                 area.r2 = s.row;
             } else used.* = .{ .r1 = s.row, .r2 = s.row, .c1 = s.column, .c2 = s.column };
-            if (!s.row_counted) s.summary.rows += 1;
+            if (!s.row_counted) {
+                s.summary.rows += 1;
+                if (s.row_hidden) s.summary.hidden_rows += 1;
+            }
             s.row_counted = true;
             return;
         }
@@ -542,7 +628,8 @@ pub const Sheet = struct {
         var buf: [3]u8 = undefined;
         try out.print(s.a, ",\"{s}\":", .{columnName(&buf, c.column)});
         const whole = offset == 0 and upto == c.value.len;
-        if (whole and c.formula == null) return pages.writeString(out, s.a, c.value);
+        const hidden = try s.columnHidden(c.column);
+        if (whole and c.formula == null and !hidden) return pages.writeString(out, s.a, c.value);
         try out.append(s.a, '{');
         var first = true;
         if (offset == 0 and c.formula != null) {
@@ -558,6 +645,7 @@ pub const Sheet = struct {
             try pages.writeString(out, s.a, c.value[offset..upto]);
             first = false;
         }
+        if (hidden) try out.appendSlice(s.a, if (first) "\"hidden\":true" else ",\"hidden\":true");
         if (!whole) try out.print(s.a, ",\"offset\":{d}", .{offset});
         if (upto < c.value.len) try out.appendSlice(s.a, ",\"continued\":true");
         try out.append(s.a, '}');
@@ -609,6 +697,7 @@ pub const Sheet = struct {
     fn rowFragment(s: *Sheet, cells: []const Cell, first_offset: usize, last_end: ?usize, continued: bool) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.print(s.a, "{{\"r\":{d}", .{s.row});
+        if (s.row_hidden) try out.appendSlice(s.a, ",\"hidden\":true");
         for (cells, 0..) |c, i| {
             const offset = if (i == 0) first_offset else 0;
             const upto = if (i == cells.len - 1) last_end orelse c.value.len else c.value.len;

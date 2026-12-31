@@ -23,7 +23,7 @@ pub const Error = error{
     Cancelled,
     DeadlineExceeded,
 };
-pub const Consumer = enum { office_component, update, completion, metask, mcp_oauth, mcp, inbox, feedback };
+pub const Consumer = enum { office_component, completion, metask, mcp_oauth, mcp, inbox, feedback };
 
 /// The data projection of `Error`. The switch is exhaustive and the counts
 /// must match, so neither vocabulary can gain or lose a member alone.
@@ -1600,9 +1600,9 @@ test "HTTP failure origin covers every cause and timeout phase" {
 test "HTTP CA fallback logs only typed consumer, error and origin" {
     var records: log.testing.Records = .{};
     recordCaRescanFailure(records.sink(), .feedback, error.OutOfMemory);
-    recordCaRescanFailure(records.sink(), .update, error.AccessDenied);
+    recordCaRescanFailure(records.sink(), .office_component, error.AccessDenied);
     try records.expect(0, .@"http.ca_rescan_failed", .warn, .{ .consumer = "feedback", .@"error" = "OutOfMemory", .origin = "internal" });
-    try records.expect(1, .@"http.ca_rescan_failed", .warn, .{ .consumer = "update", .@"error" = "AccessDenied", .origin = "environment" });
+    try records.expect(1, .@"http.ca_rescan_failed", .warn, .{ .consumer = "office_component", .@"error" = "AccessDenied", .origin = "environment" });
 }
 
 test {

@@ -11,13 +11,15 @@ import {
 } from "react";
 
 import type {
+  InputDelivery,
   MediaTarget,
   ReasoningEffort,
-  ReasoningEffortChoice,
   SkillCatalogView,
   TaskView,
+  TaskGoalView,
 } from "../../contracts/contracts.ts";
-import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
+import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
+import { maxMessageQuotes } from "../../contracts/message-quotes.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -30,15 +32,23 @@ import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { ConversationFilePicker } from "./ConversationFilePicker.tsx";
 import type { ConversationFile } from "./conversation-files.ts";
 import { ComposerAddMenu } from "./ComposerAddMenu.tsx";
+import type { QuoteNotice } from "./hooks/quotes.ts";
+import { DraftQuoteCard } from "../../components/QuoteCard.tsx";
 import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { ModelSelector, type ModelSelectorOption } from "./ModelSelector.tsx";
+import {
+  ModelSelector,
+  type ModelMenuActions,
+  type MembershipPage,
+  type ModelSelectorOption,
+} from "./ModelSelector.tsx";
 import { SlashMenu, slashOptionId } from "./SlashMenu.tsx";
 import {
   composerDraftHasContent,
   composerDraftText,
+  composerInsertsQueued,
   composerDraftWithinLimits,
   draftSkillProblem,
   draftSkillSelection,
@@ -54,8 +64,14 @@ import {
   type SlashCommandName,
   type SlashCommandState,
 } from "./slash.ts";
+import {
+  parseGoalCommand,
+  type GoalCommand,
+  type GoalNote,
+} from "../../contracts/goal-command.ts";
 import { WorkspaceContextSelector } from "./WorkspaceContextSelector.tsx";
 import { useComposerKeyboard } from "./useComposerKeyboard.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 
 export type ComposerInputHistory = {
   load: () => Promise<readonly string[]>;
@@ -67,6 +83,7 @@ function canEnterInputHistory(draft: ComposerDraft) {
   return (
     draft.kind === "text" &&
     draft.text === "" &&
+    draft.quotes.length === 0 &&
     !draft.attachmentsReloadRequired
   );
 }
@@ -79,11 +96,11 @@ function formatAttachmentSize(value: string) {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-/// The viewer tier refuses an original above the published Host ceiling, so a
-/// larger image keeps its thumbnail and offers no entry rather than an entry
-/// that is certain to fail.
+/// The viewer tier shows an original past the WebView limits as a fit of it,
+/// but derives nothing past its own ceiling: a larger image keeps its
+/// thumbnail and offers no entry rather than an entry that is certain to fail.
 function attachmentViewable(attachment: ComposerAttachment) {
-  return BigInt(attachment.sizeBytes) <= BigInt(maxPreviewImageBytes);
+  return BigInt(attachment.sizeBytes) <= BigInt(maxDerivedSourceBytes);
 }
 
 function attachmentTypeLabel(
@@ -119,8 +136,10 @@ function attachmentErrorMessage(reason: string): MessageId {
 
 export function ComposerFooter({
   contextHeader,
+  sourceQuote = null,
   textareaRef,
   approvalModeControl,
+  contextUsage,
   archived,
   closing,
   unavailable,
@@ -136,6 +155,7 @@ export function ComposerFooter({
   attachmentCancelling = false,
   attachmentRemoving = false,
   attachmentError,
+  quoteNotice = null,
   attachmentModelWarning,
   loadAttachmentThumbnail,
   securityEpoch,
@@ -144,6 +164,7 @@ export function ComposerFooter({
   slashCommands,
   composeDisabled,
   canSubmit,
+  placeholder,
   runInFlight,
   accessRequired,
   workspaceLabel,
@@ -156,6 +177,8 @@ export function ComposerFooter({
   workspaceSelectionPending = false,
   modelLabel,
   modelTriggerRef,
+  modelMenuActions,
+  membership,
   modelOptions,
   selectedModelId,
   modelEditable,
@@ -163,6 +186,7 @@ export function ComposerFooter({
   modelSelectionPending,
   modelContextTitle,
   modelNotice,
+  connectionNotice,
   actionDisabled,
   stopAction,
   stopDisabled,
@@ -177,21 +201,30 @@ export function ComposerFooter({
   onCancelAttachments,
   onRemoveAttachment,
   onSubmit,
+  onInsertQueued,
+  queue,
+  queueing = false,
   sendDisabledReason,
   onStop,
   onSlashCommand,
+  goal,
+  onGoalControl,
   onRefreshSkillCatalog,
   onOpenConnectors,
   onConfirmAccess,
   onSelectWorkspace,
   onSelectModel,
-  reasoningEffort = null,
+  onModelMenuShownChange,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
 }: {
   contextHeader?: ReactNode;
+  /** The inbox message a handoff quotes, shown as the draft's first quote. */
+  sourceQuote?: { text: string; onRemove: () => void } | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   approvalModeControl?: ReactNode;
+  /** The Task's context usage, shown beside the model it is measured by. */
+  contextUsage?: ReactNode;
   archived: boolean;
   closing: boolean;
   unavailable: boolean;
@@ -207,11 +240,15 @@ export function ComposerFooter({
   attachmentCancelling?: boolean;
   attachmentRemoving?: boolean;
   attachmentError: string | null;
+  /** What came of adding quotes from the conversation. */
+  quoteNotice?: QuoteNotice | null;
   attachmentModelWarning: "image" | null;
   skillCatalog: SkillCatalogView;
   slashCommands: readonly SlashCommandState[];
   composeDisabled: boolean;
   canSubmit: boolean;
+  /** Said by the empty input instead of its own. */
+  placeholder?: string;
   runInFlight: boolean;
   accessRequired: boolean;
   workspaceLabel: string;
@@ -222,7 +259,8 @@ export function ComposerFooter({
     id: string;
     label: string;
     triggerLabel?: string;
-    authorization: "available" | "removing" | "reauthorization_required";
+    authorization:
+      "available" | "removing" | "reauthorization_required" | "checking";
     disabled?: boolean;
   }[];
   selectedWorkspaceOptionId: string;
@@ -231,12 +269,19 @@ export function ComposerFooter({
   modelLabel: string | null;
   modelTriggerRef?: RefObject<HTMLButtonElement | null>;
   modelOptions: ModelSelectorOption[];
+  modelMenuActions?: ModelMenuActions;
+  membership?: MembershipPage;
   selectedModelId: string;
   modelEditable: boolean;
   modelSelectionDisabled: boolean;
   modelSelectionPending: boolean;
   modelContextTitle?: string;
   modelNotice?: ReactNode;
+  /**
+   * The connection's notice. While it shows, nothing else here can be acted
+   * on, so it takes the model notice's place.
+   */
+  connectionNotice?: ReactNode;
   actionDisabled: boolean;
   stopAction: "run" | "compact" | null;
   stopDisabled: boolean;
@@ -260,16 +305,25 @@ export function ComposerFooter({
     attachment: ComposerAttachment,
     opener: HTMLButtonElement,
   ) => void;
-  onSubmit: () => void;
+  onSubmit: (delivery: InputDelivery) => void;
+  /** Inserts the first insertable queued message when the draft is empty. */
+  onInsertQueued?: () => void;
+  /** The Task's queue, shown right above the composer. */
+  queue?: ReactNode;
+  /** A Run is running: Enter queues the message for the next one. */
+  queueing?: boolean;
   sendDisabledReason?: MessageId;
   onStop: () => void;
-  onSlashCommand: (command: SlashCommandName) => void;
+  onSlashCommand: (command: Exclude<SlashCommandName, "goal">) => void;
+  goal: TaskGoalView | null;
+  /** Whether the goal goes on, or is gone. */
+  onGoalControl: (action: "resume" | "end") => Promise<boolean>;
   onRefreshSkillCatalog: () => void;
   onOpenConnectors?: () => void;
   onConfirmAccess: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onSelectModel: (id: string) => void;
-  reasoningEffort?: ReasoningEffortChoice | null;
+  onModelMenuShownChange?: (shown: boolean) => void;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
@@ -361,9 +415,10 @@ export function ComposerFooter({
         (skill) => skill.skillId === selectedSkill.skillId,
       )?.description
     : undefined;
-  // An attachment draft discovers only Skills: a Command acts on the Task and
-  // would leave the attachments behind.
-  const skillsOnlySlash = draft.kind === "multimodal";
+  // A draft with attachments or quotes discovers only Skills: a Command acts
+  // on the Task and would leave them behind.
+  const skillsOnlySlash =
+    draft.kind === "multimodal" || draft.quotes.length > 0;
   const slashInput = useMemo(
     () =>
       draft.kind === "text" || (draft.kind === "multimodal" && !draft.skill)
@@ -379,13 +434,53 @@ export function ComposerFooter({
   const draftProblem = draftSkillProblem(draft, skillCatalog);
 
   const draftWithinLimits = composerDraftWithinLimits(draft);
+  const goalCommand = selectedSkill ? null : parseGoalCommand(text);
+  const shownDraft = useRef({ draft, scope: draftScope });
+  shownDraft.current = { draft, scope: draftScope };
+  const [goalNote, setGoalNote] = useState<{
+    text: string;
+    note: GoalNote;
+  } | null>(null);
   const sendEnabled =
-    canSubmit && !attachmentBusy && slashInput === null && draftWithinLimits;
+    goalCommand && goalCommand.kind !== "set"
+      ? !composeDisabled && !attachmentActionsDisabled
+      : canSubmit &&
+        !attachmentBusy &&
+        slashInput === null &&
+        draftWithinLimits;
   const hasDraft = composerDraftHasContent(draft);
-  const submitPrimary = () => {
+  const submitPrimary = (delivery: InputDelivery = "next_run") => {
     const input = textareaRef.current;
     if (input && !input.disabled) input.focus({ preventScroll: true });
-    onSubmit();
+    if (goalCommand && goalCommand.kind !== "set")
+      void runGoalCommand(goalCommand.kind);
+    else onSubmit(delivery);
+  };
+  /** Does what a `/goal` that sends nothing asks for, or says why not. */
+  const runGoalCommand = async (kind: Exclude<GoalCommand["kind"], "set">) => {
+    const note = async (): Promise<GoalNote | null> => {
+      if (kind !== "end" && kind !== "resume") return kind;
+      if (!goal) return "none";
+      if (kind === "resume" && !goal.resumable)
+        return goal.stopped === null
+          ? "active"
+          : runInFlight || queueing
+            ? "busy"
+            : "unfinished";
+      return (await onGoalControl(kind)) ? null : "failed";
+    };
+    const problem = await note();
+    if (problem) setGoalNote({ text, note: problem });
+    // What else the draft holds is still to be sent, and so is anything
+    // written since, here or for another Task.
+    const now = shownDraft.current;
+    if (
+      !problem &&
+      now.scope === draftScope &&
+      now.draft.kind !== "skill" &&
+      now.draft.text === text
+    )
+      onDraftChange({ ...now.draft, text: "" });
   };
   const removeSkill = () => {
     onDraftChange(draftWithoutSkill(draft));
@@ -424,6 +519,10 @@ export function ComposerFooter({
       dismiss: () => setMenuDismissed(true),
     },
     onSubmit: submitPrimary,
+    onInsertQueued:
+      composerInsertsQueued(draft) && !composeDisabled && !actionDisabled
+        ? onInsertQueued
+        : undefined,
     onNavigateHistory: navigateInputHistory,
     onRemoveSkill: selectedSkill && !composeDisabled ? removeSkill : undefined,
   });
@@ -504,6 +603,8 @@ export function ComposerFooter({
       if (candidate.kind === "skill") {
         placeCaretAfterSkill.current = true;
         onDraftChange(draftWithSkillCandidate(draft, candidate));
+      } else if (candidate.name === "goal") {
+        if (draft.kind !== "skill") onDraftChange({ ...draft, text: "/goal " });
       } else {
         onDraftChange(emptyComposerDraft());
         onSlashCommand(candidate.name);
@@ -616,6 +717,7 @@ export function ComposerFooter({
           const next: ComposerDraft = {
             kind: "text",
             text: entries[request.index]!,
+            quotes: [],
           };
           request.draft = next;
           if (!inputHistory.commitDraft(next)) historyBrowse.current = null;
@@ -636,7 +738,7 @@ export function ComposerFooter({
     const finished = index === browse.entries.length;
     const next: ComposerDraft = finished
       ? browse.initialDraft
-      : { kind: "text", text: browse.entries[index]! };
+      : { kind: "text", text: browse.entries[index]!, quotes: [] };
     browse.index = index;
     browse.draft = next;
     if (!inputHistory.commitDraft(next) || finished)
@@ -658,6 +760,7 @@ export function ComposerFooter({
     onDraftChange({
       kind: "text",
       text: value,
+      quotes: draft.quotes,
       ...(draft.kind === "text" && draft.attachmentsReloadRequired
         ? { attachmentsReloadRequired: true as const }
         : {}),
@@ -726,6 +829,7 @@ export function ComposerFooter({
       onPointerDownCapture={keyboard.onPointerDownCapture}
       onChangeCapture={keyboard.onChangeCapture}
     >
+      {queue}
       <div
         ref={composerShellRef}
         className="composer-shell"
@@ -775,12 +879,43 @@ export function ComposerFooter({
                 textareaRef={textareaRef}
               />
             )}
-          {(readyAttachments.length > 0 || pendingFiles.length > 0) && (
+          {(sourceQuote !== null ||
+            draft.quotes.length > 0 ||
+            readyAttachments.length > 0 ||
+            pendingFiles.length > 0) && (
             <div
               className="composer-attachments"
               role="list"
-              aria-label={t("attachment.selected")}
+              aria-label={t(
+                readyAttachments.length > 0 || pendingFiles.length > 0
+                  ? "attachment.selected"
+                  : "quote.list",
+              )}
             >
+              {sourceQuote && (
+                <DraftQuoteCard
+                  quote={{ source: "inbox", text: sourceQuote.text }}
+                  disabled={composeDisabled}
+                  onRemove={() => {
+                    sourceQuote.onRemove();
+                    textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                />
+              )}
+              {draft.quotes.map((quote, index) => (
+                <DraftQuoteCard
+                  key={index}
+                  quote={quote}
+                  disabled={composeDisabled}
+                  onRemove={() => {
+                    onDraftChange({
+                      ...draft,
+                      quotes: draft.quotes.filter((_, at) => at !== index),
+                    });
+                    textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                />
+              ))}
               {readyAttachments.map((attachment, index) => (
                 <div
                   className="composer-attachment"
@@ -956,7 +1091,8 @@ export function ComposerFooter({
                   : undefined
               }
               placeholder={
-                closing
+                placeholder ??
+                (closing
                   ? t("run.placeholder_closing")
                   : unavailable
                     ? t(
@@ -969,11 +1105,13 @@ export function ComposerFooter({
                             ? "run.placeholder_execution_rebind_required"
                             : unavailableReason === "history_read_only"
                               ? "run.placeholder_history_read_only"
-                              : "run.placeholder_unavailable",
+                              : unavailableReason === "conversation_lost"
+                                ? "run.placeholder_conversation_lost"
+                                : "run.placeholder_unavailable",
                       )
                     : archived
                       ? t("run.placeholder_archived")
-                      : t("run.placeholder")
+                      : t("run.placeholder"))
               }
               onCompositionEnd={(event) => {
                 updateText(event.currentTarget.value);
@@ -1052,6 +1190,11 @@ export function ComposerFooter({
               </Button>
             </div>
           )}
+          {goalNote?.text === text && (
+            <p className="composer-attachment-notice" role="status">
+              {t(`goal.note.${goalNote.note}`)}
+            </p>
+          )}
           {!draftWithinLimits && (
             <p className="composer-attachment-error" role="status">
               {t(
@@ -1129,11 +1272,14 @@ export function ComposerFooter({
               {workspaceEditable && workspaceContext}
             </div>
             <div className="composer-model-actions">
+              {contextUsage}
               {modelLabel && (
                 <span className="composer-model-context">
                   <span className="sr-only">{t("account.model")}</span>
                   <ModelSelector
                     triggerRef={modelTriggerRef}
+                    modelMenuActions={modelMenuActions}
+                    membership={membership}
                     label={modelLabel}
                     options={modelOptions}
                     selectedId={selectedModelId}
@@ -1142,7 +1288,7 @@ export function ComposerFooter({
                     pending={modelSelectionPending}
                     contextTitle={modelContextTitle}
                     onSelect={onSelectModel}
-                    reasoningEffort={reasoningEffort}
+                    onMenuShownChange={onModelMenuShownChange}
                     reasoningEffortPending={reasoningEffortPending}
                     onSelectReasoningEffort={onSelectReasoningEffort}
                   />
@@ -1186,9 +1332,20 @@ export function ComposerFooter({
                   size="icon"
                   className="composer-send"
                   aria-label={t("run.submit")}
-                  title={t(sendDisabledReason ?? "run.submit")}
+                  title={
+                    sendDisabledReason
+                      ? t(sendDisabledReason)
+                      : queueing
+                        ? t("run.submit_queued", {
+                            shortcut:
+                              desktopPlatform() === "macos"
+                                ? "⌘+Enter"
+                                : "Ctrl+Enter",
+                          })
+                        : t("run.submit")
+                  }
                   disabled={!sendEnabled}
-                  onClick={submitPrimary}
+                  onClick={() => submitPrimary()}
                 >
                   <Icon name="send" />
                 </Button>
@@ -1196,6 +1353,21 @@ export function ComposerFooter({
             </div>
           </div>
         </Composer>
+        {quoteNotice && quoteNotice.kind !== "added" && (
+          <p
+            key={quoteNotice.serial}
+            className="composer-attachment-error"
+            role="alert"
+          >
+            {t(`quote.${quoteNotice.kind}`, { count: maxMessageQuotes })}
+          </p>
+        )}
+        {/* The region stays, so that what it comes to hold is read out. */}
+        <span className="sr-only" aria-live="polite">
+          {quoteNotice?.kind === "added" && (
+            <span key={quoteNotice.serial}>{t("quote.added")}</span>
+          )}
+        </span>
         {attachmentError && (
           <p className="composer-attachment-error" role="alert">
             {t(attachmentErrorMessage(attachmentError), {
@@ -1206,8 +1378,9 @@ export function ComposerFooter({
           </p>
         )}
       </div>
+      {connectionNotice}
       {workspaceNotice}
-      {modelNotice}
+      {!connectionNotice && modelNotice}
       {sendDisabledReason && (
         <p className="composer-draft-note" role="status">
           {t(sendDisabledReason)}

@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from "react";
+import { SavedDataNotice } from "../../components/SavedDataNotice.tsx";
 import {
   SelectionMenu,
   type SelectionMenuOption,
@@ -11,14 +12,20 @@ import { useI18n, type Locale } from "../../i18n/context.ts";
  * other rows are the features'.
  */
 export function GeneralSettings({
+  readFailed,
   legacyImport,
   automaticWorkspaceRoot,
+  sharedFolder,
   privacy,
 }: {
+  /** The saved settings could not be read, so no change of theirs lasts. */
+  readFailed: boolean;
   /** Transition T4: the row offering to import old credentials, if any. */
   legacyImport?: ReactNode;
   /** The workspaces feature's row for the automatic workspace root. */
   automaticWorkspaceRoot: ReactNode;
+  /** The Tasks' row about the folder new ones are shared in. */
+  sharedFolder?: ReactNode;
   /** The feedback feature's automatic error reports, if offered. */
   privacy?: ReactNode;
 }) {
@@ -35,6 +42,7 @@ export function GeneralSettings({
   );
   return (
     <>
+      {readFailed && <SavedDataNotice message={t("settings.read_failed")} />}
       <div className="settings-group">
         <h3 className="settings-group-label">{t("settings.general_basics")}</h3>
         <div className="settings-preference-list">
@@ -56,6 +64,7 @@ export function GeneralSettings({
           </div>
           {legacyImport}
           {automaticWorkspaceRoot}
+          {sharedFolder}
         </div>
       </div>
       {privacy}

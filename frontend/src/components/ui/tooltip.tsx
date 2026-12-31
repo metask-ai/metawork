@@ -18,7 +18,11 @@ export const Tooltip = {
     />
   ),
   Portal: (props: ComponentProps<typeof BaseTooltip.Portal>) => (
-    <BaseTooltip.Portal {...props} data-native-window-drag-exclude="" />
+    <BaseTooltip.Portal
+      {...props}
+      data-native-window-drag-exclude=""
+      data-hover-hint=""
+    />
   ),
   Positioner: ({
     className,

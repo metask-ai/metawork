@@ -105,11 +105,31 @@ pub const Outline = struct {
     }
 };
 
+/// Bytes of a text that came from hidden runs (`w:vanish`), in order.
+const Range = struct { start: u32, end: u32 };
+const Ranges = std.ArrayList(Range);
+
+fn addRange(ranges: *Ranges, a: Allocator, start: usize, end: usize) !void {
+    if (start == end) return;
+    if (ranges.items.len != 0 and ranges.items[ranges.items.len - 1].end == start) {
+        ranges.items[ranges.items.len - 1].end = @intCast(end);
+        return;
+    }
+    try ranges.append(a, .{ .start = @intCast(start), .end = @intCast(end) });
+}
+
+/// A run property that is on unless its value says off.
+fn on(el: xml.Element) bool {
+    const value = el.attr(.word, "val") orelse return true;
+    return !(eq(u8, value, "0") or eq(u8, value, "false") or eq(u8, value, "off"));
+}
+
 const Paragraph = struct {
     p: u32,
     h: ?u8 = null,
     list: ?u8 = null,
     text: std.ArrayList(u8) = .empty,
+    hidden: []const Range = &.{},
 };
 
 const Frame = struct {
@@ -121,9 +141,46 @@ const Frame = struct {
     has_direct: bool = false,
     list: ?u8 = null,
     text: std.ArrayList(u8) = .empty,
+    hidden: Ranges = .empty,
+    /// The depth of the run being read, and whether its properties hide it.
+    run: ?usize = null,
+    run_hidden: bool = false,
 };
 
-const Cell = struct { text: std.ArrayList(u8) = .empty, span: u32 = 1, merged: bool = false };
+const Cell = struct { text: std.ArrayList(u8) = .empty, hidden: Ranges = .empty, span: u32 = 1, merged: bool = false };
+
+/// What a unit's text shows of hidden runs: the whole unit, or its hidden
+/// pieces. Whitespace alone does not count as text either way.
+const Marks = struct {
+    a: Allocator,
+    pieces: std.ArrayList([]const u8) = .empty,
+    visible: bool = false,
+
+    /// Notes the hidden and visible text of `text[from..to]`.
+    fn add(m: *Marks, text: []const u8, hidden: []const Range, from: usize, to: usize) !void {
+        var at = from;
+        for (hidden) |r| {
+            const lo = @max(r.start, from);
+            const hi = @min(r.end, to);
+            if (lo >= hi) continue;
+            if (!pages.blank(text[at..lo])) m.visible = true;
+            if (!pages.blank(text[lo..hi])) try m.pieces.append(m.a, text[lo..hi]);
+            at = hi;
+        }
+        if (at < to and !pages.blank(text[at..to])) m.visible = true;
+    }
+
+    fn write(m: *const Marks, out: *std.ArrayList(u8)) !void {
+        if (m.pieces.items.len == 0) return;
+        if (!m.visible) return out.appendSlice(m.a, ",\"hidden\":true");
+        try out.appendSlice(m.a, ",\"hiddenText\":[");
+        for (m.pieces.items, 0..) |piece, i| {
+            if (i != 0) try out.append(m.a, ',');
+            try pages.writeString(out, m.a, piece);
+        }
+        try out.append(m.a, ']');
+    }
+};
 
 pub const Document = struct {
     a: Allocator,
@@ -146,7 +203,11 @@ pub const Document = struct {
     cells: std.ArrayList(Cell) = .empty,
     cell_depth: ?usize = null,
     text_depth: ?usize = null,
+    /// Deleted or moved-away text is left out: the text reads as if every
+    /// tracked change were accepted.
     deleted: ?usize = null,
+    /// Set once any tracked insertion, deletion or move has been read.
+    revised: bool = false,
 
     pub fn start(s: *Document, el: xml.Element, depth: usize) !void {
         const n = el.name;
@@ -203,8 +264,19 @@ pub const Document = struct {
                 frame.list = @min(value, 8) + 1;
             }
             if (depth == frame.depth + 3 and n.is(.word, "numId") and eq(u8, el.attr(.word, "val") orelse "", "0")) frame.list = 0;
+            if (n.is(.word, "r")) {
+                frame.run = depth;
+                frame.run_hidden = false;
+            }
+            if (frame.run) |run| if (depth == run + 2 and n.is(.word, "vanish")) {
+                frame.run_hidden = on(el);
+            };
         }
-        if (n.is(.word, "del") and s.deleted == null) s.deleted = depth;
+        if (n.is(.word, "del") or n.is(.word, "moveFrom")) {
+            s.revised = true;
+            if (s.deleted == null) s.deleted = depth;
+        }
+        if (n.is(.word, "ins") or n.is(.word, "moveTo")) s.revised = true;
         if (n.is(.word, "t")) s.text_depth = depth;
         if (n.is(.word, "tab")) try s.append("\t");
         if (n.is(.word, "br") or n.is(.word, "cr")) try s.append("\n");
@@ -214,7 +286,9 @@ pub const Document = struct {
         if (s.frames.items.len == 0) return;
         const frame = &s.frames.items[s.frames.items.len - 1];
         if (s.deleted) |d| if (d > frame.depth) return;
+        const from = frame.text.items.len;
         try frame.text.appendSlice(s.a, data);
+        if (frame.run_hidden) try addRange(&frame.hidden, s.a, from, frame.text.items.len);
     }
 
     pub fn text(s: *Document, data: []const u8, depth: usize) !void {
@@ -222,17 +296,27 @@ pub const Document = struct {
     }
 
     pub fn end(s: *Document, _: xml.Name, depth: usize) !void {
+        if (s.frames.items.len != 0) {
+            const frame = &s.frames.items[s.frames.items.len - 1];
+            if (frame.run == depth) {
+                frame.run = null;
+                frame.run_hidden = false;
+            }
+        }
         if (s.frames.items.len != 0 and s.frames.items[s.frames.items.len - 1].depth == depth) {
             const frame = s.frames.pop().?;
             if (frame.record) |i| {
                 const pending = &s.pending.items[i];
                 pending.text = frame.text;
+                pending.hidden = frame.hidden.items;
                 pending.h = if (frame.has_direct) frame.direct else frame.style;
                 pending.list = if (frame.list) |l| (if (l == 0) null else l) else null;
             } else if (s.cells.items.len != 0 and !pages.blank(frame.text.items)) {
-                const cell = &s.cells.items[s.cells.items.len - 1].text;
-                if (cell.items.len != 0) try cell.append(s.a, '\n');
-                try cell.appendSlice(s.a, frame.text.items);
+                const cell = &s.cells.items[s.cells.items.len - 1];
+                if (cell.text.items.len != 0) try cell.text.append(s.a, '\n');
+                const shift = cell.text.items.len;
+                try cell.text.appendSlice(s.a, frame.text.items);
+                for (frame.hidden.items) |r| try addRange(&cell.hidden, s.a, r.start + shift, r.end + shift);
             }
             if (s.frames.items.len == 0) {
                 for (s.pending.items) |*pending| try s.paragraph(pending);
@@ -270,11 +354,21 @@ pub const Document = struct {
         }
         if (page.units != 0) return page.stop(.{ .unit = p.p });
         const base = try s.paragraphJson(p, offset, offset);
-        const cut = pages.fitEnd(p.text.items, offset, page.room() -| base.len);
-        if (cut == offset) return error.SizeLimit;
-        try page.push(try s.paragraphJson(p, offset, cut));
-        page.units += 1;
-        return page.stop(.{ .unit = p.p, .offset = @intCast(cut) });
+        // Hidden pieces repeat part of the text, so a cut that fits the text
+        // alone may still be too long: shorten it by what it overflows.
+        var room = page.room() -| base.len;
+        while (true) {
+            const cut = pages.fitEnd(p.text.items, offset, room);
+            if (cut == offset) return error.SizeLimit;
+            const part = try s.paragraphJson(p, offset, cut);
+            if (part.len > page.room()) {
+                room -|= part.len - page.room();
+                continue;
+            }
+            try page.push(part);
+            page.units += 1;
+            return page.stop(.{ .unit = p.p, .offset = @intCast(cut) });
+        }
     }
 
     fn paragraphJson(s: *Document, p: *const Paragraph, offset: usize, upto: usize) ![]const u8 {
@@ -284,6 +378,9 @@ pub const Document = struct {
         if (p.list) |l| try out.print(s.a, ",\"list\":{d}", .{l});
         try out.appendSlice(s.a, ",\"t\":");
         try pages.writeString(&out, s.a, p.text.items[offset..upto]);
+        var marks: Marks = .{ .a = s.a };
+        try marks.add(p.text.items, p.hidden, offset, upto);
+        try marks.write(&out);
         const whole = offset == 0 and upto == p.text.items.len;
         if (!whole) try out.print(s.a, ",\"offset\":{d}", .{offset});
         if (upto < p.text.items.len) try out.appendSlice(s.a, ",\"continued\":true");
@@ -337,11 +434,19 @@ pub const Document = struct {
             return page.stop(.{ .unit = p, .piece = @intCast(from + count) });
         }
         const base = try s.rowJson(p, from, from + 1, offset, offset);
-        const cut = pages.fitEnd(cells[from].text.items, offset, page.room() -| base.len);
-        if (cut == offset) return error.SizeLimit;
-        try page.push(try s.rowJson(p, from, from + 1, offset, cut));
-        page.units += 1;
-        return page.stop(.{ .unit = p, .piece = @intCast(from), .offset = @intCast(cut) });
+        var room = page.room() -| base.len;
+        while (true) {
+            const cut = pages.fitEnd(cells[from].text.items, offset, room);
+            if (cut == offset) return error.SizeLimit;
+            const part = try s.rowJson(p, from, from + 1, offset, cut);
+            if (part.len > page.room()) {
+                room -|= part.len - page.room();
+                continue;
+            }
+            try page.push(part);
+            page.units += 1;
+            return page.stop(.{ .unit = p, .piece = @intCast(from), .offset = @intCast(cut) });
+        }
     }
 
     /// Cells `from..to` of the current row; `cut` ends the first cell's text.
@@ -352,12 +457,14 @@ pub const Document = struct {
         if (from != 0) try out.print(s.a, ",\"from\":{d}", .{from});
         try out.appendSlice(s.a, ",\"cells\":[");
         var continued = to < cells.len;
+        var marks: Marks = .{ .a = s.a };
         for (cells[from..to], from..) |c, i| {
             if (i != from) try out.append(s.a, ',');
             const start_at = if (i == from) offset else 0;
             const upto = if (i == from) cut orelse c.text.items.len else c.text.items.len;
             const part = start_at != 0 or upto != c.text.items.len;
             if (upto < c.text.items.len) continued = true;
+            try marks.add(c.text.items, c.hidden.items, start_at, upto);
             if (c.merged and !part) {
                 try out.appendSlice(s.a, "null");
             } else if (c.span == 1 and !part) {
@@ -372,6 +479,7 @@ pub const Document = struct {
             }
         }
         try out.append(s.a, ']');
+        try marks.write(&out);
         if (continued) try out.appendSlice(s.a, ",\"continued\":true");
         try out.append(s.a, '}');
         return out.items;

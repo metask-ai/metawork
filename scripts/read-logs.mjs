@@ -115,7 +115,21 @@ export function parseFiles(files) {
   return { records, badLines };
 }
 
-const byTime = (a, b) => a.time - b.time || a.record.seq - b.record.seq;
+/**
+ * A stream's records as they were written. One process writes a file, so its
+ * lines are in order; their ts is not, because the header takes seq 1 and is
+ * stamped after records already waiting for the file to open.
+ */
+function writtenOrder(stream) {
+  const files = new Map();
+  for (const entry of stream) {
+    if (!files.has(entry.file)) files.set(entry.file, []);
+    files.get(entry.file).push(entry);
+  }
+  const start = (entries) =>
+    entries.reduce((least, { time }) => Math.min(least, time), Infinity);
+  return [...files.values()].sort((a, b) => start(a) - start(b)).flat();
+}
 
 /**
  * Finds missing sequence numbers. Each writer process numbers its records
@@ -131,12 +145,12 @@ export function findGaps(records) {
   }
   const gaps = [];
   for (const stream of streams.values()) {
-    stream.sort(byTime);
+    const written = writtenOrder(stream);
     const writer =
-      stream.find((entry) => entry.record.proc !== "renderer")?.record.proc ??
-      stream[0].record.proc;
+      written.find((entry) => entry.record.proc !== "renderer")?.record.proc ??
+      written[0].record.proc;
     const instances = [];
-    for (const entry of stream) {
+    for (const entry of written) {
       if (instances.length === 0 || entry.record.seq === 1) instances.push([]);
       instances.at(-1).push(entry);
     }

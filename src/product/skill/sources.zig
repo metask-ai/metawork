@@ -5,7 +5,7 @@ const agent = @import("metawork_agent_contract");
 
 pub const builtin_source_instance_id = "metawork.builtin";
 pub const default_source_priority: i32 = 999;
-pub const Ecosystem = enum { agents, claude, codex };
+pub const Ecosystem = enum { agents };
 
 pub const RootFailure = enum { unreadable, unsupported_entry, changed };
 pub const RootCheck = union(enum) { disabled, missing, checked, blocked: RootFailure };
@@ -64,6 +64,15 @@ fn openCanonicalBase(io: std.Io, path: []const u8, iterate: bool) error{InvalidB
     return dir;
 }
 
+fn sameCanonicalBase(io: std.Io, path: []const u8, original: std.Io.Dir) bool {
+    const before = original.stat(io) catch return false;
+    if (before.kind != .directory) return false;
+    const current = openCanonicalBase(io, path, false) catch return false;
+    defer current.close(io);
+    const after = current.stat(io) catch return false;
+    return after.kind == .directory and after.inode == before.inode;
+}
+
 pub const RootChecks = struct {
     builtin: RootCheck = .disabled,
     default_user: RootCheck,
@@ -78,6 +87,24 @@ pub const Discovery = struct {
     owned_sources: [1]agent.CatalogSource = undefined,
     count: usize = 0,
 
+    /// A turn may need another catalog query after a stale generation. The
+    /// reader keeps its observation; each query owns a separate path copy.
+    pub fn clone(self: *const Discovery, allocator: std.mem.Allocator) std.mem.Allocator.Error!Discovery {
+        var copy: Discovery = .{
+            .allocator = allocator,
+            .builtin = self.builtin,
+            .default_user = self.default_user,
+            .default_workspace = self.default_workspace,
+        };
+        errdefer copy.deinit();
+        for (self.owned_sources[0..self.count]) |source| {
+            copy.owned_sources[copy.count] = source;
+            copy.owned_sources[copy.count].canonical_root = try allocator.dupe(u8, source.canonical_root);
+            copy.count += 1;
+        }
+        return copy;
+    }
+
     pub fn rootChecks(self: *const Discovery) RootChecks {
         return .{ .builtin = self.builtin, .default_user = self.default_user, .default_workspace = self.default_workspace };
     }
@@ -88,6 +115,10 @@ pub const Discovery = struct {
             return;
         };
         defer dir.close(io);
+        if (!sameCanonicalBase(io, canonical_root, dir)) {
+            self.builtin = .{ .blocked = .changed };
+            return;
+        }
         std.debug.assert(self.count < self.owned_sources.len);
         self.owned_sources[self.count] = .{
             .canonical_root = try self.allocator.dupe(u8, canonical_root),
@@ -104,9 +135,13 @@ pub const Discovery = struct {
         self.* = undefined;
     }
 
-    /// Refuse a partial usable list if any enabled/default root was blocked.
+    /// Refuse a partial usable list if a default root was blocked. A built-in
+    /// root that cannot be opened only leaves its own Skills out: it ships
+    /// beside the application, which a user can move or replace while it
+    /// runs, and that must not take every personal and project Skill with it
+    /// until the next start. Startup already treats a built-in root it cannot
+    /// find as none at all; `builtin` still records the check.
     pub fn additionalSources(self: *const Discovery) error{SourceUnavailable}![]const agent.CatalogSource {
-        if (self.builtin == .blocked) return error.SourceUnavailable;
         if (self.default_user == .blocked or self.default_workspace == .blocked) return error.SourceUnavailable;
         return self.owned_sources[0..self.count];
     }
@@ -123,14 +158,19 @@ pub fn discover(
     defer home.close(io);
     const workspace = if (canonical_workspace) |path| try openCanonicalBase(io, path, false) else null;
     defer if (workspace) |dir| dir.close(io);
-    return .{
+    var found: Discovery = .{
         .allocator = allocator,
         .default_user = checkRoot(io, home),
         .default_workspace = if (workspace) |dir| checkRoot(io, dir) else .disabled,
     };
+    if (!sameCanonicalBase(io, canonical_home, home)) found.default_user = .{ .blocked = .changed };
+    if (workspace) |dir| {
+        if (!sameCanonicalBase(io, canonical_workspace.?, dir)) found.default_workspace = .{ .blocked = .changed };
+    }
+    return found;
 }
 
-test "builtin root joins the canonical query and missing root rejects the entire source list" {
+test "builtin root joins the canonical query and a missing one leaves only itself out" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "home");
@@ -154,7 +194,8 @@ test "builtin root joins the canonical query and missing root rejects the entire
     const missing_path = try std.fs.path.join(std.testing.allocator, &.{ root, "missing" });
     defer std.testing.allocator.free(missing_path);
     try missing.appendBuiltin(std.testing.io, missing_path);
-    try std.testing.expectError(error.SourceUnavailable, missing.additionalSources());
+    try std.testing.expectEqual(@as(usize, 0), (try missing.additionalSources()).len);
+    try std.testing.expectEqualDeep(RootCheck{ .blocked = .unreadable }, missing.rootChecks().builtin);
 }
 
 test "only canonical agents roots participate in discovery" {
@@ -209,4 +250,21 @@ test "default root checks reject links at either component" {
 test "default bases must be canonical existing directories" {
     for ([_][]const u8{ "", "relative", "bad\x00base", "\xff" }) |path|
         try std.testing.expectError(error.InvalidBase, discover(std.testing.io, std.testing.allocator, path, null));
+}
+
+test "a displaced Skill base cannot certify roots at its old path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const held = try openCanonicalBase(std.testing.io, path, false);
+    defer held.close(std.testing.io);
+    tmp.dir.rename("workspace", tmp.dir, "elsewhere", std.testing.io) catch |err| {
+        if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied or err == error.InUse)) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expect(!sameCanonicalBase(std.testing.io, path, held));
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    try std.testing.expect(!sameCanonicalBase(std.testing.io, path, held));
 }

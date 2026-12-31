@@ -25,10 +25,12 @@
 !define MW_INNO "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
 !define MW_SDK "Software\Microsoft\Windows\CurrentVersion\Uninstall\${MW_APP_ID}"
 !define MW_RECOVERY "Software\Metask\MetaWork\InnoMigration"
-; Native SDK gap G2: its uninstall entry has a Publisher only from a value its
-; manifest cannot give, so POSTINSTALL writes it. It is the organization the
-; code signing certificate names, as UAC, SmartScreen and file properties show
-; it; change both together. HKCU\Software\Metask is the brand, not this.
+; The organization the code signing certificate names, as UAC, SmartScreen
+; and file properties show it. The Native SDK writes app.zon's .publisher, the
+; same text, into the uninstall entry and the executables' CompanyName; the
+; identity retirement still checks an old uninstaller's signature against
+; this. Change both with the certificate; a packaging test keeps them equal.
+; HKCU\Software\Metask is the brand, not this.
 !define MW_PUBLISHER "Hangzhou Yuan Renwu Technology Co., Ltd."
 !define MUI_CUSTOMFUNCTION_GUIINIT MetaWorkSelectDirectory
 
@@ -235,7 +237,6 @@ Function MetaWorkRestoreShortcut
 FunctionEnd
 
 !macro NATIVE_HOOK_POSTINSTALL
-  WriteRegStr SHCTX "${MW_SDK}" "Publisher" "${MW_PUBLISHER}"
   ${If} $MWMigrating == 1
     ReadRegDWORD $1 HKCU "${MW_RECOVERY}" "Desktop"
     ${If} $1 == 1

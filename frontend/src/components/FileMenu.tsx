@@ -28,18 +28,28 @@ export type MenuFile = {
   /** False when the Host said it does not open it. Nobody asked when absent. */
   openable?: boolean;
   /** The delivery list can compare this file with the recorded delivery. */
-  delivery?: { opensInBrowser: boolean; viewSource?: () => void };
+  delivery?: { opensInBrowser: boolean };
+  /** Shows an HTML file in the requested mode in the Task Panel. */
+  viewHtml?: { mode: "page" | "source"; open: () => void };
   /**
    * Copies the image it is shown as, from what the interface already holds.
    * Null while there is none to copy, absent for anything but an image.
    */
   copyImage?: ((signal: AbortSignal) => Promise<FileMenuOutcome>) | null;
+  /**
+   * Adds the file to the turn's outputs, where the Host takes it as one. What
+   * comes of it is said either way: it shows elsewhere.
+   */
+  register?: (signal: AbortSignal) => Promise<FileMenuOutcome>;
+  /** Why the image cannot be copied however long one waits; with a null
+   * `copyImage`, the unavailable item says it. */
+  copyImageNote?: MessageId;
 };
 
 export type FileMenuAction =
   "open" | "reveal" | "reference" | "copy_path" | "save" | "check";
 
-/** A failure that needs attention, or null for a silent outcome. */
+/** What there is to say of an action, or null for a silent outcome. */
 export type FileMenuOutcome = { message: MessageId } | null;
 
 export type FileMenuHandler = {
@@ -55,6 +65,11 @@ export type FileMenuHandler = {
 const FileMenuHandlerContext = createContext<FileMenuHandler | null>(null);
 export const FileMenuProvider = FileMenuHandlerContext.Provider;
 
+/** What performs the actions of a file's menu; null without one. */
+export function useFileMenuHandler(): FileMenuHandler | null {
+  return useContext(FileMenuHandlerContext);
+}
+
 export type OpenFileMenu = (
   file: MenuFile,
   event: ContextMenuEvent,
@@ -62,7 +77,7 @@ export type OpenFileMenu = (
 ) => void;
 const OpenFileMenuContext = createContext<OpenFileMenu | null>(null);
 
-type MenuAction = FileMenuAction | "copy_image";
+type MenuAction = FileMenuAction | "copy_image" | "register";
 const copyImage = {
   action: "copy_image",
   icon: "copy",
@@ -80,6 +95,8 @@ type FileActionItem = {
   action: MenuAction;
   icon: (typeof copyImage | (typeof items)[number])["icon"];
   label: MessageId;
+  /** Why an unavailable item is unavailable, when the reason lasts. */
+  note?: MessageId;
   disabled: boolean;
   run: () => void;
 };
@@ -101,12 +118,12 @@ export function ImageFileActions({ file }: { file: MenuFile }) {
           .filter(({ action }) =>
             ["copy_image", "save", "open", "reveal"].includes(action),
           )
-          .map(({ action, icon, label, disabled, run }) => (
+          .map(({ action, icon, label, note, disabled, run }) => (
             <button
               key={action}
               type="button"
               aria-label={t(label)}
-              title={t(label)}
+              title={t(note ?? label)}
               disabled={disabled}
               onClick={run}
             >
@@ -222,7 +239,9 @@ export function FileMenuScope({
     const outcome = await (
       action === "copy_image"
         ? file.copyImage!(controller.signal)
-        : handler.perform(file, action, controller.signal)
+        : action === "register"
+          ? file.register!(controller.signal)
+          : handler.perform(file, action, controller.signal)
     ).catch((): FileMenuOutcome => ({ message: "outputs.state.failed" }));
     if (active.current.get(path) !== controller) return;
     active.current.delete(path);
@@ -266,6 +285,9 @@ export function FileMenuScope({
           action === "open" && file.delivery?.opensInBrowser
             ? "outputs.open_browser"
             : label,
+        ...(action === "copy_image" && !file.copyImage && file.copyImageNote
+          ? { note: file.copyImageNote }
+          : {}),
         disabled: disabled(file, action),
         run: () => void perform(file, action),
       }),
@@ -356,32 +378,61 @@ export function FileMenuScope({
             >
               {menu &&
                 itemsFor(menu.file).map(
-                  ({ action, icon, label, disabled, run }) => (
-                    <Menu.Item key={action} disabled={disabled} onClick={run}>
+                  ({ action, icon, label, note, disabled, run }) => (
+                    <Menu.Item
+                      key={action}
+                      disabled={disabled}
+                      title={note && t(note)}
+                      onClick={run}
+                    >
                       <Icon name={icon} />
                       {t(label)}
                     </Menu.Item>
                   ),
                 )}
-              {menu?.file.delivery && (
+              {menu?.file.register && (
                 <>
                   <Menu.Separator />
-                  {menu.file.delivery.viewSource && (
+                  <Menu.Item
+                    disabled={disabled(menu.file, "register")}
+                    onClick={() => void perform(menu.file, "register")}
+                  >
+                    <Icon name="package" />
+                    {t("outputs.register")}
+                  </Menu.Item>
+                </>
+              )}
+              {menu && (menu.file.viewHtml || menu.file.delivery) && (
+                <>
+                  <Menu.Separator />
+                  {menu.file.viewHtml && (
                     <Menu.Item
                       disabled={disabled(menu.file, "check")}
-                      onClick={menu.file.delivery.viewSource}
+                      onClick={menu.file.viewHtml.open}
                     >
-                      <Icon name="skill-file" />
-                      {t("outputs.view_source")}
+                      <Icon
+                        name={
+                          menu.file.viewHtml.mode === "source"
+                            ? "skill-file"
+                            : "globe"
+                        }
+                      />
+                      {t(
+                        menu.file.viewHtml.mode === "source"
+                          ? "outputs.view_source"
+                          : "web_page.view",
+                      )}
                     </Menu.Item>
                   )}
-                  <Menu.Item
-                    disabled={disabled(menu.file, "check")}
-                    onClick={() => void perform(menu.file, "check")}
-                  >
-                    <Icon name="check" />
-                    {t("outputs.check")}
-                  </Menu.Item>
+                  {menu.file.delivery && (
+                    <Menu.Item
+                      disabled={disabled(menu.file, "check")}
+                      onClick={() => void perform(menu.file, "check")}
+                    >
+                      <Icon name="check" />
+                      {t("outputs.check")}
+                    </Menu.Item>
+                  )}
                 </>
               )}
               {menu && pending.has(menu.file.displayPath) && (

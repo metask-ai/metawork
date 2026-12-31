@@ -1,0 +1,180 @@
+import type { ReactNode } from "react";
+import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
+import { useI18n } from "../../i18n/context.ts";
+import { useStore } from "../../stores/react/use-store.ts";
+import { FileChangesView } from "./FileChangesView.tsx";
+import {
+  FilePreviewRefreshAction,
+  FilePreviewView,
+  type FilePreviewViewState,
+} from "./FilePreviewView.tsx";
+import { taskPanelFile, type TaskPanelControl } from "./hooks.ts";
+import { htmlFileTab, pageFileTab } from "./task-panel-state.ts";
+import { TaskPanel } from "./TaskPanel.tsx";
+import { WebPageView } from "./WebPageView.tsx";
+import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
+
+/**
+ * The Task panel's content, from the App's one instance of useTaskPanel:
+ * its tabs, the file tree, and the active tab's preview, review or
+ * outputs. The outputs list is the Task content's own view, so the App
+ * hands it in.
+ */
+export function TaskSidePanel({
+  panel,
+  webLink,
+  onOpenInBrowser,
+  outputs,
+  listSearch,
+}: {
+  panel: TaskPanelControl;
+  webLink: MarkdownWebLink;
+  /** Hands an address to the system browser; false when it could not. */
+  onOpenInBrowser: (address: string) => Promise<boolean>;
+  /** Every output of the Task, one kind of row whatever made it. */
+  outputs: ReactNode;
+  listSearch: ReactNode;
+}) {
+  const { t } = useI18n();
+  const { target, previews, views, fileChanges } = panel;
+  const { activeTab } = target;
+  const webPages = useStore(panel.webPages);
+  const activePreview = activeTab && previews.resources[activeTab.tabId];
+  const filePreviewViewState: FilePreviewViewState | null = !activePreview
+    ? null
+    : {
+        selected: activePreview.reference,
+        ...(activePreview.kind === "loading"
+          ? { phase: "loading", preview: null }
+          : {
+              phase: activePreview.rereading ? "rereading" : "settled",
+              preview: activePreview.preview,
+              next: activePreview.next,
+            }),
+      };
+  const activePanelView = activeTab ? views.stateFor(activeTab.tabId) : null;
+  const reviewTab = activeTab?.kind === "review" ? activeTab : null;
+  const pageTab = pageFileTab(activeTab);
+  const shownPage = activeTab && panel.webPageShown(activeTab);
+  const title = !activeTab
+    ? t("task_panel.title")
+    : activeTab.kind === "review"
+      ? t("file_changes.review")
+      : activeTab.kind === "outputs"
+        ? t("outputs.title")
+        : activeTab.kind === "web"
+          ? t("web_page.title")
+          : activeTab.displayPath;
+  const page = shownPage && (
+    <WebPageView
+      key={shownPage}
+      pages={panel.webPages}
+      pageId={shownPage}
+      onOpenInBrowser={onOpenInBrowser}
+      fileAt={(path) =>
+        pageTab?.displayPath === path
+          ? taskPanelFile(pageTab)
+          : panel.treeFile(path)
+      }
+    />
+  );
+  const filePreview = activePreview && filePreviewViewState && (
+    <FilePreviewView
+      key={activePreview.tabId}
+      state={filePreviewViewState}
+      file={taskPanelFile(activeTab)}
+      webLink={webLink}
+      onOpenInBrowser={onOpenInBrowser}
+      mode={activePanelView?.previewMode ?? "preview"}
+      scrollTop={activePanelView?.scrollTop ?? 0}
+      documentPosition={views.documentPosition(activePreview.tabId)}
+      onModeChange={(mode) => views.setPreviewMode(activeTab.tabId, mode)}
+      onScrollTopChange={(scrollTop) =>
+        views.setScrollTop(activeTab.tabId, scrollTop)
+      }
+      onRetry={panel.refreshPreview}
+      onNextSettled={(next) => previews.showNext(activeTab.tabId, next)}
+    />
+  );
+  return (
+    <TaskPanel
+      title={title}
+      listSearch={listSearch}
+      fileTreeOpen={panel.fileTreeOpen}
+      onToggleFileTree={panel.toggleFileTree}
+      fileTree={
+        <WorkspaceFileTree
+          key={panel.treeScope}
+          tree={panel.tree}
+          available={panel.workspaceFilesAvailable}
+          selectedPath={
+            activeTab?.kind === "workspace" ? activeTab.displayPath : null
+          }
+          onOpen={panel.openTreeFile}
+          fileOf={panel.treeFile}
+        />
+      }
+      fileOf={(tab) => {
+        const file = taskPanelFile(tab);
+        const html = htmlFileTab(tab);
+        if (!file || !html || tab.tabId !== activeTab?.tabId) return file;
+        return {
+          ...file,
+          viewHtml: shownPage
+            ? { mode: "source", open: () => panel.showSource(html) }
+            : { mode: "page", open: () => panel.showWebPage(html) },
+        };
+      }}
+      webPageOf={(tab) => webPages[panel.webPageShown(tab) ?? ""]}
+      onOpenWebPage={
+        panel.webPagesAvailable
+          ? (opener) => panel.openWebPage(null, opener)
+          : undefined
+      }
+      tabs={target.session.tabs}
+      activeTabId={target.session.activeTabId}
+      actions={
+        !shownPage && filePreviewViewState ? (
+          <FilePreviewRefreshAction
+            state={filePreviewViewState}
+            onRefresh={panel.refreshPreview}
+          />
+        ) : null
+      }
+      onSelectTab={target.selectTab}
+      onCloseTab={panel.closeTab}
+    >
+      {outputs ? (
+        outputs
+      ) : !activeTab ? (
+        <p className="task-panel-empty">{t("task_panel.empty")}</p>
+      ) : page ? (
+        page
+      ) : filePreview ? (
+        filePreview
+      ) : reviewTab ? (
+        <FileChangesView
+          key={JSON.stringify([
+            reviewTab.taskId,
+            fileChanges.opening,
+            fileChanges.scope,
+          ])}
+          review={fileChanges}
+          manifest={panel.runManifest}
+          filesAvailable={panel.workspaceFilesAvailable}
+          menuFile={panel.changedFile}
+          onOpenFile={panel.openTreeFile}
+          onScopeChange={panel.reviewTurn}
+          expandedFiles={activePanelView?.expandedFiles ?? {}}
+          onFilesExpandedChange={(keys, expanded) =>
+            views.setFilesExpanded(reviewTab.tabId, keys, expanded)
+          }
+          scrollTop={activePanelView?.scrollTop ?? 0}
+          onScrollTopChange={(scrollTop) =>
+            views.setScrollTop(reviewTab.tabId, scrollTop)
+          }
+        />
+      ) : null}
+    </TaskPanel>
+  );
+}

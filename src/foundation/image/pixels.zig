@@ -15,6 +15,31 @@ pub const Size = struct {
         return @as(u64, self.width) * self.height;
     }
 
+    /// The same shape with its longest side at most `limit`, or the size
+    /// itself when it already fits. No side drops below 1.
+    pub fn limitSide(self: Size, limit: u32) Size {
+        const longest = @max(self.width, self.height);
+        if (longest <= limit) return self;
+        return .{
+            .width = @intCast(@max(1, @as(u64, self.width) * limit / longest)),
+            .height = @intCast(@max(1, @as(u64, self.height) * limit / longest)),
+        };
+    }
+
+    /// The same shape within `budget` pixels, or the size itself when it
+    /// already fits. Sides round to the nearest pixel, so a budget that is
+    /// an exact scale of the shape is met exactly; a side that rounding
+    /// pushed over the budget is cut back. No side drops below 1, and a
+    /// budget below 1 counts as 1.
+    pub fn fit(self: Size, budget: u64) Size {
+        const bound = @max(1, budget);
+        if (self.pixels() <= bound) return self;
+        const factor = @sqrt(@as(f64, @floatFromInt(bound)) / @as(f64, @floatFromInt(self.pixels())));
+        const width = std.math.clamp(@as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(self.width)) * factor))), 1, self.width);
+        const height = std.math.clamp(@as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(self.height)) * factor))), 1, @min(bound, self.height));
+        return .{ .width = @intCast(@max(1, @min(width, bound / height))), .height = @intCast(height) };
+    }
+
     /// RGBA8 byte length; empty sides and sizes past the address space are invalid.
     fn byteLength(self: Size) error{InvalidImage}!usize {
         if (self.width == 0 or self.height == 0) return error.InvalidImage;
@@ -54,6 +79,31 @@ pub const Image = struct {
     /// Image runs it first, so a literal cannot skip it.
     pub fn validate(self: Image) error{InvalidImage}!void {
         if (self.bytes.len != try self.size.byteLength()) return error.InvalidImage;
+    }
+
+    /// Whether no pixel is even partly transparent.
+    pub fn isOpaque(self: Image) bool {
+        var alpha: usize = 3;
+        while (alpha < self.bytes.len) : (alpha += 4) if (self.bytes[alpha] != 255) return false;
+        return true;
+    }
+};
+
+/// The shape of a platform image decoder: it writes straight RGBA8 into
+/// `buffer`, turned upright by the image's Exif orientation and shrunk in
+/// its own shape to at most `max_pixels`, and returns the size it wrote.
+/// This family decodes nothing itself; the Application supplies the codec.
+/// A decoder may be called from any thread, several at once.
+pub const Decoder = struct {
+    context: ?*anyopaque = null,
+    decode_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize) anyerror!Size = null,
+
+    /// The size written, checked against the budget and the buffer.
+    pub fn decode(self: Decoder, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!Size {
+        const call = self.decode_fn orelse return error.DecoderUnavailable;
+        const size = try call(self.context, bytes, buffer, max_pixels);
+        if (size.width == 0 or size.height == 0 or size.pixels() > max_pixels or size.pixels() > buffer.len / 4) return error.InvalidImage;
+        return size;
     }
 };
 
@@ -150,6 +200,34 @@ test "an image is a validated view of width times height RGBA8 pixels" {
     try std.testing.expectError(error.InvalidImage, Image.init(&rgba, .{ .width = 3, .height = 0 }));
     try std.testing.expectError(error.InvalidImage, Image.init(rgba[0..20], .{ .width = 3, .height = 2 }));
     try std.testing.expectError(error.InvalidImage, Image.init(&rgba, .{ .width = std.math.maxInt(u32), .height = std.math.maxInt(u32) }));
+}
+
+test "a size shrinks to a side or a pixel budget in its own shape, never below one pixel" {
+    const photo: Size = .{ .width = 6016, .height = 4000 };
+    try std.testing.expectEqual(Size{ .width = 1024, .height = 680 }, photo.limitSide(1024));
+    try std.testing.expectEqual(photo, photo.limitSide(6016));
+    try std.testing.expectEqual(Size{ .width = 1, .height = 1024 }, (Size{ .width = 1, .height = 2001 }).limitSide(1024));
+    try std.testing.expectEqual(Size{ .width = 1024, .height = 1 }, (Size{ .width = 20000, .height = 3 }).limitSide(1024));
+    for ([_]Size{ photo, .{ .width = 6016, .height = 6016 }, .{ .width = 16384, .height = 1000 }, .{ .width = 1, .height = 2001 }, .{ .width = 2001, .height = 1 }, .{ .width = 3, .height = 2 } }) |size| {
+        for ([_]u64{ 0, 1, 2, 1_048_576, 8_294_400 }) |budget| {
+            const fitted = size.fit(budget);
+            try std.testing.expect(fitted.width >= 1 and fitted.height >= 1);
+            try std.testing.expect(fitted.width <= size.width and fitted.height <= size.height);
+            try std.testing.expect(fitted.pixels() <= @max(1, budget) or fitted.pixels() == size.pixels());
+            if (size.pixels() <= @max(1, budget)) try std.testing.expectEqual(size, fitted);
+        }
+    }
+    // A budget that is an exact scale of the shape is met exactly.
+    try std.testing.expectEqual(Size{ .width = 1024, .height = 1024 }, (Size{ .width = 6016, .height = 6016 }).fit(1_048_576));
+    try std.testing.expectEqual(Size{ .width = 2880, .height = 2880 }, (Size{ .width = 6016, .height = 6016 }).fit(8_294_400));
+    try std.testing.expectEqual(Size{ .width = 1024, .height = 576 }, (Size{ .width = 3840, .height = 2160 }).fit(589_824));
+}
+
+test "an image is opaque only when every alpha is full" {
+    var rgba: [16]u8 = @splat(255);
+    try std.testing.expect((try Image.init(&rgba, .{ .width = 2, .height = 2 })).isOpaque());
+    rgba[11] = 254;
+    try std.testing.expect(!(try Image.init(&rgba, .{ .width = 2, .height = 2 })).isOpaque());
 }
 
 test "area downsampling weights partial pixels in odd-size images" {

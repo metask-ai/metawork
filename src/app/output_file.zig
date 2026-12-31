@@ -28,7 +28,85 @@ pub const max_path_bytes = 512;
 /// What a file action may name: the Workspace path limits the Bridge accepts.
 pub const max_target_path_bytes = 4096;
 const max_target_segments = 64;
-pub const Inspection = struct { size_bytes: u64, sha256: [32]u8 };
+/// What one stable read of a file found: its first bytes, which say what it
+/// is, and its modification time while it was read.
+pub const Inspection = struct {
+    pub const header_bytes = 32;
+    size_bytes: u64,
+    sha256: [32]u8,
+    header: [header_bytes]u8 = @splat(0),
+    header_len: u8 = 0,
+    modified: std.Io.Timestamp,
+    /// The number its disk has for the file.
+    inode: std.Io.File.INode,
+
+    pub fn headerView(self: *const Inspection) []const u8 {
+        return self.header[0..self.header_len];
+    }
+};
+
+/// Which file was at a path each time one was read, for as long as one Run.
+/// What a file holds does not tell it from a copy; its number does, and stays
+/// when the file is renamed. The Run's workers and AgentCore's callbacks read
+/// at the same time, so every use but the release holds the lock.
+pub const Readings = struct {
+    mutex: std.Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Reading) = .empty,
+
+    pub const Held = struct { size_bytes: u64, modified_ns: i96, sha256: [32]u8 };
+    const Reading = struct {
+        path: []const u8,
+        held: Held,
+        inode: std.Io.File.INode,
+
+        fn matches(self: *const Reading, path: []const u8, held: *const Held) bool {
+            return std.meta.eql(self.held, held.*) and std.mem.eql(u8, self.path, path);
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator) Readings {
+        return .{ .arena = .init(allocator) };
+    }
+
+    /// Takes no lock: its owner is released once the Run's execution is over,
+    /// however it ended, and nothing reads through it any more.
+    pub fn deinit(self: *Readings) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// One there is no memory for is left out, and its file is then one whose
+    /// number is not known.
+    pub fn add(self: *Readings, io: std.Io, path: []const u8, read_file: *const Inspection) void {
+        // What a disk that numbers no files says of each.
+        if (read_file.inode == 0) return;
+        const held: Held = .{ .size_bytes = read_file.size_bytes, .modified_ns = read_file.modified.nanoseconds, .sha256 = read_file.sha256 };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.items.items) |*known| if (known.inode == read_file.inode and known.matches(path, &held)) return;
+        const allocator = self.arena.allocator();
+        self.items.ensureUnusedCapacity(allocator, 1) catch return;
+        self.items.appendAssumeCapacity(.{ .path = allocator.dupe(u8, path) catch return, .held = held, .inode = read_file.inode });
+    }
+
+    /// The number of the file that held this at a path. Asked by what was read
+    /// and not by the path alone: another file may have been read there since.
+    /// Two files that held the same leave it open which one is meant.
+    pub fn inodeOf(self: *Readings, io: std.Io, path: []const u8, held: *const Held) ?std.Io.File.INode {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var found: ?std.Io.File.INode = null;
+        for (self.items.items) |*known| if (known.matches(path, held)) {
+            if (found != null) return null;
+            found = known.inode;
+        };
+        return found;
+    }
+};
+
+/// Entries of one folder that are looked through for a file.
+const max_folder_entries = 4096;
 
 pub const Request = struct {
     workspace_root: []const u8,
@@ -77,6 +155,12 @@ pub fn openKind(path: []const u8) ?OpenKind {
         if (std.ascii.eqlIgnoreCase(extension[1..], candidate)) return types.kind;
     };
     return null;
+}
+
+/// Whether a page of the Task panel shows the file: a web page, or a PDF,
+/// which the web component of both systems shows by itself.
+pub fn shownInPage(path: []const u8) bool {
+    return openKind(path) == .browser or std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".pdf");
 }
 
 pub const OfficeKind = enum {
@@ -143,6 +227,51 @@ pub fn revalidateName(io: std.Io, request: Request, proof: Proof) !void {
     var file = try openScopedFile(io, root, request.relative_path);
     defer file.close(io);
     if (!stable(proof.file, try file.stat(io))) return error.OutputChanged;
+}
+
+/// Whether a file could not be opened because it is not there: the Workspace
+/// itself opens, so its disk is present, and the file or a folder on the way
+/// to it is not in it.
+pub fn isGone(io: std.Io, workspace_root: []const u8, err: anyerror) bool {
+    if (err != error.FileNotFound) return false;
+    var root = openRoot(io, workspace_root) catch return false;
+    root.close(io);
+    return true;
+}
+
+/// The regular files right in the folder a request names, empty for the root,
+/// that have one of these sizes. A folder that cannot be looked through to the
+/// end is an error. The names are the caller's arena's.
+pub fn filesOfSize(io: std.Io, arena: std.mem.Allocator, request: Request, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ![]const []const u8 {
+    if (std.Thread.getCurrentId() == request.main_thread_id) return error.MainThreadFileEffect;
+    if (cancelled.load(.acquire)) return error.Cancelled;
+    if (request.relative_path.len != 0) try validateTargetPath(request.relative_path);
+    var root = try openRoot(io, request.workspace_root);
+    defer root.close(io);
+    const walk = if (request.relative_path.len != 0) try walkDirectories(io, root, request.relative_path) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    // The handle that leads to a folder on macOS cannot list it.
+    var folder = try walk.dir.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false });
+    defer folder.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = folder.iterate();
+    var seen: usize = 0;
+    while (true) {
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        const entry = (try entries.next(io)) orelse break;
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        seen += 1;
+        if (seen > max_folder_entries) return error.OutputFolderTooLarge;
+        if (entry.kind != .file and entry.kind != .unknown) continue;
+        const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        if (stat.kind == .file and std.mem.indexOfScalar(u64, sizes, stat.size) != null)
+            try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    return names.items;
 }
 
 fn inspectOfficeParts(io: std.Io, file: std.Io.File, kind: OfficeKind, size: u64, cancelled: *const std.atomic.Value(bool)) !void {
@@ -278,7 +407,7 @@ const OfficeMetadata = struct {
 
     fn init(bytes: []const u8, name: []const u8, namespace: []const u8) !OfficeMetadata {
         var metadata: OfficeMetadata = .{
-            .remaining = if (std.mem.startsWith(u8, bytes, "ï»¿")) bytes[3..] else bytes,
+            .remaining = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes,
             .root = "",
         };
         const root = try metadata.readTag();
@@ -382,6 +511,15 @@ pub fn officeContentType(bytes: []const u8, part: []const u8) ![]const u8 {
         }
     }
     return matching_override orelse matching_default orelse error.RestrictedOutput;
+}
+
+test "Office package metadata may start with a byte order mark" {
+    const relationships = "\xef\xbb\xbf<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" ++
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+    try std.testing.expectEqualStrings("xl/workbook.xml", try officeMainPart(relationships));
+    const manifest = "\xef\xbb\xbf<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" ++
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>";
+    try std.testing.expectEqualStrings("application/xml", try officeContentType(manifest, "xl/workbook.xml"));
 }
 
 /// What a delivery receipt may name, the same wherever it was written: a
@@ -651,11 +789,17 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
+    var header: [Inspection.header_bytes]u8 = @splat(0);
+    var header_len: u8 = 0;
     while (offset < before.size) {
         if (cancelled.load(.acquire)) return error.Cancelled;
         const amount: usize = @intCast(@min(before.size - offset, buffer.len));
         const count = try file.readPositionalAll(io, buffer[0..amount], offset);
         if (count != amount) return error.OutputChanged;
+        if (offset == 0) {
+            header_len = @intCast(@min(count, header.len));
+            @memcpy(header[0..header_len], buffer[0..header_len]);
+        }
         hash.update(buffer[0..count]);
         if (copy) |destination| try destination.writePositionalAll(io, buffer[0..count], offset);
         offset += count;
@@ -673,7 +817,7 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     defer named_file.close(io);
     if (!stable(after, try named_file.stat(io))) return error.OutputChanged;
     if (cancelled.load(.acquire)) return error.Cancelled;
-    const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult() };
+    const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult(), .header = header, .header_len = header_len, .modified = before.mtime, .inode = before.inode };
     if (copy) |destination| {
         try destination.sync(io);
         const actual = try destination.stat(io);
@@ -700,25 +844,106 @@ pub fn openImageSource(io: std.Io, path: []const u8, relative: []const u8) !std.
     return file;
 }
 
-fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
-    var current = root;
-    var owned = false;
-    defer if (owned) current.close(io);
-    const last = std.mem.lastIndexOfScalar(u8, path, '/');
-    if (last) |index| {
-        var parents = std.mem.splitScalar(u8, path[0..index], '/');
-        while (parents.next()) |name| {
-            var child = try current.openDir(io, name, .{ .access_sub_paths = true, .follow_symlinks = false });
-            errdefer child.close(io);
-            // Windows' no-follow flag on a multi-component file open protects
-            // only the last component. Inspect every intermediate directory.
-            try rejectReparse(child.handle);
-            if ((try child.stat(io)).kind != .directory) return error.RestrictedOutput;
-            if (owned) current.close(io);
-            current = child;
-            owned = true;
-        }
+/// The directory a walk below a root reached: the root itself, borrowed, or
+/// a directory the walk opened and the caller closes.
+const Walk = struct {
+    dir: std.Io.Dir,
+    owned: bool,
+
+    fn close(self: Walk, io: std.Io) void {
+        if (self.owned) self.dir.close(io);
     }
+};
+
+/// Opens each `/`-separated directory of `path` below `root` in turn, never
+/// through a link.
+fn walkDirectories(io: std.Io, root: std.Io.Dir, path: []const u8) !Walk {
+    var walk: Walk = .{ .dir = root, .owned = false };
+    errdefer walk.close(io);
+    var names = std.mem.splitScalar(u8, path, '/');
+    while (names.next()) |name| {
+        var child = try openWithoutLinks(io, walk.dir, name);
+        errdefer child.close(io);
+        // Windows' no-follow flag on a multi-component file open protects
+        // only the last component. Inspect every intermediate directory.
+        try rejectReparse(child.handle);
+        if ((try child.stat(io)).kind != .directory) return error.RestrictedOutput;
+        walk.close(io);
+        walk = .{ .dir = child, .owned = true };
+    }
+    return walk;
+}
+
+/// The directory `path` names below `root`, opened the way a file below it
+/// is: component by component, never through a link.
+pub fn openScopedDirectory(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    if (path.len == 0) return error.InvalidOutputPath;
+    const walk = try walkDirectories(io, root, path);
+    std.debug.assert(walk.owned);
+    return walk.dir;
+}
+
+/// A regular file below `root`, opened as `openScopedFile` opens one, except
+/// that on POSIX the open itself does not wait: a FIFO or a device put at
+/// the name after any check opens at once, its handle says what it is, and
+/// it is closed unread. What is checked is the handle that is read.
+pub fn openScopedRegular(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
+    const last = std.mem.lastIndexOfScalar(u8, path, '/');
+    const walk = if (last) |index| try walkDirectories(io, root, path[0..index]) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    const name = path[if (last) |index| index + 1 else 0..];
+    if (builtin.os.tag == .windows) {
+        const file = try no_follow_file.open(walk.dir, io, name, .{
+            .allow_directory = false,
+            .follow_symlinks = false,
+            .resolve_beneath = true,
+        });
+        errdefer file.close(io);
+        try rejectReparse(file.handle);
+        if ((try file.stat(io)).kind != .file) return error.NotRegularOutput;
+        return file;
+    }
+    const posix = std.posix;
+    var flags: posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true };
+    if (@hasField(posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(posix.O, "NOCTTY")) flags.NOCTTY = true;
+    if (@hasField(posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    const fd = posix.openat(walk.dir.handle, name, flags, 0) catch |err| return switch (err) {
+        // The name is a link.
+        error.SymLinkLoop => error.RestrictedOutput,
+        // A FIFO without a writer or a device can refuse the open outright.
+        error.IsDir, error.WouldBlock, error.NoDevice, error.DeviceBusy => error.NotRegularOutput,
+        else => |other| other,
+    };
+    // Only stat and close see the handle before its flag is cleared below,
+    // and neither depends on it.
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotRegularOutput;
+    // A regular file reads as one whatever the flag says; clear it so the
+    // handle is the ordinary blocking one every reader expects.
+    const current: usize = while (true) {
+        const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    };
+    const cleared = current & ~@as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK"));
+    while (true) switch (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, cleared))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.Unexpected,
+    };
+    return file;
+}
+
+fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
+    const last = std.mem.lastIndexOfScalar(u8, path, '/');
+    const walk = if (last) |index| try walkDirectories(io, root, path[0..index]) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    const current = walk.dir;
     const name = path[if (last) |index| index + 1 else 0..];
     // Opening a pipe waits for whoever writes to it and would hold the worker.
     // No Windows directory holds one.
@@ -734,16 +959,28 @@ fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
     return file;
 }
 
-/// Application filesystem effects share the same no-follow ancestor walk.
+/// The directory an absolute `path` names, for the file effects that work
+/// below one: a Workspace, or the folder a copy is saved in. No link is
+/// followed on the way, and `.` and `..` are refused. Entries below it can be
+/// opened, created and renamed; on macOS the handle cannot list them.
+///
+/// macOS opens it in one step, never its parents. Those can be folders the
+/// user did not choose, such as Downloads, and opening one makes the system
+/// ask the user and hold the call until they answer.
 pub fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
     var parts = std.fs.path.componentIterator(path);
     const volume = parts.root() orelse return error.InvalidWorkspaceRoot;
+    if (builtin.os.tag == .macos) {
+        // The system would follow these; it refuses only links.
+        while (parts.next()) |part| if (isStep(part.name)) return error.InvalidWorkspaceRoot;
+        return openWithoutLinks(io, .cwd(), path);
+    }
     var current = try std.Io.Dir.openDirAbsolute(io, volume, .{ .access_sub_paths = true, .follow_symlinks = false });
     errdefer current.close(io);
     try rejectReparse(current.handle);
     if ((try current.stat(io)).kind != .directory) return error.InvalidWorkspaceRoot;
     while (parts.next()) |part| {
-        if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) return error.InvalidWorkspaceRoot;
+        if (isStep(part.name)) return error.InvalidWorkspaceRoot;
         var child = try current.openDir(io, part.name, .{ .access_sub_paths = true, .follow_symlinks = false });
         errdefer child.close(io);
         try rejectReparse(child.handle);
@@ -753,6 +990,44 @@ pub fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
     }
     return current;
 }
+
+fn isStep(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+}
+
+/// Opens the directory `path` names from `parent`. On macOS `path` may have
+/// several components and none of them may be a link; elsewhere it is one
+/// name, and a caller on Windows still asks `rejectReparse` about the result.
+fn openWithoutLinks(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    if (builtin.os.tag != .macos)
+        return parent.openDir(io, path, .{ .access_sub_paths = true, .follow_symlinks = false });
+    // What std's own open does first: a cancelled task stops here, and a NUL
+    // is no part of a path.
+    try io.checkCancel();
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPathName;
+    const handle = std.posix.openat(parent.handle, path, @bitCast(darwin.pass_through), 0) catch |err| return switch (err) {
+        // A link is not a directory, which is what macOS answers for one when
+        // only the last name is looked at: one reason, however it is opened.
+        error.SymLinkLoop => error.NotDir,
+        else => |other| other,
+    };
+    return .{ .handle = handle };
+}
+
+/// The open(2) flags of <sys/fcntl.h> that Zig 0.16 does not name. macOS 13,
+/// the oldest one supported, has both.
+const darwin = struct {
+    /// With `O_DIRECTORY` this is `O_SEARCH`: the right to pass through the
+    /// directory, not to list it, which is all that opening an entry takes.
+    const O_EXEC: u32 = 0x4000_0000;
+    /// Refuses a link in any component, where `O_NOFOLLOW` looks at the last
+    /// one only. The system refuses the two together with `EINVAL`, so
+    /// `O_NOFOLLOW` must not be added back. Zig calls this bit `ALERT`.
+    const O_NOFOLLOW_ANY: u32 = 0x2000_0000;
+
+    const pass_through: u32 = O_EXEC | O_NOFOLLOW_ANY |
+        @as(u32, @bitCast(std.posix.O{ .DIRECTORY = true, .CLOEXEC = true }));
+};
 
 fn rejectReparse(handle: std.Io.File.Handle) !void {
     if (builtin.os.tag != .windows) return;
@@ -928,6 +1203,11 @@ test "the open list names every type once and decides by the last extension alon
     };
 }
 
+test "a page shows web pages and PDF files, by the last extension alone" {
+    for ([_][]const u8{ "a.html", "成果/季报.HTM", "a.pdf", "成果/合同.v2.PDF" }) |path| try std.testing.expect(shownInPage(path));
+    for ([_][]const u8{ "a.pdf.exe", "a.docx", "a.svg", "a.md", ".pdf", "pdf", "a.pdf/README", "" }) |path| try std.testing.expect(!shownInPage(path));
+}
+
 test "opening reads only Office documents and refuses what the list does not name" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1035,9 +1315,12 @@ test "output inspection rejects the main thread and computes complete worker-onl
     const result = try work.execute();
     try std.testing.expectEqual(@as(u64, 3), result.size_bytes);
     try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &std.fmt.bytesToHex(result.sha256, .lower));
+    // The first bytes say what the file is.
+    try std.testing.expectEqualStrings("abc", result.headerView());
     work.request.relative_path = "empty.txt";
     const empty = try work.execute();
     try std.testing.expectEqual(@as(u64, 0), empty.size_bytes);
+    try std.testing.expectEqual(@as(usize, 0), empty.headerView().len);
     try std.testing.expectEqualStrings("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", &std.fmt.bytesToHex(empty.sha256, .lower));
     work.request.relative_path = "成果/最终报告.docx";
     const nested = try work.execute();
@@ -1051,6 +1334,7 @@ test "output inspection rejects the main thread and computes complete worker-onl
     const second = try work.execute();
     try std.testing.expectEqual(@as(u64, long_bytes.len), first.size_bytes);
     try std.testing.expect(!std.mem.eql(u8, &first.sha256, &second.sha256));
+    try std.testing.expectEqualSlices(u8, long_bytes[0..Inspection.header_bytes], first.headerView());
     work.request.relative_path = "missing.txt";
     try std.testing.expectError(error.FileNotFound, work.execute());
     work.cancelled.store(true, .release);
@@ -1283,4 +1567,173 @@ test "Save As refuses source overwrite and main thread effects and releases allo
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.init, .{ source.request, selected });
+}
+
+/// Folders as they are for a user who chose only `chosen/workspace` and
+/// `chosen/saved`: `chosen` can be passed through and not listed. macOS
+/// answers its own privacy question at the same call, with a prompt no test
+/// can show, so what must not be opened is made unreadable instead.
+const TestChosen = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    workspace: []u8,
+
+    fn init() !TestChosen {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "chosen/workspace/sub");
+        try tmp.dir.createDirPath(io, "chosen/saved");
+        try tmp.dir.writeFile(io, .{ .sub_path = "chosen/workspace/sub/report.txt", .data = "abc" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "chosen/saved/existing.txt", .data = "keep me" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        errdefer std.testing.allocator.free(root);
+        const workspace = try std.fs.path.join(std.testing.allocator, &.{ root, "chosen/workspace" });
+        errdefer std.testing.allocator.free(workspace);
+        return .{ .tmp = tmp, .root = root, .workspace = workspace };
+    }
+
+    fn permit(self: *TestChosen, path: []const u8, mode: std.posix.mode_t) !void {
+        try self.tmp.dir.setFilePermissions(std.testing.io, path, .fromMode(mode), .{});
+    }
+
+    fn deinit(self: *TestChosen) void {
+        for ([_][]const u8{ "chosen", "chosen/saved", "chosen/workspace" }) |path| self.permit(path, 0o700) catch {};
+        std.testing.allocator.free(self.workspace);
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn request(self: *const TestChosen) Request {
+        return .{ .workspace_root = self.workspace, .relative_path = "sub/report.txt", .main_thread_id = std.Thread.getCurrentId() };
+    }
+
+    fn saveAs(self: *TestChosen, name: []const u8) !void {
+        const destination = try std.fs.path.join(std.testing.allocator, &.{ self.root, "chosen/saved", name });
+        defer std.testing.allocator.free(destination);
+        var save = try Save.init(std.testing.allocator, std.testing.io, self.request(), destination);
+        defer save.deinit();
+        var step: TestSave = .{ .save = &save, .operation = .stage };
+        try step.execute();
+        step.operation = .publish;
+        try step.execute();
+    }
+};
+
+test "a Workspace is read and a copy saved without opening the folders above" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var chosen: TestChosen = try .init();
+    defer chosen.deinit();
+    try chosen.permit("chosen", 0o111);
+    // The condition the rest stands on: the folder above cannot be opened.
+    try std.testing.expectError(error.AccessDenied, chosen.tmp.dir.openDir(io, "chosen", .{}));
+
+    var delivered: TestWork = .{ .request = chosen.request() };
+    try std.testing.expectEqual(@as(u64, 3), (try delivered.execute()).size_bytes);
+    var located: TestLocate = .{ .request = chosen.request() };
+    try std.testing.expectEqual(@as(u64, 3), (try located.execute()).file.size);
+    const image = try openImageSource(io, chosen.workspace, "sub/report.txt");
+    image.close(io);
+
+    try chosen.saveAs("new.txt");
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/new.txt", "abc");
+    try chosen.saveAs("existing.txt");
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/existing.txt", "abc");
+}
+
+test "Save As passes through its folder and writes there without listing it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var chosen: TestChosen = try .init();
+    defer chosen.deinit();
+    try chosen.permit("chosen/saved", 0o311);
+    try std.testing.expectError(error.AccessDenied, chosen.tmp.dir.openDir(std.testing.io, "chosen/saved", .{}));
+    try chosen.saveAs("new.txt");
+    try chosen.saveAs("existing.txt");
+    try chosen.permit("chosen/saved", 0o700);
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/new.txt", "abc");
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/existing.txt", "abc");
+    // Nothing staged is left beside them.
+    var saved = try chosen.tmp.dir.openDir(std.testing.io, "chosen/saved", .{});
+    defer saved.close(std.testing.io);
+    try expectSaveFiles(saved, 2);
+}
+
+test "a link anywhere in the path of a folder reads as no directory, and a step as no path" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var chosen: TestChosen = try .init();
+    defer chosen.deinit();
+    try chosen.tmp.dir.symLink(io, "chosen", "linked", .{ .is_directory = true });
+    try chosen.tmp.dir.symLink(io, "workspace", "chosen/linked", .{ .is_directory = true });
+    try chosen.tmp.dir.symLink(io, "sub", "chosen/workspace/linked", .{ .is_directory = true });
+    for ([_]struct { []const u8, anyerror }{
+        .{ "linked/workspace", error.NotDir },
+        .{ "chosen/linked", error.NotDir },
+        .{ "chosen/linked/", error.NotDir },
+        .{ "chosen/linked/sub", error.NotDir },
+        .{ "chosen/../chosen/workspace", error.InvalidWorkspaceRoot },
+        .{ "chosen/./workspace", error.InvalidWorkspaceRoot },
+        .{ "chosen/workspace/..", error.InvalidWorkspaceRoot },
+        .{ "chosen/workspace/sub/report.txt", error.NotDir },
+        .{ "chosen/workspace/sub/report.txt/below", error.NotDir },
+        .{ "chosen/missing", error.FileNotFound },
+    }) |case| {
+        const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ chosen.root, case[0] });
+        defer std.testing.allocator.free(path);
+        errdefer std.debug.print("path: {s}\n", .{case[0]});
+        if (openRoot(io, path)) |dir| {
+            dir.close(io);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(case[1], @as(anyerror, err));
+    }
+    try std.testing.expectError(error.InvalidWorkspaceRoot, openRoot(io, "chosen/workspace"));
+    // Below the root the same link is refused the same way.
+    var below: TestWork = .{ .request = chosen.request() };
+    below.request.relative_path = "linked/report.txt";
+    try std.testing.expectError(error.NotDir, below.execute());
+}
+
+test "a reading is known by its path and all it held, and by nothing where two files held it or the disk has no numbers" {
+    const io = std.testing.io;
+    var readings: Readings = .init(std.testing.allocator);
+    defer readings.deinit();
+    const Case = struct {
+        fn read(byte: u8, modified_ns: i96, inode: std.Io.File.INode) Inspection {
+            return .{ .size_bytes = 4, .sha256 = @splat(byte), .modified = .{ .nanoseconds = modified_ns }, .inode = inode };
+        }
+        fn held(byte: u8, modified_ns: i96) Readings.Held {
+            return .{ .size_bytes = 4, .sha256 = @splat(byte), .modified_ns = modified_ns };
+        }
+    };
+    // One path, and another file at it each time. The first stays known, as
+    // does one that was read and never shown.
+    for (&[_]Inspection{ Case.read(1, 10, 7), Case.read(1, 10, 7), Case.read(2, 10, 8), Case.read(1, 11, 9) }) |*read_file|
+        readings.add(io, "report.docx", read_file);
+    try std.testing.expectEqual(@as(usize, 3), readings.items.items.len);
+    try std.testing.expectEqual(7, readings.inodeOf(io, "report.docx", &Case.held(1, 10)).?);
+    try std.testing.expectEqual(8, readings.inodeOf(io, "report.docx", &Case.held(2, 10)).?);
+    try std.testing.expectEqual(9, readings.inodeOf(io, "report.docx", &Case.held(1, 11)).?);
+    try std.testing.expectEqual(null, readings.inodeOf(io, "report.docx", &Case.held(2, 11)));
+    try std.testing.expectEqual(null, readings.inodeOf(io, "other.docx", &Case.held(1, 10)));
+    // Two files that cannot be told apart by what is known of them.
+    readings.add(io, "report.docx", &Case.read(2, 10, 12));
+    try std.testing.expectEqual(null, readings.inodeOf(io, "report.docx", &Case.held(2, 10)));
+    readings.add(io, "stick.docx", &Case.read(1, 10, 0));
+    try std.testing.expectEqual(null, readings.inodeOf(io, "stick.docx", &Case.held(1, 10)));
+}
+
+test "a reading there is no memory for is left out" {
+    const io = std.testing.io;
+    for (0..3) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var readings: Readings = .init(failing.allocator());
+        defer readings.deinit();
+        const read_file: Inspection = .{ .size_bytes = 4, .sha256 = @splat(1), .modified = .{ .nanoseconds = 10 }, .inode = 7 };
+        // Longer than an arena takes up with what it has.
+        const path = "a/" ** 2048 ++ "report.docx";
+        readings.add(io, path, &read_file);
+        const known = readings.inodeOf(io, path, &.{ .size_bytes = 4, .modified_ns = 10, .sha256 = @splat(1) });
+        try std.testing.expectEqual(failing.has_induced_failure, known == null);
+    }
 }

@@ -1,4 +1,4 @@
-//! Task's recovery and rebind (docs/plans/product-owner-architecture.md §5.1):
+//! Task's recovery and rebind (docs/product-architecture.md §4.6):
 //! a restore's admission and start, and settling what its bounded job
 //! found -- a rebind's baseline export, confirmation and close, the
 //! candidate's adoption or rejection, and the one restore of the original
@@ -20,7 +20,11 @@ const owned_task_execution = @import("product_task_execution_binding");
 const product_skill = @import("metawork_product_skill");
 const recovery_job = @import("product_task_recovery_job");
 const input_queue = @import("input_queue.zig");
+const approval = @import("approval.zig");
+const model_binding = @import("model_binding.zig");
 const runtime = @import("runtime.zig");
+const sharing_runtime = @import("sharing_runtime.zig");
+const holding = @import("holding.zig");
 const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
 const find = runtime.findTask;
@@ -33,6 +37,7 @@ const ProjectionAuthorityQuery = runtime.ProjectionAuthorityQuery;
 const ReleaseEffects = runtime.ReleaseEffects;
 const TextProjection = runtime.TextProjection;
 const checkpointIdentityEqual = runtime.checkpointIdentityEqual;
+const keepContext = runtime.keepContext;
 const projectionAuthorityQuery = runtime.projectionAuthorityQuery;
 const startCloseWorker = runtime.startCloseWorker;
 const taskExecutionInput = runtime.taskExecutionInput;
@@ -84,6 +89,9 @@ pub const RecoveryStartInput = struct {
     /// Pending approval transaction identity for synchronous recovery admission.
     approval_revision: ?u64 = null,
     agent_runtime: agent.RuntimePort,
+    /// For the worker to look at the shared folder with. Null: it is taken to
+    /// have been there before, and none is made.
+    io: ?std.Io = null,
     checkpoint_store: ?*checkpoint_store.FileStore,
     checkpoint_limits: agent.CheckpointLimits,
     notifier: task_execution.Notifier,
@@ -145,7 +153,6 @@ pub fn runtimeAdmission(authority: ProjectionAuthority) task_recovery.RuntimeAdm
     if (authority.shutting_down) return .shutting_down;
     return switch (authority.restore_capacity.admission) {
         .available => .available,
-        .mcp_busy => .busy,
         .unavailable => .unavailable,
         .capacity_reached => if (authority.restore_capacity.releasable) .available else .capacity_reached,
     };
@@ -231,8 +238,11 @@ pub fn restoreSkillFacts(self: *const Runtime, task_id: u64) ?struct {
     };
 }
 
+/// Whether the Session may be adopted with the grants it was restored with.
+/// Its MCP selection is not asked about: the next Run replaces it before it
+/// begins, so connectors listed again or changed meanwhile do not undo a
+/// restore.
 pub fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) error{Unavailable}!bool {
-    if (capabilities.mcp_catalog_generation != current.mcp_catalog_generation) return false;
     // A failed borrow cannot establish whether the grants changed.
     const before_ids: []const []const u8 = if (capabilities.skill) |value| borrowed: {
         const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
@@ -246,11 +256,6 @@ pub fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: Res
     } else &.{};
     if (before_ids.len != after_ids.len) return false;
     for (before_ids, after_ids) |before, after| if (!std.mem.eql(u8, before, after)) return false;
-    const before_tools = if (capabilities.mcp) |value| value.selectedTools() else &.{};
-    const after_tools = if (current.mcp) |value| value.selectedTools() else &.{};
-    if (before_tools.len != after_tools.len) return false;
-    for (before_tools, after_tools) |before, after|
-        if (!std.mem.eql(u8, before.server_id, after.server_id) or !std.mem.eql(u8, before.name, after.name)) return false;
     return true;
 }
 
@@ -288,7 +293,7 @@ pub fn recoveryStartFacts(
     task_id: u64,
     expected_binding_epoch: u64,
     external: ProjectionAuthority,
-) error{ UnknownTask, BindingEpochMismatch, RecoveryUnavailable, SessionCapacity, McpRestoreBusy }!RecoveryStartFacts {
+) error{ UnknownTask, BindingEpochMismatch, RecoveryUnavailable, SessionCapacity }!RecoveryStartFacts {
     const task = findConst(self, task_id) orelse return error.UnknownTask;
     if (expected_binding_epoch == 0 or
         expected_binding_epoch != task.durable.binding_epoch)
@@ -298,11 +303,8 @@ pub fn recoveryStartFacts(
     )) {
         .admitted => {},
         .denied => |reason| {
-            if (reason == .runtime_unavailable and external.authority_stable) switch (runtimeAdmission(external)) {
-                .capacity_reached => return error.SessionCapacity,
-                .busy => return error.McpRestoreBusy,
-                else => {},
-            };
+            if (reason == .runtime_unavailable and external.authority_stable and runtimeAdmission(external) == .capacity_reached)
+                return error.SessionCapacity;
             return error.RecoveryUnavailable;
         },
     }
@@ -338,8 +340,8 @@ fn startRecovery(
             change.revision != revision or change.recovery_attempt_id != null or
             (change.phase != .waiting and change.phase != .recovering))
             return error.RecoveryUnavailable;
-    } else if (task.approval_change != null) return error.RecoveryUnavailable;
-    const checkpoint = task.durable.checkpoint;
+    } else if (task.approval_change != null and task_policy.sharedWay(task) == null) return error.RecoveryUnavailable;
+    const checkpoint = if (task_policy.opensWithoutCheckpoint(task)) null else task.durable.checkpoint;
     const attached_rebind = input.rebind != null and task.runtime.hasAttachedSession();
     if (attached_rebind) _ = try taskExecutionInput(task);
     if (input.workspace_id != task.durable.workspace_id or
@@ -357,6 +359,7 @@ fn startRecovery(
         (attached_rebind and (input.checkpoint_store == null or input.rebind.?.capabilities == null)) or
         (input.rebind != null and input.checkpoint_store != null and input.checkpoint_store_health == null))
         return error.RecoveryUnavailable;
+    const saved_session = task_policy.savedSessionToOpen(task) orelse return error.RecoveryUnavailable;
     if (self.next_restore_attempt_id == 0 or
         self.next_restore_attempt_id == std.math.maxInt(u64))
         return error.RestoreAttemptExhausted;
@@ -382,6 +385,8 @@ fn startRecovery(
     );
     var workspace_live = true;
     errdefer if (workspace_live) workspace.deinit();
+    var folder_history = try sharing_runtime.folderHistory(self, task, input.io);
+    errdefer if (workspace_live) if (folder_history) |*history| history.deinit(self.allocator);
     var restored_execution = input.execution;
     if (input.rebind == null) restored_execution.target.model = task.durable.execution_model;
     var execution = try owned_task_execution.OwnedTaskExecution.clone(
@@ -433,6 +438,8 @@ fn startRecovery(
             .workspace_epoch = input.workspace_epoch,
             .workspace_kind = input.workspace_kind,
             .checkpoint = checkpoint_copy,
+            .saved_session = saved_session,
+            .folder_history = folder_history,
             .run_id_floor = task_policy.runHistoryHighWater(task),
             .last_live_profile_run_id = task.durable.last_live_profile_run_id,
             .compact_id_floor = task_policy.compactHistoryHighWater(task),
@@ -445,6 +452,8 @@ fn startRecovery(
             .protocol = restored_execution.target.protocol,
             .permission_mode = permission.mode,
             .shell_policy = permission.shell,
+            .compact_boundary = task.durable.compact_boundary,
+            .highest_position = task_policy.highestConversationPosition(task, if (checkpoint_copy) |record| record.session.last_run_id else 0),
         },
     };
     job.continuation_source_id = input.continuation_source_id;
@@ -549,7 +558,7 @@ pub fn recoveryAdmissionFacts(
         else
             task_policy.recoveryAttachment(task.runtime.attachment),
         .operation = task_policy.recoveryOperation(task.runtime.active_operation),
-        .task_persistence_ready = external.task_persistence_ready,
+        .task_persistence_ready = external.task_persistence_ready or task_policy.beginsAlone(task),
         .checkpoint_store_ready = external.checkpoint_store_ready,
         .runtime_admission = runtimeAdmission(external),
         .execution_admission = external.execution_admission,
@@ -562,12 +571,17 @@ pub fn recoveryAdmissionFacts(
                 task_policy.checkpointMatchesCurrentHistory(task, record)
             else
                 false,
+            // A turn that still waits for its checkpoint may bring one, and a
+            // shared conversation goes on from the shared copy.
+            .checkpoint_final = task.durable.shared.bindingConst() == null and
+                !task_policy.hasPendingConversationCoverage(task) and !task.runtime.worker_leases.hasLive(),
             .workspace_identity_exact = external.workspace_identity_exact,
             .automatic_owner_exact = external.automatic_owner_exact,
             .authority_stable = !self.recovery_poisoned and external.authority_stable,
         },
         .recovery_failed = task.runtime.last_restore_failure != null,
         .history_read_only = task.read_only_history != null,
+        .session_unrecorded = task.shared_id_unrecorded,
     };
 }
 
@@ -584,11 +598,31 @@ fn retireRecoveryCheckpoint(self: *Runtime, settling: *const Settling, identity:
         self.retireCheckpoint(store, identity, settling.settle.approval_executor, settling.settle.approval_notifier);
 }
 
+/// How serious the end of an attempt is in the log. What AgentCore declines as
+/// a matter of course is as the message that comes back for it
+/// (`input_queue.inputFailureLevel`).
+pub fn failureLevel(declined: ?recovery_job.Declined, usable: bool) log.Level {
+    if (declined != null) return .info;
+    return if (usable) .warn else .@"error";
+}
+
+pub fn failureOrigin(reason: recovery_job.Failure, declined: ?recovery_job.Declined) log.Origin {
+    if (declined != null) return .environment;
+    return switch (reason) {
+        .cancelled => .user,
+        .checkpoint_io => .environment,
+        .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
+        .checkpoint_mismatch, .runtime_busy, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
+    };
+}
+
 pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, settling: *Settling) void {
+    settling.sync.mcp_refresh_needed = settling.sync.mcp_refresh_needed or job.mcp_dropped;
     // Pending/unknown history owns every possible witness. Main must
     // resolve it, or transfer the barrier to Control during shutdown;
     // Control declines all retirement while shutting down.
     std.debug.assert(job.binding_commit != .pending and job.binding_commit != .outcome_unknown);
+    markLostCheckpoint(task, job, settling);
     if (job.attempt.checkpoint) |record| retireUnusedRecoveryCheckpoint(self, task, record, settling);
     if (job.outcome == .baseline) retireUnusedRecoveryCheckpoint(self, task, job.outcome.baseline, settling);
     if (job.rebind) |*rebind| {
@@ -613,6 +647,10 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
     const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
     const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
     const log_cause = job.log_cause;
+    // One that has an original goes back to it, and tells of both in one.
+    const has_original = if (job.rebind) |rebind| rebind.original_execution != null else false;
+    const job_declined = if (has_original) null else job.declined;
+    const shared_answer: ?task_state.sharing.Answer = if (job.attempt.saved_session == .none) null else job.answered orelse .failed;
     const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
         if (job.rebind) |rebind| switch (rebind.phase) {
             .restoring_target => .target,
@@ -626,6 +664,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
     const attempt_revision = if (job.rebind) |rebind| rebind.selection_revision else job.attempt.execution.model_intent_revision;
     task.runtime.restore_job = null;
     task.runtime.active_operation = .none;
+    if (shared_answer) |answer| task.sharing_answer = if (session_state == .target) .done else answer;
     if (!job.deinit()) {
         self.recovery_poisoned = true;
         task.runtime.last_restore_failure = .candidate_cleanup_failed;
@@ -652,12 +691,9 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
             .cancelled => .cancelled,
             .none, .authority_changed => null,
         };
-        const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| switch (reason) {
-            .cancelled => .user,
-            .checkpoint_io => .environment,
-            .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
-            .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
-        } else null;
+        // Something worse that came after it is told as ever.
+        const declined = if (cause == .failure and failure == .restore_rejected) job_declined else null;
+        const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| failureOrigin(reason, declined) else null;
         const usable = if (task.runtime.attachedConst()) |attached| attached.health == .available and !self.recovery_poisoned and failure != .candidate_cleanup_failed else false;
         const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = switch (cause) {
             .cancelled => .cancelled,
@@ -665,10 +701,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
             .failure => if (usable and session_state == .original_restored) .rolled_back else .failed,
             .none => if (session_state == .detached) .recovery_required else .recovered,
         };
-        const level: log.Level = if (cause == .failure)
-            if (usable) .warn else .@"error"
-        else
-            .info;
+        const level: log.Level = if (cause == .failure) failureLevel(declined, usable) else .info;
         sink.record(level, .@"task.recovery_finished", .{
             .session_state = session_state,
             .recovery_poisoned = self.recovery_poisoned,
@@ -678,6 +711,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
             .mode = mode,
             .outcome = outcome,
             .failure = failure,
+            .declined = declined,
             .origin = origin,
             .duration_ms = self.log_clock.elapsed(started_ms),
         });
@@ -743,7 +777,43 @@ pub fn startRebindCloseWorker(self: *Runtime, task: *task_state.Task, notifier: 
             return err;
         }
     }
-    return startCloseWorker(task, notifier, retrying);
+    return startCloseWorker(self.close_threads, task, notifier, retrying);
+}
+
+/// Brings what the Task recorded in line with the Conversation a Session was
+/// restored with, whose last turn is `last_run_id`. Restoring the
+/// same checkpoint again changes nothing further, so a crash on either side
+/// of the write does no harm.
+pub fn adoptConversationNumbering(task: *task_state.Task, numbering: task_agent_session.ConversationNumbering, last_run_id: u64) bool {
+    var changed = task.durable.compact_boundary != numbering.boundary;
+    // Somebody else may have compacted it: what the binding names was not.
+    if (changed and task.shared_boundary_before == null and task_policy.opensShared(task)) task.shared_boundary_before = task.durable.compact_boundary;
+    task.durable.compact_boundary = numbering.boundary;
+    // The turns this checkpoint does not hold are gone from the Conversation,
+    // and the numbers they had go to whatever is sent next. A lost turn now
+    // comes after everything restored, unless what preceded it is all still
+    // there: then its own position is still the place before it.
+    const end = numbering.message_count +| 1;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if (!lostByRestore(run, last_run_id)) continue;
+        const position = run.conversation_position orelse continue;
+        if (position == end) continue;
+        const kept = position < end and for (task.durable.runs) |*other| {
+            const earlier = &(other.* orelse continue);
+            if (earlier.id < run.id and lostByRestore(earlier, last_run_id) and
+                (earlier.conversation_position orelse continue) < position) break false;
+        } else true;
+        if (kept) continue;
+        run.conversation_position = end;
+        run.noteProjectionChange();
+        changed = true;
+    }
+    return changed;
+}
+
+fn lostByRestore(run: *const task_state.RunRecord, last_run_id: u64) bool {
+    return run.coverage == .excluded and run.id > last_run_id;
 }
 
 /// Advances preparation on the composition thread. Core export/restore,
@@ -753,6 +823,8 @@ pub fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recov
     switch (rebind.phase) {
         .exporting_baseline => {
             if (job.outcome == .baseline) {
+                if (task.runtime.executionConst()) |execution| if (execution.modelRef()) |model|
+                    keepContext(self.allocator, task, &job.outcome.baseline, model);
                 var duplicate = job.outcome.baseline.clone(self.allocator) catch {
                     task.runtime.last_restore_failure = .checkpoint_io;
                     finishRecovery(self, task, job, settling);
@@ -861,7 +933,8 @@ pub fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recov
                 return .finished;
             }
             if (rebind.phase == .closing_candidate or job.cancellation.load(.acquire) or
-                !authority.workspace_authority_exact or !authority.automatic_owner_exact or authority.target_execution != .exact)
+                !authority.workspace_authority_exact or !authority.automatic_owner_exact or authority.target_execution != .exact or
+                !refreshCapabilities(job, settling))
             {
                 if (job.cancellation.load(.acquire)) {
                     job.noteLogCause(.cancelled);
@@ -889,6 +962,23 @@ pub fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recov
             return .finished;
         },
     }
+}
+
+/// Marks the Task whose restore ended because the checkpoint it still names is
+/// gone or damaged. Nothing else reads that file while MetaWork runs, so
+/// without the mark every message to the Task would fail for a reason that is
+/// not this.
+fn markLostCheckpoint(task: *task_state.Task, job: *const recovery_job.Job, settling: *Settling) void {
+    const anchor: task_state.CheckpointAnchor = switch (job.failure() orelse return) {
+        .checkpoint_missing => .blob_missing,
+        .checkpoint_mismatch => .blob_mismatch,
+        else => return,
+    };
+    const read = if (job.attempt.checkpoint) |*record| record else return;
+    const named = if (task.durable.checkpoint) |*record| record else return;
+    if (!checkpointIdentityEqual(named.blob, read.blob)) return;
+    task.durable.checkpoint_anchor = anchor;
+    settling.sync.durable_changed = true;
 }
 
 /// One transition of a restore whose job finished, against what the owners
@@ -961,6 +1051,13 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
             var install_candidate = allowed;
             const advances_binding = job.attempt.source_execution_generation != job.attempt.target_execution_generation;
             if (advances_binding or job.rebind != null) {
+                // Nothing saved is of the epoch before, so nothing waits for
+                // the history to hold this one. Its next write does, as for a
+                // Task made with its Session.
+                if (allowed and job.binding_commit == .not_started and task_policy.beginsAlone(task)) {
+                    job.binding_commit = .committed;
+                    settling.sync.durable_changed = true;
+                }
                 switch (job.binding_commit) {
                     .pending, .outcome_unknown => return,
                     .not_started => if (allowed) adoption: {
@@ -976,6 +1073,8 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                             install_candidate = false;
                             break :adoption;
                         };
+                        if (job.outcome.candidate.checkpoint) |*record| if (job.outcome.candidate.execution.modelRef()) |model|
+                            keepContext(self.allocator, task, record, model);
                         const previous_checkpoint = task.durable.checkpoint;
                         const previous_model = task.durable.execution_model;
                         const previous_protocol = task.durable.execution_protocol;
@@ -1119,6 +1218,17 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     task.runtime.parked_capabilities = null;
                 }
                 task.conversation_observation = .{};
+                if (task_policy.checkpointContextReading(task)) |reading| if (task.runtime.executionConst().?.modelRef()) |model| {
+                    if (reading.model.eql(model)) task.conversation_observation.read(reading.tokens);
+                };
+                if (adoptConversationNumbering(
+                    task,
+                    task.runtime.attached().?.binding.numbering,
+                    // Nothing of a saved Conversation was lost by opening it.
+                    // A checkpoint holds the turns up to its last one, saved
+                    // to the shared copy or not.
+                    if (job.attempt.saved_session == .open) std.math.maxInt(u64) else if (job.attempt.checkpoint) |record| record.session.last_run_id else 0,
+                )) settling.sync.durable_changed = true;
                 task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
             } else {
                 // Capture the worker result before cancellation, shutdown
@@ -1134,7 +1244,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     job.noteLogCause(.{ .failure = .restore_rejected });
                 }
                 std.debug.assert(task.runtime.attachment == .detached);
-                settling.leaves.operation.release.redactAll(candidate.execution.projectedSecret());
+                self.retireCredential(settling.leaves.operation.release, candidate.execution.projectedSecret());
                 job.credential = &.{};
                 if (job.rebind) |*rebind| if (rebind.original_credential.ptr == candidate.execution.secret.ptr) {
                     rebind.original_credential = &.{};
@@ -1172,17 +1282,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
             }
         } else if (job.failure()) |failure| {
             task.runtime.last_restore_failure = failure;
-            settling.sync.mcp_refresh_needed = settling.sync.mcp_refresh_needed or
-                failure == .runtime_refresh_required;
             switch (failure) {
-                .checkpoint_missing => {
-                    task.durable.checkpoint_anchor = .blob_missing;
-                    settling.sync.durable_changed = true;
-                },
-                .checkpoint_mismatch => {
-                    task.durable.checkpoint_anchor = .blob_mismatch;
-                    settling.sync.durable_changed = true;
-                },
                 .checkpoint_io => {
                     task.durable.checkpoint_attempt = .io_failed;
                     settling.sync.durable_changed = true;
@@ -1198,7 +1298,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
 
 // ---------------------------------------------------------------- an attempt's result
 // A recovery job's completion comes back to Task in Control's lifecycle pass,
-// as before (docs/plans/product-owner-architecture.md §1.2), now through the
+// as before (docs/product-architecture.md §1.1), now through the
 // protocol: Task asks what the Workspace, Models, Account and the capability
 // filters say now (`gather_restore_inputs.recheck`) and takes one transition
 // of the job's result against that in `settle`; a rebind's baseline and a
@@ -1310,7 +1410,7 @@ fn capabilityAuthority(task: *const task_state.Task, rebind: *const recovery_job
     return if (sameRestoreFilters(capabilities, current) catch return .unavailable) .exact else .changed;
 }
 
-/// The original configuration restores with the filters narrowed now.
+/// The Session is restored with the filters narrowed now.
 fn refreshCapabilities(job: *recovery_job.Job, settling: *Settling) bool {
     const rebind = &job.rebind.?;
     const capabilities = if (rebind.capabilities) |*value| value else return true;
@@ -1325,7 +1425,6 @@ fn refreshCapabilities(job: *recovery_job.Job, settling: *Settling) bool {
     if (capabilities.mcp) |value| value.deinit();
     capabilities.skill = current.skill;
     capabilities.mcp = current.mcp;
-    capabilities.mcp_catalog_generation = current.mcp_catalog_generation;
     return true;
 }
 
@@ -1496,8 +1595,7 @@ pub fn releaseAttemptOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort
 }
 
 // ---------------------------------------------------------------- admission
-// A restore's one admission (docs/plans/product-owner-architecture.md §4.2,
-// PR 2b): the checks the restore and rebind entries made in Control, here,
+// A restore's one admission (docs/product-architecture.md §4.6): the checks the restore and rebind entries made in Control, here,
 // with what other owners hold coming in as facts and needs. A queued
 // message, a continuation and a compaction run it inside their own
 // admission; the user's restore and an approval change's run it as a
@@ -1510,19 +1608,16 @@ pub const RestoreOrigin = union(enum) {
     user,
     /// A queued message whose Session has to come back first.
     queued,
-    /// An approval change's restore, at its revision. Its adapter is
-    /// transitional (PR 3 removes it).
+    /// An approval change's restore, at its revision. The change takes
+    /// how it ends (`approval.settleRestore`).
     approval: u64,
     /// A Run's rebind to the Task's intent, with the candidate its binding
     /// need resolved: a message's or an explicit Run's (no source), a
     /// continuation's (its source Run) or a compaction's. Only the rebind's
-    /// own checks apply. A message's and an explicit Run's ask MCP first
-    /// (`asks_mcp`), as the restore entries did for every rebind but a
-    /// continuation's.
+    /// own checks apply.
     rebind: struct {
         candidate: models_contract.OwnedSourceCandidate,
         continuation_source_id: ?u64 = null,
-        asks_mcp: bool = false,
     },
 };
 
@@ -1543,7 +1638,7 @@ pub const RestoreAdmission = struct {
         user,
         queued,
         approval: u64,
-        rebind: struct { continuation_source_id: ?u64, asks_mcp: bool },
+        rebind: struct { continuation_source_id: ?u64 },
     };
 
     pub const Stage = enum {
@@ -1567,7 +1662,7 @@ pub const RestoreAdmission = struct {
             .rebind => |rebind| .{
                 .task_id = task_id,
                 .binding_epoch = binding_epoch,
-                .origin = .{ .rebind = .{ .continuation_source_id = rebind.continuation_source_id, .asks_mcp = rebind.asks_mcp } },
+                .origin = .{ .rebind = .{ .continuation_source_id = rebind.continuation_source_id } },
                 .stage = .rebind,
                 .plan = .rebind,
                 .candidate = rebind.candidate,
@@ -1586,27 +1681,6 @@ pub const RestoreAdmission = struct {
             else => null,
         };
     }
-
-    /// A queued message's restore, and a message's or an explicit Run's
-    /// rebind, ask MCP first whether it holds restores back, and report it as
-    /// MCP's own refusal: a queued message waits on it (D3).
-    fn asksMcp(self: *const RestoreAdmission) bool {
-        return switch (self.origin) {
-            .queued => true,
-            .rebind => |rebind| rebind.asks_mcp,
-            else => false,
-        };
-    }
-
-    /// What a refusal of this admission is reported as. The user's restore,
-    /// and a queued message's that goes through it, report MCP holding
-    /// restores back as unavailable.
-    fn refusal(self: *const RestoreAdmission, err: anyerror) anyerror {
-        return switch (self.origin) {
-            .user, .queued => userRestoreRefusal(err),
-            .approval, .rebind => err,
-        };
-    }
 };
 
 pub const RestoreStep = union(enum) {
@@ -1614,24 +1688,14 @@ pub const RestoreStep = union(enum) {
     ended: RestoreEnd,
 };
 
-/// What the user's restore reports for a refusal: MCP holding restores back
-/// is unavailable to them.
-pub fn userRestoreRefusal(err: anyerror) anyerror {
-    return switch (err) {
-        error.McpRestoreBusy => error.RecoveryUnavailable,
-        else => err,
-    };
-}
-
 /// What a restore refusal is for an approval change: it waits on a Session
-/// close underway or on MCP's apply, and fails otherwise.
+/// close underway, and fails otherwise.
 pub fn approvalRestoreOutcome(err: anyerror, pending_close: ?u64) Runtime.ApprovalRecoveryOutcome {
     return switch (err) {
         error.SessionReleasing => if (pending_close) |blocking_id|
             .{ .waiting = .{ .session_close = blocking_id } }
         else
             .failed,
-        error.McpRestoreBusy => .{ .waiting = .mcp_apply },
         else => .failed,
     };
 }
@@ -1670,22 +1734,20 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
     const task_id = admission.task_id;
     while (true) switch (admission.stage) {
         .entry => {
-            if (admission.asksMcp() and runtimeAdmission(facts.authority) == .busy)
-                return .{ .ended = .{ .refused = error.McpRestoreBusy } };
             switch (admission.origin) {
                 .user, .queued => if (userRestoreBlocker(self, task_id, facts.shutting_down)) |err|
-                    return .{ .ended = .{ .refused = admission.refusal(err) } },
+                    return .{ .ended = .{ .refused = err } },
                 else => {},
             }
             admission.detached = restoreAdmissionDetached(self, task_id) catch |err|
-                return .{ .ended = .{ .refused = admission.refusal(err) } };
+                return .{ .ended = .{ .refused = err } };
             admission.plan = self.bindingPlan(task_id, facts.binding orelse .{ .authorized = false });
             switch (admission.plan) {
-                .blocked => |reason| return .{ .ended = .{ .refused = admission.refusal(switch (reason) {
+                .blocked => |reason| return .{ .ended = .{ .refused = switch (reason) {
                     .unknown_task => error.UnknownTask,
                     .intent_unconfirmed => error.TaskPersistenceOutcomeUnknown,
                     .authorization, .model_unavailable => error.ExecutionUnavailable,
-                }) } },
+                } } },
                 .keep => admission.stage = .detached,
                 .renew, .set_model, .rebind, .restore => {
                     admission.stage = .binding;
@@ -1697,33 +1759,34 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
         .detached => {
             if (admission.detached) {
                 _ = recoveryStartFacts(self, task_id, admission.binding_epoch, facts.authority) catch |err| return .{ .ended = .{
-                    .refused = admission.refusal(if (err == error.SessionCapacity) sessionPressure(self, task_id, facts, leaves, published) else err),
+                    .refused = if (err == error.SessionCapacity) sessionPressure(self, task_id, facts, leaves, published) else err,
                 } };
                 switch (facts.authority.restore_capacity.admission) {
                     .available => {},
-                    .capacity_reached => return .{ .ended = .{ .refused = admission.refusal(sessionPressure(self, task_id, facts, leaves, published)) } },
-                    .mcp_busy => return .{ .ended = .{ .refused = admission.refusal(error.McpRestoreBusy) } },
-                    .unavailable => return .{ .ended = .{ .refused = admission.refusal(error.RecoveryUnavailable) } },
+                    .capacity_reached => return .{ .ended = .{ .refused = sessionPressure(self, task_id, facts, leaves, published) } },
+                    .unavailable => return .{ .ended = .{ .refused = error.RecoveryUnavailable } },
                 }
             }
             switch (admission.plan) {
                 .rebind, .restore => admission.stage = .rebind,
-                .keep, .renew, .set_model, .blocked => return .{ .ended = .{ .refused = admission.refusal(error.RecoveryUnavailable) } },
+                .keep, .renew, .set_model, .blocked => return .{ .ended = .{ .refused = error.RecoveryUnavailable } },
             }
         },
         .rebind => {
-            if (admission.asksMcp() and admission.origin == .rebind and runtimeAdmission(facts.authority) == .busy)
-                return .{ .ended = .{ .refused = error.McpRestoreBusy } };
-            const rebind = modelRebindFacts(self, task_id) catch |err| return .{ .ended = .{ .refused = admission.refusal(err) } };
+            const rebind = modelRebindFacts(self, task_id) catch |err| return .{ .ended = .{ .refused = err } };
+            if (rebind.attached) if (find(self, task_id)) |task| if (holding.holds(task)) {
+                published.* = true;
+                return .{ .ended = .{ .refused = holding.reopenForModel(task, leaves.operation.worker.notifier) } };
+            };
             if (!rebind.attached) {
                 _ = recoveryStartFacts(self, task_id, admission.binding_epoch, facts.authority) catch |err| return .{ .ended = .{
-                    .refused = admission.refusal(if (err == error.McpRestoreBusy and admission.approvalRevision() == null) error.RecoveryUnavailable else err),
+                    .refused = err,
                 } };
             } else if (!facts.checkpoint_detach_open or !facts.authority.checkpoint_store_ready) {
-                return .{ .ended = .{ .refused = admission.refusal(error.RecoveryUnavailable) } };
+                return .{ .ended = .{ .refused = error.RecoveryUnavailable } };
             }
-            if (!rebind.has_model_intent) return .{ .ended = .{ .refused = admission.refusal(error.RecoveryUnavailable) } };
-            const captured = captureModelRebindInputs(self, task_id) catch |err| return .{ .ended = .{ .refused = admission.refusal(err) } };
+            if (!rebind.has_model_intent) return .{ .ended = .{ .refused = error.RecoveryUnavailable } };
+            const captured = captureModelRebindInputs(self, task_id) catch |err| return .{ .ended = .{ .refused = err } };
             const candidate = admission.candidate.?;
             admission.candidate = null;
             admission.stage = .inputs;
@@ -1733,7 +1796,6 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
                 .workspace_id = rebind.workspace_id,
                 .workspace_epoch = rebind.workspace_epoch,
                 .source_execution_generation = rebind.execution_generation,
-                .recheck_mcp = admission.asksMcp(),
             } } } };
         },
         .inputs => unreachable,
@@ -1746,28 +1808,12 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
     const task_id = admission.task_id;
     switch (admission.stage) {
         .binding => switch (outcome.binding) {
-            .refused => |err| return .{ .refused = admission.refusal(err) },
+            .refused => |err| return .{ .refused = err },
             .candidate => |result| {
                 admission.candidate = result.value;
-                const renew = switch (admission.plan) {
-                    .renew => true,
-                    .set_model => |change| change.renew,
-                    .rebind, .restore => false,
-                    .keep, .blocked => unreachable,
-                };
-                if (renew) {
-                    const input = admission.candidate.?.input();
-                    const renewal = self.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-                        self.failMetaskCredentialUpdate(task_id, input.credential_generation, err, leaves.operation);
-                        return .{ .refused = admission.refusal(if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable) };
-                    };
-                    switch (renewal) {
-                        .unrelated => return .{ .refused = admission.refusal(error.ExecutionUnavailable) },
-                        .deferred => return .{ .refused = admission.refusal(error.TaskBusy) },
-                        .updated, .unchanged => {},
-                    }
-                }
-                if (admission.plan == .renew) {
+                const adoption = model_binding.adoptCandidate(self, task_id, admission.plan, admission.candidate.?.input(), leaves.operation) catch |err|
+                    return .{ .refused = err };
+                if (adoption == .keep) {
                     admission.candidate.?.deinit();
                     admission.candidate = null;
                     admission.plan = .keep;
@@ -1777,7 +1823,7 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
             },
         },
         .inputs => switch (outcome.restore_inputs) {
-            .refused => |err| return .{ .refused = if (err == error.McpRestoreBusy and admission.asksMcp()) err else admission.refusal(err) },
+            .refused => |err| return .{ .refused = err },
             .ready => |ready| {
                 var inputs = ready;
                 defer inputs.candidate.deinit();
@@ -1789,7 +1835,7 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
                 const attempt = startRecovery(self, task_id, .{
                     .expected_binding_epoch = admission.binding_epoch,
                     .workspace_id = inputs.workspace.id,
-                    .workspace_epoch = (findConst(self, task_id) orelse return .{ .refused = admission.refusal(error.UnknownTask) }).durable.workspace_epoch,
+                    .workspace_epoch = (findConst(self, task_id) orelse return .{ .refused = error.UnknownTask }).durable.workspace_epoch,
                     .workspace_root = inputs.workspace.canonical_root,
                     .canonical_user_home = inputs.canonical_user_home,
                     .workspace_trust = switch (inputs.workspace.trust) {
@@ -1809,6 +1855,7 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
                     },
                     .approval_revision = admission.approvalRevision(),
                     .agent_runtime = recovery.agent_runtime,
+                    .io = recovery.io,
                     .durable_budget = recovery.durable_budget,
                     .checkpoint_store = checkpoint.store,
                     .checkpoint_store_health = checkpoint.store_health,
@@ -1822,7 +1869,7 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
                         .capabilities = if (capabilities != null) &capabilities else null,
                         .text = leaves.operation.text,
                     },
-                }) catch |err| return .{ .refused = admission.refusal(err) };
+                }) catch |err| return .{ .refused = err };
                 published.* = true;
                 return .{ .started = attempt };
             },
@@ -1861,7 +1908,8 @@ pub const CommandRestore = struct {
 
 pub fn requestRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, origin: RestoreOrigin) void {
     std.debug.assert(self.restore_command == null);
-    self.command_result = null;
+    // An approval change's restore leaves the commands' result alone.
+    if (origin != .approval) self.command_result = null;
     self.restore_command = .{ .admission = RestoreAdmission.init(task_id, expected_binding_epoch, origin) };
 }
 
@@ -1877,9 +1925,12 @@ pub fn commandStep(self: *Runtime, command: *CommandRestore, facts: *const proto
             return .{ .need = .{ .ticket = ticket, .work = work } };
         },
         .ended => |end| {
+            // An approval change's restore ends the change's step whatever
+            // came of it.
+            const for_approval = command.admission.origin == .approval;
             endCommand(self, end);
             // A refusal publishes nothing unless a yielded Session did.
-            return if (published) .{ .progressed = .{ .pass_done = true } } else .idle;
+            return if (published or for_approval) .{ .progressed = .{ .pass_done = true } } else .idle;
         },
     }
 }
@@ -1891,18 +1942,24 @@ pub fn commandSettle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.
     command.awaiting = null;
     var published = false;
     const end = restoreSettle(self, &command.admission, outcome, leaves, &published) orelse return .{ .published = published };
+    const for_approval = command.admission.origin == .approval;
     endCommand(self, end);
-    return .{ .published = published, .pass_done = true };
+    return .{ .published = published or for_approval, .pass_done = true };
 }
 
 fn endCommand(self: *Runtime, end: RestoreEnd) void {
     var command = self.restore_command.?;
     command.admission.deinit();
     self.restore_command = null;
-    self.command_result = switch (end) {
+    const result: runtime.CommandResult = switch (end) {
         .started => |attempt| .{ .started = attempt },
         .refused => |err| .{ .failed = err },
     };
+    // An approval change's restore is the change's, not a command's.
+    switch (command.admission.origin) {
+        .approval => approval.settleRestore(self, command.admission.task_id, approvalRecoveryOutcome(self, result)),
+        .user, .queued, .rebind => self.command_result = result,
+    }
 }
 
 /// What an approval change's restore came to, for the change.

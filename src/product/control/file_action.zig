@@ -26,6 +26,9 @@ pub const Action = enum {
 
 pub const Subject = union(enum) {
     file: struct { target: file_target.Target, action: Action },
+    /// A file shown in a web page of the Task panel. It names the page too,
+    /// so it is a request of its own and no `Action`.
+    page: struct { target: file_target.Target, page: ports.FilePage },
     registration: Registration,
 
     pub const Registration = struct { task_id: u64, run_id: u64, change_id: []const u8 };
@@ -33,6 +36,7 @@ pub const Subject = union(enum) {
     fn clone(self: Subject, allocator: std.mem.Allocator) std.mem.Allocator.Error!Subject {
         switch (self) {
             .file => |value| return .{ .file = .{ .target = try value.target.clone(allocator), .action = value.action } },
+            .page => |value| return .{ .page = .{ .target = try value.target.clone(allocator), .page = value.page } },
             .registration => |value| {
                 var copy = value;
                 copy.change_id = try allocator.dupe(u8, value.change_id);
@@ -44,6 +48,7 @@ pub const Subject = union(enum) {
     fn free(self: Subject, allocator: std.mem.Allocator) void {
         switch (self) {
             .file => |value| value.target.free(allocator),
+            .page => |value| value.target.free(allocator),
             .registration => |value| allocator.free(value.change_id),
         }
     }
@@ -77,9 +82,33 @@ pub const Input = struct {
     }
 };
 
-pub const State = enum { ready, revealed, saved, registered, opened, open_unsupported, open_failed, path_copied, copy_failed, save_failed, target_changed, cleanup_failed, busy, missing, restricted, changed, too_large, cancelled, timed_out, stale_security, unavailable, failed };
+pub const State = enum { ready, revealed, saved, registered, outputs_full, opened, open_unsupported, open_failed, path_copied, copy_failed, save_failed, target_changed, cleanup_failed, busy, missing, restricted, changed, too_large, cancelled, timed_out, stale_security, unavailable, failed };
+
+/// What one check of a file found: its bytes, what it is and when it was last
+/// modified as it was read.
+pub const Inspected = struct {
+    bytes: file_target.Delivered,
+    kind: task.OutputKind,
+    modified_ns: i96,
+};
+
+/// Where an operation stopped: admitting it, the Save As dialog, preparing or
+/// inspecting the file, writing the copy, waiting for the main loop's
+/// decision, replacing the target, removing the copy, performing the effect,
+/// rechecking authority, or recording an output.
+pub const Stage = enum { admission, dialog, prepare, inspect, stage, decide, publish, discard, perform, authority, register, commit };
+
+/// What an operation knew when it stopped short. The error is the one the
+/// stage returned, or null where the stage reports without one. It travels
+/// with the result to the main loop, which records it once as the state the
+/// user is shown.
+pub const Failure = struct { stage: Stage, err: ?anyerror = null };
+
 pub const max_in_flight = 2;
 const timeout_ns = 30 * std.time.ns_per_s;
+/// How long a checked file waits for the history to be free, within the time
+/// the whole operation has.
+pub const history_wait_ns = 10 * std.time.ns_per_s;
 pub const Notifier = struct { context: ?*anyopaque, wake_fn: *const fn (?*anyopaque) bool };
 
 pub const Work = union(enum) {
@@ -112,15 +141,23 @@ const Job = struct {
     decision: std.atomic.Value(Decision) = .init(.waiting),
     decided: std.Io.Event = .unset,
     state: State = .failed,
-    inspected: ?file_target.Delivered = null,
+    failure: ?Failure = null,
+    inspected: ?Inspected = null,
     expired: bool = false,
     taken: bool = false,
+    /// Main loop: since when its result waits for the history to be free.
+    history_since: ?std.Io.Timestamp = null,
 
     fn execute(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
         switch (self.work) {
             .save => self.executeSave(),
-            .effect => |effect| self.state = if (effect.inspect_fn(effect.context, &self.cancelled)) |_| .ready else |err| effectFailure(err),
+            .effect => |effect| if (effect.inspect_fn(effect.context, &self.cancelled)) |_| {
+                self.state = .ready;
+            } else |err| {
+                self.state = effectFailure(err);
+                self.failure = .{ .stage = .inspect, .err = err };
+            },
             .inspect => |delivery| self.state = self.inspect(delivery),
         }
         self.publish();
@@ -130,19 +167,22 @@ const Job = struct {
         if (self.cancelled.load(.acquire)) return .cancelled;
         return switch (delivery.input.inspect_fn(delivery.input.context, self.input.location.relative, &self.cancelled)) {
             .verified => |value| verified: {
-                self.inspected = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
+                self.inspected = .{ .bytes = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 }, .kind = value.kind, .modified_ns = value.modified_ns };
                 const delivered = self.input.location.delivered orelse break :verified .ready;
-                break :verified if (std.meta.eql(delivered, self.inspected.?)) .ready else .changed;
+                break :verified if (std.meta.eql(delivered, self.inspected.?.bytes)) .ready else .changed;
             },
-            .failed => |reason| switch (reason) {
-                .unavailable => .unavailable,
-                .invalid_arguments, .restricted => .restricted,
-                .capacity => .busy,
-                .cancelled => .cancelled,
-                .missing => .missing,
-                .changed => .changed,
-                .too_large => .too_large,
-                .read_failed => .failed,
+            .failed => |reason| failed: {
+                self.failure = .{ .stage = .inspect, .err = delivery.lastError() };
+                break :failed switch (reason) {
+                    .unavailable => .unavailable,
+                    .invalid_arguments, .restricted => .restricted,
+                    .capacity => .busy,
+                    .cancelled => .cancelled,
+                    .missing => .missing,
+                    .changed => .changed,
+                    .too_large => .too_large,
+                    .read_failed => .failed,
+                };
             },
         };
     }
@@ -151,7 +191,9 @@ const Job = struct {
         const save = self.work.save;
         save.stage_fn(save.context, &self.cancelled) catch |err| {
             self.state = saveFailure(err);
-            if (self.state != .cleanup_failed) self.state = deniedState(self.decision.load(.acquire)) orelse self.state;
+            self.failure = .{ .stage = .stage, .err = err };
+            const decision = self.decision.load(.acquire);
+            if (self.state != .cleanup_failed and deniedState(decision) != null) self.deny(decision);
             return;
         };
         self.awaiting_publication.store(true, .release);
@@ -162,22 +204,43 @@ const Job = struct {
         if (decision == .commit) {
             save.publish_fn(save.context) catch |err| {
                 self.state = saveFailure(err);
+                self.failure = .{ .stage = .publish, .err = err };
                 return;
             };
             self.state = .saved;
         } else {
-            save.discard_fn(save.context) catch {
+            save.discard_fn(save.context) catch |err| {
                 self.state = .cleanup_failed;
+                self.failure = .{ .stage = .discard, .err = err };
                 return;
             };
-            self.state = deniedState(decision) orelse .failed;
+            self.deny(decision);
         }
+    }
+
+    /// The main loop's decision replaces whatever the worker found. Only a
+    /// decision that never came is a failure of this operation; the others
+    /// answer a request that was cancelled or no longer holds.
+    fn deny(self: *Job, decision: Decision) void {
+        self.state = deniedState(decision) orelse .failed;
+        self.failure = switch (decision) {
+            .timed_out => .{ .stage = .decide },
+            // A `failed` decision is only ever a Product that is shutting down.
+            .failed => .{ .stage = .decide, .err = error.ShuttingDown },
+            .cancelled, .restricted, .missing, .stale_security => null,
+            // No denial came, and none that lets the save go on applies here.
+            .waiting, .commit => .{ .stage = .decide },
+        };
     }
 
     fn cancelQueued(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
         self.cancelled.store(true, .release);
-        self.state = deniedState(self.decision.load(.acquire)) orelse .cancelled;
+        const decision = self.decision.load(.acquire);
+        if (deniedState(decision) != null) self.deny(decision) else {
+            self.state = .cancelled;
+            self.failure = null;
+        }
         self.publish();
     }
 
@@ -213,7 +276,7 @@ pub fn effectFailure(err: anyerror) State {
     };
 }
 
-pub const Taken = struct { job: *Job, input: *const Input, completion_id: u64, state: State, committed: bool };
+pub const Taken = struct { job: *Job, input: *const Input, completion_id: u64, state: State, failure: ?Failure, committed: bool };
 
 /// Whether `event` is set before `deadline` passes on the awake clock.
 ///
@@ -310,9 +373,34 @@ pub const Lane = struct {
         return false;
     }
 
+    /// Keeps what a finished job found until the history can have it: it is taken
+    /// again after `resumeWaiting`. False once that took too long.
+    pub fn waitForHistory(_: *Lane, io: std.Io, taken: Taken) bool {
+        const job = taken.job;
+        const now: std.Io.Timestamp = .now(io, .awake);
+        if (job.history_since == null) job.history_since = now;
+        return job.history_since.?.durationTo(now).nanoseconds < history_wait_ns and
+            job.created_at.durationTo(now).nanoseconds < timeout_ns;
+    }
+
+    pub fn resumeWaiting(self: *Lane) void {
+        for (self.jobs) |entry| if (entry) |job| {
+            if (job.history_since != null) job.taken = false;
+        };
+    }
+
+    pub fn waitsForHistory(self: *const Lane) bool {
+        for (self.jobs) |entry| if (entry) |job| {
+            if (job.history_since != null) return true;
+        };
+        return false;
+    }
+
     pub fn expire(self: *Lane, io: std.Io) void {
         const now: std.Io.Timestamp = .now(io, .awake);
         for (self.jobs) |entry| if (entry) |job| {
+            // Its work is done in time; `waitForHistory` says when it ends.
+            if (job.history_since != null) continue;
             if (job.created_at.durationTo(now).nanoseconds < timeout_ns) continue;
             if (job.decision.cmpxchgStrong(.waiting, .timed_out, .acq_rel, .acquire)) |old| {
                 if (old == .commit) continue;
@@ -352,7 +440,14 @@ pub const Lane = struct {
             if (!job.done.load(.acquire) or job.taken) continue;
             job.taken = true;
             const committed = job.decision.load(.acquire) == .commit;
-            return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = committed, .state = if (job.work == .save or committed) job.state else if (job.expired) .timed_out else if (job.cancelled.load(.acquire)) .cancelled else job.state };
+            if (job.work == .save or committed)
+                return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = committed, .state = job.state, .failure = job.failure };
+            // A read that ran out of time failed in the stage that held it.
+            if (job.expired)
+                return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = false, .state = .timed_out, .failure = .{ .stage = .inspect } };
+            if (job.cancelled.load(.acquire))
+                return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = false, .state = .cancelled, .failure = null };
+            return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = false, .state = job.state, .failure = job.failure };
         };
         return null;
     }

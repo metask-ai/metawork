@@ -95,7 +95,7 @@ globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 document.hasFocus = () => true;
 window.innerWidth = 1600;
 
-const { act, cleanup, fireEvent, render, screen, waitFor } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -109,7 +109,6 @@ const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
-const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const { ScheduledTaskRequests } = await vite.ssrLoadModule(
@@ -200,6 +199,7 @@ async function renderApp(ctx, { tasks, markSeen, onCommit } = {}) {
     available: () => true,
     onShortcut: (consume) => {
       shortcut = consume;
+      nativeShortcut = consume;
       return () => {};
     },
     onHostSignal: () => () => {},
@@ -286,7 +286,8 @@ async function renderApp(ctx, { tasks, markSeen, onCommit } = {}) {
     deliver: (view) => connection().callbacks.onSnapshot(view, generation),
     shortcut: (detail) => act(async () => shortcut(detail)),
     notify: (target) => act(async () => notification(target)),
-    notifyUnavailable: () => act(async () => notificationUnavailable()),
+    notifyUnavailable: (error) =>
+      act(async () => notificationUnavailable(error)),
     /** Ends the latest wait for a committed view. */
     refreshed: async () => {
       await waitFor(() => assert.ok(refreshes.length > 0, "a view is awaited"));
@@ -311,10 +312,12 @@ const searchDialog = () =>
   screen.queryByRole("dialog", { name: t("search.title") });
 const searchButton = () =>
   screen.getByRole("button", { name: t("search.open") });
-const keyboard = (key, init = {}) =>
-  act(async () => {
-    fireEvent.keyDown(window, { key, ctrlKey: true, ...init });
-  });
+/** What the Host sends for each native shortcut (`app.zon`). */
+let nativeShortcut = () => {};
+const keyboard = (key) =>
+  act(async () =>
+    nativeShortcut({ id: { k: "search.open", n: "task.new" }[key] }),
+  );
 
 /** Opens a Task from the list, and the Host shows it. */
 async function openTask(app, id) {
@@ -322,6 +325,21 @@ async function openTask(app, id) {
   await app.publish();
   await waitFor(() => assert.ok(openedTask(id), `Task ${id} is open`));
 }
+
+test("a press the interface itself sees opens nothing: each shortcut arrives once, from the Host", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openTask(app, "3");
+  for (const key of ["k", "n", ","])
+    for (const modifier of ["ctrlKey", "metaKey"])
+      await act(async () =>
+        fireEvent.keyDown(window, { key, [modifier]: true }),
+      );
+  assert.ok(searchDialog() === null);
+  assert.ok(settingsDialog() === null);
+  assert.ok(openedTask("3"));
+  await keyboard("k");
+  assert.ok(searchDialog() !== null);
+});
 
 test("Settings opens over the page and keeps it mounted; closing returns focus where it was", async (ctx) => {
   const app = await renderApp(ctx);
@@ -572,44 +590,102 @@ test("a notification opens its Task once the committed view lists it, over Setti
   await app.publish();
   await waitFor(() => assert.ok(openedTask("5"), "Task 5 is open"));
   await act(async () => app.refreshes.at(-1).resolve());
-  assert.equal(
-    feedbackStore.get().entries["notification:navigation"]?.id ?? null,
-    null,
-  );
+  assert.ok(taskListNotice() === null);
   // Focus went with the notification, not back to the search button.
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
   assert.ok(document.activeElement !== opener, "focus returned to the opener");
 });
 
-test("a notification for a Task the committed view does not list says so", async (ctx) => {
+const taskListNotice = () =>
+  document.querySelector(".task-list > .task-list-notice");
+const shellLeftOpen = () =>
+  document.querySelector(".app-window").dataset.leftOpen === "true";
+const liveRegion = () => document.querySelector(".app-window > [role=status]");
+
+test("a notification for a Task the committed view does not list opens the Task list, which says so", async (ctx) => {
   const app = await renderApp(ctx);
+  // The person had put the Task list away.
+  fireEvent.click(
+    screen.getByRole("button", { name: t("app.toggle_sidebar") }),
+  );
+  await waitFor(() => assert.equal(shellLeftOpen(), false));
   await app.notify({ generation: "1", taskId: "99" });
   await app.publish();
   await app.refreshed();
-  await waitFor(() =>
-    assert.equal(
-      feedbackStore.get().entries["notification:navigation"]?.id,
-      "scheduled.notification_unavailable",
-    ),
-  );
+  const text = t("tasks.notification_task_missing");
+  await waitFor(() => assert.equal(taskListNotice()?.textContent, text));
+  assert.equal(shellLeftOpen(), true);
+  assert.equal(liveRegion().textContent, text);
   assert.equal(
     document.querySelector('.task-list [aria-current="page"]') === null,
     true,
+  );
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
   // A later view that lists it opens nothing: the wait has ended.
   app.snapshot.tasks.push(idleTask("99", "Late task"));
   await app.publish();
   await waitFor(() => assert.ok(taskRow("99"), "Task 99 is listed"));
   assert.equal(openedTask("99"), false);
+  // The person dismisses it.
+  fireEvent.click(
+    within(taskListNotice()).getByRole("button", {
+      name: t("feedback.dismiss"),
+    }),
+  );
+  assert.ok(taskListNotice() === null);
 });
 
-test("a notification the client cannot read says so", async (ctx) => {
+test("the Task list stops saying a notification's Task was missing once a Task opens, a new one begins, or a notification finds its Task", async (ctx) => {
   const app = await renderApp(ctx);
-  await app.notifyUnavailable();
-  assert.equal(
-    feedbackStore.get().entries["notification:navigation"]?.id,
-    "scheduled.notification_unavailable",
+  const missing = async () => {
+    await app.notify({ generation: "1", taskId: "99" });
+    await app.publish();
+    await app.refreshed();
+    await waitFor(() => assert.ok(taskListNotice()));
+  };
+  await missing();
+  fireEvent.click(taskButton("5"));
+  await waitFor(() => assert.ok(openedTask("5"), "Task 5 is open"));
+  assert.ok(taskListNotice() === null);
+  await missing();
+  await act(async () =>
+    fireEvent.click(screen.getAllByRole("button", { name: "New task" })[0]),
   );
+  await waitFor(() => assert.ok(taskListNotice() === null));
+  await missing();
+  await app.notify({ generation: "1", taskId: "5" });
+  await app.publish();
+  await app.refreshed();
+  await waitFor(() => assert.ok(taskListNotice() === null));
+});
+
+test("a notification the client cannot read opens the Task list and says so", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.notifyUnavailable(new Error("unreadable event"));
+  assert.equal(
+    taskListNotice()?.textContent,
+    t("tasks.notification_task_missing"),
+  );
+  assert.equal(liveRegion().textContent, t("tasks.notification_task_missing"));
+});
+
+test("on a narrow window the Task list opens as the drawer", async (ctx) => {
+  const width = window.innerWidth;
+  window.innerWidth = 600;
+  try {
+    const app = await renderApp(ctx);
+    assert.equal(shellLeftOpen(), false);
+    await app.notifyUnavailable(new Error("unreadable event"));
+    await waitFor(() => assert.equal(shellLeftOpen(), true));
+    assert.ok(document.querySelector(".panel-scrim"));
+    assert.ok(taskListNotice());
+  } finally {
+    window.innerWidth = width;
+  }
 });
 
 test("a notification waits for the session, follows a newer generation, and drops an older one", async (ctx) => {
@@ -722,7 +798,7 @@ test("the inbox page leaves in the very commit whose snapshot ends the inbox", a
   );
 });
 
-test("the request that needs attention gets focus from the Task's locator", async (ctx) => {
+test("a request that needs the person is shown where it waits, with nothing else pointing at it", async (ctx) => {
   const request = {
     requestId: "11",
     runId: "7",
@@ -739,6 +815,7 @@ test("the request that needs attention gets focus from the Task's locator", asyn
     canonicalArgumentsDigest: "digest",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -752,14 +829,106 @@ test("the request that needs attention gets focus from the Task's locator", asyn
     ],
   });
   await openTask(app, "3");
-  const locator = screen.getAllByRole("button", {
-    name: t("inspector.needs_attention"),
-  })[0];
-  await act(async () => fireEvent.click(locator));
-  await waitForFocus(
-    document.getElementById("ui-request-11"),
-    "the request that needs attention",
+  // The list row says so, in the words the Workbench count uses.
+  await waitFor(() =>
+    assert.equal(
+      taskRow("3")
+        ?.querySelector('.task-signal[data-signal="attention"]')
+        ?.getAttribute("aria-label"),
+      t("task.signal.attention"),
+    ),
   );
+  // The request is in the conversation, where it is answered.
+  await waitFor(() => assert.ok(document.getElementById("ui-request-11")));
+  // Nothing else points at it: not the title bar, not the Task panel.
+  await act(async () =>
+    fireEvent.click(document.querySelector(".titlebar-task-panel-toggle")),
+  );
+  assert.ok(document.querySelector(".task-attention-locator") === null);
+  assert.ok(
+    screen.queryByRole("button", { name: "Needs your attention" }) === null,
+  );
+});
+
+test("the Workbench item counts the Tasks waiting for approval, on every page, and none under review", async (ctx) => {
+  const request = (requestId) => ({
+    requestId,
+    runId: "7",
+    order: "90",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    args: "npm test",
+    presentation: null,
+    availableChoices: ["deny_once", "allow_once"],
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest",
+    candidate: null,
+    remember: null,
+    onceOnly: null,
+    reason: null,
+    unattendedDeadlineUnixMs: null,
+  });
+  const app = await renderApp(ctx);
+  const workbench = () =>
+    screen.getByRole("button", {
+      name: (name) =>
+        name === t("app.workbench") ||
+        name.startsWith(t("app.workbench") + ","),
+    });
+  const badge = () =>
+    workbench().querySelector('[data-badge="approval"]')?.textContent ?? null;
+  assert.equal(badge(), null);
+  const wait = (task, permissionReviewState) =>
+    Object.assign(task, {
+      currentRunPhase: "waiting_ui",
+      pendingUi: request(`request-${task.id}`),
+      permissionReviewState,
+    });
+  // Under automatic review a request calls for nobody yet. The revision
+  // has rendered once its Task shows as working.
+  wait(app.snapshot.tasks[1], "reviewing");
+  await app.publish();
+  await waitFor(() =>
+    assert.ok(
+      taskRow("5")?.querySelector('.task-signal[data-signal="running"]'),
+      "the reviewing Task shows as working",
+    ),
+  );
+  assert.equal(badge(), null);
+  wait(app.snapshot.tasks[1], "needs_user");
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), "1"));
+  assert.equal(
+    workbench().getAttribute("aria-label"),
+    t("navigation.workbench_waiting", { count: 1 }),
+  );
+  // Seen from a page without the Task list.
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: t("plugins.title") })),
+  );
+  await waitFor(() =>
+    assert.equal(workbench().getAttribute("aria-current"), null),
+  );
+  wait(app.snapshot.tasks[0], "idle");
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), "2"));
+  // While the session cannot show Host state, it shows none.
+  await app.raise("onReady", false);
+  await waitFor(() => assert.equal(badge(), null));
+  await app.raise("onReady", true);
+  await waitFor(() => assert.equal(badge(), "2"));
+  // Answered, the requests leave and so does the count.
+  for (const task of app.snapshot.tasks)
+    Object.assign(task, {
+      currentRunPhase: null,
+      pendingUi: null,
+      permissionReviewState: "idle",
+    });
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), null));
 });
 
 const completedTask = (runId) =>
@@ -853,6 +1022,31 @@ test("a completion is not marked while Settings or search covers it, or the new 
   assert.equal(app.sent.length, 2);
 });
 
+test("a completion is not marked while a Task's delete confirmation covers it", async (ctx) => {
+  const app = await renderApp(ctx, {
+    tasks: [idleTask("3", "First task"), idleTask("5", "Second task")],
+  });
+  await openTask(app, "3");
+  fireEvent.contextMenu(taskButton("5"));
+  fireEvent.click(
+    await screen.findByRole("menuitem", {
+      name: t("task.delete"),
+      exact: true,
+    }),
+  );
+  const confirmation = await screen.findByRole("alertdialog");
+  app.snapshot.tasks[0] = completedTask("7");
+  await app.publish();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.deepEqual(app.sent, []);
+  fireEvent.click(
+    within(confirmation).getByRole("button", { name: t("common.cancel") }),
+  );
+  await waitFor(() =>
+    assert.deepEqual(app.sent, [{ taskId: "3", runId: "7" }]),
+  );
+});
+
 test("a page reads where the person is in the very render that shows it", async (ctx) => {
   // The schedules page renders again with the App each time search opens
   // and closes over it, and remembers the place its latest render showed.
@@ -882,6 +1076,7 @@ test("a page reads where the person is in the very render that shows it", async 
         modelRef: { sourceId: "custom-1", modelId: "model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: { kind: "text", text: "Review every line", redacted: false },
       recurrence: {

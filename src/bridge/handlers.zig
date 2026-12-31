@@ -17,7 +17,6 @@ pub const RendererBridgeConnect = struct {
     contractRevision: u32,
 };
 pub const EventDisconnect = struct { generation: []const u8 };
-pub const ModelsResetStore = struct { expectedRevision: []const u8 };
 pub const ModelsSetReasoningEffort = struct {
     modelRef: struct {
         sourceId: []const u8,
@@ -25,7 +24,6 @@ pub const ModelsSetReasoningEffort = struct {
     },
     reasoningEffort: models_contract.ReasoningEffort,
 };
-pub const UpdateDownload = struct { expectedVersion: []const u8 };
 
 pub const WireText = struct {
     value: []const u8,
@@ -153,6 +151,12 @@ pub const WindowChromeControl = struct {
 };
 pub const WindowChromeDisconnect = struct { generation: []const u8 };
 pub const ExternalLinkOpen = struct { url: []const u8 };
+pub const WebPageBounds = struct { x: f64, y: f64, width: f64, height: f64, scale: f64 };
+pub const WebPageOpen = struct { generation: []const u8, pageId: []const u8, url: []const u8, bounds: WebPageBounds };
+pub const WebPageOpenFile = struct { generation: WireId, operationId: WireId, pageId: WireId, target: FileTarget, bounds: WebPageBounds };
+pub const WebPagePlace = struct { generation: []const u8, pageId: []const u8, bounds: ?WebPageBounds };
+pub const WebPageAct = struct { generation: []const u8, pageId: []const u8, action: []const u8 };
+pub const WebPageClose = struct { generation: []const u8, pageId: []const u8 };
 
 pub const ModelCapabilities = struct {
     textInput: ?bool = null,
@@ -342,7 +346,11 @@ pub const SettingsChange = struct {
     displayLanguage: ?[]const u8 = null,
     automaticErrorReports: ?bool = null,
     modelSetupIntroduced: ?bool = null,
+    shareNewTasks: ?bool = null,
 };
+
+/// The damaged configurations whose notice the user saw, by name.
+pub const ConfigRecoveryAcknowledge = struct { configs: []const []const u8 };
 
 /// Which draft: exactly one id, the one its kind names.
 pub const DraftSlot = struct {
@@ -400,6 +408,12 @@ pub const InboxPeopleRead = struct {
     requestId: []const u8,
 };
 
+/// Either read of the model menu.
+pub const ModelsMenuRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+};
+
 pub const InboxFileOpen = struct {
     generation: []const u8,
     binding: []const u8,
@@ -414,6 +428,10 @@ pub const GlobalInstructionsSave = struct {
 };
 /// 32 KiB of text, each byte escaped at worst as `\u00XX`, plus the revision.
 pub const max_global_instructions_save_payload_bytes: usize = 256 * 1024;
+pub const MemoryRead = struct {};
+pub const MemorySetEnabled = struct {
+    enabled: bool,
+};
 pub const SkillImportTarget = struct {
     kind: []const u8,
     workspaceId: ?[]const u8,
@@ -518,6 +536,9 @@ pub const McpAllowedTools = struct {
     toolNames: []const []const u8,
 };
 pub const McpInstallationIdentity = struct { serverId: []const u8, installationRevision: []const u8 };
+/// The user's answer on a Task's Office card. `revision` is the component
+/// revision the card showed; `text` comes only with `continue`.
+pub const OfficeAnswerRequest = struct { taskId: []const u8, runId: []const u8, revision: u32, action: []const u8, text: ?[]const u8 };
 pub const McpServerIdentity = struct {
     expectedDesiredGeneration: []const u8,
     serverId: []const u8,
@@ -588,8 +609,60 @@ pub const TaskRun = struct {
     expectedBindingEpoch: []const u8,
     input: std.json.Value,
 };
-pub const TaskStop = struct { taskId: []const u8 };
-pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value };
+/// Every queued message stays in the record as stopped; none goes back to a
+/// draft (#701).
+// The commands #701 added take their identities and text as JSON strings
+// only: std.json would otherwise read an array of numbers as the bytes.
+pub const TaskStop = struct { taskId: WireText };
+
+pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
+    return parsePayloadWithLimit(TaskStop, payload, 1024);
+}
+
+/// The user goes on with a goal that stopped, or ends it.
+pub const TaskGoalControl = struct { taskId: WireText, action: enum { @"resume", end } };
+
+pub fn parseTaskGoalControl(payload: []const u8) !std.json.Parsed(TaskGoalControl) {
+    return parsePayloadWithLimit(TaskGoalControl, payload, 1024);
+}
+
+/// Retry or continue an ended turn (#701). `action` names what was offered.
+/// `text` is the message a continue shows, in the interface's language; a
+/// retry says nothing, so it is null.
+pub const TaskRecover = struct { operationId: WireText, taskId: WireText, sourceRunId: WireText, action: WireText, text: ?WireText };
+pub const max_recover_text_bytes = 1024;
+
+pub fn parseTaskRecover(payload: []const u8) !std.json.Parsed(TaskRecover) {
+    var parsed = try parsePayloadWithLimit(TaskRecover, payload, 4 * 1024);
+    errdefer parsed.deinit();
+    try validateInputOperationId(parsed.value.operationId.value);
+    const action = parsed.value.action.value;
+    if (std.mem.eql(u8, action, "retry")) return if (parsed.value.text == null) parsed else error.InvalidBridgePayload;
+    if (!std.mem.eql(u8, action, "continue")) return error.InvalidBridgePayload;
+    const text = (parsed.value.text orelse return error.InvalidBridgePayload).value;
+    if (text.len == 0 or text.len > max_recover_text_bytes or !std.unicode.utf8ValidateSlice(text) or
+        std.mem.trim(u8, text, " \t\r\n").len == 0) return error.InvalidBridgePayload;
+    return parsed;
+}
+/// What the user chose for this message while a Run is running: wait for
+/// the next Run, or be inserted into the Run in flight.
+pub const InputDelivery = enum { next_run, current_run };
+pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value, delivery: InputDelivery };
+/// A queued message, by identity only: insert it, or take it back.
+pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
+/// A queued message to go next in place of `runId`, the Run the user saw.
+pub const TaskInterruptInput = struct { taskId: []const u8, runId: []const u8, operationId: []const u8 };
+/// A stopped or queued message `stopInput` names (#701).
+pub const TaskInputRef = struct { taskId: WireText, operationId: WireText };
+/// A stopped message `deleteInput` names (#701). `returnedToDraft` is true
+/// only when the Renderer already restored a missing-reference message to the
+/// draft and wants the Host to keep its returned notice.
+pub const TaskDeleteInput = struct {
+    taskId: WireText,
+    operationId: WireText,
+    returnedToDraft: bool = false,
+};
+pub const TaskTurnStartAnswer = struct { taskId: []const u8, operationId: []const u8, revision: []const u8, answer: []const u8 };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
 /// `runId` is the Run whose own input is being replaced. Product reads the
 /// Conversation position it recorded for that Run; the Renderer never sends
@@ -616,6 +689,15 @@ pub const TaskModelSelection = struct {
     },
     expectedSourceGeneration: []const u8,
     expectedCatalogGeneration: []const u8,
+};
+/// The effort chosen in a Task for `modelRef`, the model of its next Run.
+pub const TaskReasoningEffort = struct {
+    taskId: WireId,
+    modelRef: struct {
+        sourceId: WireText,
+        modelId: WireText,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
 };
 pub const TaskRestore = struct {
     taskId: []const u8,
@@ -652,10 +734,13 @@ pub const TaskRunSkillSelection = struct {
 };
 pub const ParsedTaskRunInput = struct {
     value: TaskRunInput,
+    /// What the message quotes, whatever its kind.
+    quotes: []const product_control.quote.Quote = &.{},
     owned_argument_values: ?[][]const u8 = null,
     owned_attachment_tokens: ?[][]const u8 = null,
 
     pub fn deinit(self: *ParsedTaskRunInput) void {
+        std.heap.c_allocator.free(self.quotes);
         if (self.owned_argument_values) |values|
             std.heap.c_allocator.free(values);
         if (self.owned_attachment_tokens) |values|
@@ -667,6 +752,14 @@ pub const TaskCatalogRefresh = struct {
     taskId: []const u8,
     expectedBindingEpoch: []const u8,
 };
+/// AgentCore looks at this many at once.
+pub const max_shared_rows = 200;
+pub const SharedAttention = struct { taskId: ?[]const u8, rows: []const []const u8 };
+pub const SharedTaskAction = struct {
+    taskId: []const u8,
+    action: enum { take_over, confirm, cancel, retry, open_from_copy, dismiss },
+};
+
 pub const TaskIdentity = struct { taskId: []const u8, runId: []const u8 };
 pub const FilePreviewKey = struct { generation: []const u8, previewId: []const u8 };
 pub const ListDirectoryRequest = struct {
@@ -740,6 +833,8 @@ fn fileTargetId(object: std.json.ObjectMap, name: []const u8) !u64 {
 pub const MediaTarget = union(product_control.MediaKind) {
     draft_attachment: struct { token: []const u8 },
     message_attachment: product_control.MessageAttachment,
+    /// The `avatarRevision` the Account projection named.
+    account_avatar: u64,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return fromValue(try std.json.innerParse(std.json.Value, allocator, source, options));
@@ -767,6 +862,10 @@ pub const MediaTarget = union(product_control.MediaKind) {
                     .index = try mediaTargetIndex(object),
                 } };
             },
+            .account_avatar => {
+                if (object.count() != 2) return error.UnexpectedToken;
+                return .{ .account_avatar = try fileTargetId(object, "revision") };
+            },
         }
     }
 
@@ -777,6 +876,7 @@ pub const MediaTarget = union(product_control.MediaKind) {
         return switch (self) {
             .draft_attachment => null,
             .message_attachment => |value| .{ .message_attachment = value },
+            .account_avatar => |revision| .{ .account_avatar = revision },
         };
     }
 };
@@ -818,9 +918,35 @@ fn mediaTargetIndex(object: std.json.ObjectMap) !u32 {
     return @intCast(value);
 }
 
-pub const MediaThumbnailRequest = struct { generation: []const u8, target: MediaTarget };
+/// What a thumbnail may be asked of: a Workspace file, by any of its
+/// identities, or a registered attachment. Each keeps its exact shape.
+pub const ThumbnailTarget = union(enum) {
+    file: product_control.FileTarget,
+    media: MediaTarget,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        const value = try std.json.innerParse(std.json.Value, allocator, source, options);
+        const object = switch (value) {
+            .object => |fields| fields,
+            else => return error.UnexpectedToken,
+        };
+        const kind = try targetText(object, "kind");
+        for ([_][]const u8{ "reference", "output", "workspace" }) |file_kind| {
+            if (std.mem.eql(u8, kind, file_kind)) return .{ .file = (try FileTarget.fromValue(value)).value };
+        }
+        return .{ .media = try MediaTarget.fromValue(value) };
+    }
+};
+pub const MediaThumbnailRequest = struct { generation: []const u8, previewId: []const u8, target: ThumbnailTarget };
 pub const MediaPreviewRequest = struct { generation: []const u8, previewId: []const u8, target: MediaTarget };
-pub const FilePreviewChunkRequest = struct { generation: []const u8, previewId: []const u8, token: []const u8, offset: []const u8, securityEpoch: []const u8 };
+pub const SharedMessagesRequest = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    taskId: []const u8,
+    /// The content version the Task's view names, and the first message.
+    version: u64,
+    from: u64,
+};
 pub const RunProcessRequest = struct {
     generation: []const u8,
     requestId: []const u8,
@@ -835,6 +961,11 @@ pub const FileChangeDiffRequest = struct {
     taskId: []const u8,
     runId: []const u8,
     fileChangeId: []const u8,
+};
+pub const FileChangesRequest = struct {
+    taskId: []const u8,
+    /// The last record the caller has; null reads from the first.
+    after: ?struct { runId: []const u8, order: []const u8 },
 };
 pub const AttachmentRelease = struct { token: []const u8 };
 pub const AttachmentPaths = struct { paths: []const []const u8 };
@@ -890,6 +1021,8 @@ pub const PersistenceRecovery = struct { expectedRevision: []const u8 };
 pub const ScheduledTaskMutation = struct {
     title: []const u8,
     modelSelection: NewTaskModelSelection,
+    /// Null when the person picked none in the form.
+    reasoningEffort: ?models_contract.ReasoningEffort,
     approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
@@ -899,6 +1032,7 @@ pub const ScheduledTaskUpdate = struct {
     expectedEpoch: []const u8,
     title: []const u8,
     modelSelection: ?NewTaskModelSelection,
+    reasoningEffort: ?models_contract.ReasoningEffort,
     approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
@@ -941,18 +1075,55 @@ pub fn approvalMode(value: []const u8) ?product_control.ApprovalMode {
     return std.meta.stringToEnum(product_control.ApprovalMode, value);
 }
 
+/// Any kind of input may carry `quotes`, only when it quotes something.
 pub fn parseTaskRunInput(value: std.json.Value) !ParsedTaskRunInput {
     const object = switch (value) {
         .object => |object| object,
         else => return error.InvalidBridgePayload,
     };
+    const quotes = if (object.get("quotes")) |items| try parseQuotes(items) else &.{};
+    errdefer std.heap.c_allocator.free(quotes);
+    var parsed = try parseTaskRunInputKind(object, object.count() - @intFromBool(object.contains("quotes")));
+    parsed.quotes = quotes;
+    return parsed;
+}
+
+/// One or more `{ source, text }`, as many as a message may have.
+fn parseQuotes(value: std.json.Value) ![]const product_control.quote.Quote {
+    const quote = product_control.quote;
+    const items = switch (value) {
+        .array => |items| items.items,
+        else => return error.InvalidBridgePayload,
+    };
+    if (items.len == 0 or items.len > quote.max_per_message) return error.InvalidBridgePayload;
+    const quotes = try std.heap.c_allocator.alloc(quote.Quote, items.len);
+    errdefer std.heap.c_allocator.free(quotes);
+    for (items, quotes) |item, *target| {
+        const object = switch (item) {
+            .object => |object| object,
+            else => return error.InvalidBridgePayload,
+        };
+        if (object.count() != 2) return error.InvalidBridgePayload;
+        const source = object.get("source") orelse return error.InvalidBridgePayload;
+        const text = object.get("text") orelse return error.InvalidBridgePayload;
+        if (source != .string or text != .string) return error.InvalidBridgePayload;
+        target.* = .{
+            .source = std.meta.stringToEnum(quote.Source, source.string) orelse return error.InvalidBridgePayload,
+            .text = text.string,
+        };
+    }
+    if (!quote.valid(quotes)) return error.InvalidBridgePayload;
+    return quotes;
+}
+
+fn parseTaskRunInputKind(object: std.json.ObjectMap, count: usize) !ParsedTaskRunInput {
     const kind = object.get("kind") orelse return error.InvalidBridgePayload;
     const kind_text = switch (kind) {
         .string => |text| text,
         else => return error.InvalidBridgePayload,
     };
     if (std.mem.eql(u8, kind_text, "text")) {
-        if (object.count() != 2) return error.InvalidBridgePayload;
+        if (count != 2) return error.InvalidBridgePayload;
         const text_value = object.get("text") orelse
             return error.InvalidBridgePayload;
         const text = switch (text_value) {
@@ -962,7 +1133,7 @@ pub fn parseTaskRunInput(value: std.json.Value) !ParsedTaskRunInput {
         return .{ .value = .{ .text = text } };
     }
     if (std.mem.eql(u8, kind_text, "multimodal")) {
-        if (object.count() != 4) return error.InvalidBridgePayload;
+        if (count != 4) return error.InvalidBridgePayload;
         const skill = try parseTaskRunSkillSelection(object.get("skill") orelse
             return error.InvalidBridgePayload);
         const text = switch (object.get("text") orelse return error.InvalidBridgePayload) {
@@ -991,7 +1162,7 @@ pub fn parseTaskRunInput(value: std.json.Value) !ParsedTaskRunInput {
             .owned_attachment_tokens = tokens,
         };
     }
-    if (!std.mem.eql(u8, kind_text, "skill") or object.count() != 5)
+    if (!std.mem.eql(u8, kind_text, "skill") or count != 5)
         return error.InvalidBridgePayload;
     const skill_id = switch (object.get("skillId") orelse
         return error.InvalidBridgePayload) {
@@ -1318,6 +1489,40 @@ test "Task Run input is an exact text skill or multimodal tagged object" {
     }
 }
 
+test "any kind of message may carry one to eight quotes, each a source and its text" {
+    const kinds = [_][]const u8{
+        \\"kind":"text","text":"a"
+        ,
+        \\"kind":"skill","skillId":"review","catalogRevision":"r","selectionRevision":"1","argumentValues":[]
+        ,
+        \\"kind":"multimodal","text":"","attachmentTokens":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"skill":null
+        ,
+    };
+    const one = "{\"source\":\"assistant\",\"text\":\"b\"}";
+    const check = struct {
+        fn parse(kind: []const u8, quotes: []const u8) !ParsedTaskRunInput {
+            const encoded = try std.mem.concat(std.testing.allocator, u8, &.{ "{", kind, ",\"quotes\":", quotes, "}" });
+            defer std.testing.allocator.free(encoded);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+            defer parsed.deinit();
+            return parseTaskRunInput(parsed.value);
+        }
+    }.parse;
+    for (kinds) |kind| {
+        for ([_]struct { []const u8, usize }{ .{ "[" ++ one ++ "]", 1 }, .{ "[" ++ one ++ ("," ++ one) ** 7 ++ "]", 8 } }) |case| {
+            var input = try check(kind, case[0]);
+            defer input.deinit();
+            try std.testing.expectEqual(case[1], input.quotes.len);
+            try std.testing.expectEqual(product_control.quote.Source.assistant, input.quotes[0].source);
+        }
+        for ([_][]const u8{
+            "[]",                                   "null",                                                "\"b\"",
+            "[" ++ one ++ ("," ++ one) ** 8 ++ "]", "[{\"source\":\"tool\",\"text\":\"b\"}]",              "[{\"source\":\"user\",\"text\":\" \"}]",
+            "[{\"text\":\"b\"}]",                   "[{\"source\":\"user\",\"text\":\"b\",\"id\":\"1\"}]",
+        }) |invalid| try std.testing.expectError(error.InvalidBridgePayload, check(kind, invalid));
+    }
+}
+
 test "dropped attachment paths use one exact bounded payload" {
     var parsed = try parsePayloadWithLimit(
         AttachmentPaths,
@@ -1567,23 +1772,24 @@ test "workspace directory payloads require a Task identity" {
 
 test "media payloads require one exact registered target" {
     const token = "a" ** 48;
-    const thumbnail_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ token ++ "\"}}";
+    const thumbnail_payload = "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ token ++ "\"}}";
     const preview_payload = "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ token ++ "\"}}";
     var thumbnail = try parsePayload(MediaThumbnailRequest, thumbnail_payload);
     defer thumbnail.deinit();
-    try std.testing.expectEqualStrings(token, thumbnail.value.target.draft_attachment.token);
-    try std.testing.expect(thumbnail.value.target.product() == null);
+    try std.testing.expectEqualStrings("3", thumbnail.value.previewId);
+    try std.testing.expectEqualStrings(token, thumbnail.value.target.media.draft_attachment.token);
+    try std.testing.expect(thumbnail.value.target.media.product() == null);
     var preview = try parsePayload(MediaPreviewRequest, preview_payload);
     defer preview.deinit();
     try std.testing.expectEqualStrings("4", preview.value.previewId);
-    // No previewId on the thumbnail tier, no extra or substitute target
-    // field, and no flat token outside the target.
+    // A thumbnail is asked with its own preview id, like any other read; no
+    // extra or substitute target field, and no flat token outside the target.
     for ([_][]const u8{
-        "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
-        "{\"generation\":\"1\",\"token\":\"aaa\"}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\",\"taskId\":\"3\"}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\"}}",
-        "{\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
+        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"3\",\"token\":\"aaa\"}",
+        "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\",\"taskId\":\"3\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\"}}",
+        "{\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
     }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, payload));
     try std.testing.expectError(error.InvalidBridgePayload, parsePayload(
         MediaPreviewRequest,
@@ -1592,9 +1798,9 @@ test "media payloads require one exact registered target" {
 }
 
 test "a Task-owned attachment media target carries exactly its own message identity" {
-    const prefix = "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":";
+    const prefix = "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":";
     var run = try parsePayload(
-        MediaThumbnailRequest,
+        MediaPreviewRequest,
         prefix ++ "\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"9\"},\"index\":2}}",
     );
     defer run.deinit();
@@ -1603,7 +1809,7 @@ test "a Task-owned attachment media target carries exactly its own message ident
     try std.testing.expectEqual(@as(u64, 9), run_target.message.run);
     try std.testing.expectEqual(@as(u32, 2), run_target.index);
     var accepted = try parsePayload(
-        MediaThumbnailRequest,
+        MediaPreviewRequest,
         prefix ++ "\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"op-7\"},\"index\":0}}",
     );
     defer accepted.deinit();
@@ -1631,11 +1837,48 @@ test "a Task-owned attachment media target carries exactly its own message ident
         "\"3\",\"message\":{\"kind\":\"submission\",\"runId\":\"9\"},\"index\":2}}",
         "\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":2}}",
         "\"3\",\"message\":{\"kind\":\"task\",\"runId\":\"9\"},\"index\":2}}",
-    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, prefix ++ rest));
+    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaPreviewRequest, prefix ++ rest));
     try std.testing.expectError(error.InvalidBridgePayload, parsePayload(
-        MediaThumbnailRequest,
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"taskAttachment\",\"taskId\":\"3\"," ++ message ++ ",\"index\":2}}",
+        MediaPreviewRequest,
+        "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"taskAttachment\",\"taskId\":\"3\"," ++ message ++ ",\"index\":2}}",
     ));
+}
+
+test "a thumbnail target is a Workspace file or a registered attachment, each in its exact shape" {
+    const prefix = "{\"generation\":\"1\",\"previewId\":\"5\",\"target\":";
+    var output = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"4\",\"outputId\":\"" ++ "0a" ** 16 ++ "\"}}");
+    defer output.deinit();
+    try std.testing.expectEqual(@as(u64, 4), output.value.target.file.output.run_id);
+    var workspace = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"wallpapers/a.png\"}}");
+    defer workspace.deinit();
+    try std.testing.expectEqualStrings("wallpapers/a.png", workspace.value.target.file.workspace.path);
+    var reference = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"4\",\"fileReferenceId\":\"file-3-4-1-1\"}}");
+    defer reference.deinit();
+    try std.testing.expectEqualStrings("file-3-4-1-1", reference.value.target.file.reference.id);
+    var message = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"9\"},\"index\":1}}");
+    defer message.deinit();
+    try std.testing.expectEqual(@as(u32, 1), message.value.target.media.message_attachment.index);
+    var avatar = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"accountAvatar\",\"revision\":\"7\"}}");
+    defer avatar.deinit();
+    try std.testing.expectEqual(@as(u64, 7), avatar.value.target.media.account_avatar);
+    try std.testing.expectEqual(@as(u64, 7), avatar.value.target.media.product().?.account_avatar);
+    // The account picture is named by its revision alone, never by an address.
+    inline for (.{
+        "{\"kind\":\"accountAvatar\"}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":\"0\"}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":\"07\"}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":7}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":\"7\",\"url\":\"https://www.metask-ai.com/api/oauth/avatar/v1\"}}",
+        "{\"kind\":\"account_avatar\",\"revision\":\"7\"}}",
+    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, prefix ++ rest));
+    // A file kind takes a file's fields only, and an unknown kind is neither.
+    inline for (.{
+        "{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"4\",\"outputId\":\"" ++ "0a" ** 16 ++ "\",\"token\":\"aa\"}}",
+        "{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"../a.png\",\"index\":0}}",
+        "{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"4\"}}",
+        "{\"kind\":\"file\",\"path\":\"a.png\"}}",
+        "{\"kind\":\"output\"}}",
+    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, prefix ++ rest));
 }
 
 test "file change diff payload requires exact Task Run and change identity" {
@@ -1698,9 +1941,10 @@ test "Scheduled Task recurrence is exact and uses wire integers" {
 
 test "Scheduled Task payload rejects Workspace and Skill configuration" {
     var current = try parsePayload(ScheduledTaskMutation,
-        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
+        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"reasoningEffort":"low","approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
     );
     defer current.deinit();
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), current.value.reasoningEffort);
     try std.testing.expectEqualStrings(
         "metask",
         current.value.modelSelection.targetModelRef.sourceId,
@@ -1766,6 +2010,132 @@ test "Task approval mode payload is typed and requires both exact CAS identities
     };
     for (invalid) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskApprovalMode, payload));
     try std.testing.expectError(error.InvalidBridgeId, parseWireId("01"));
+}
+
+test "queued message payloads name a delivery, an identity or a place for the queue, exactly" {
+    var sent = try parsePayload(TaskSendInput,
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"current_run"}
+    );
+    defer sent.deinit();
+    try std.testing.expectEqual(InputDelivery.current_run, sent.value.delivery);
+    var queued = try parsePayload(TaskQueuedInput,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer queued.deinit();
+    try std.testing.expectEqualStrings("op-1", queued.value.operationId);
+    var stop = try parseTaskStop(
+        \\{"taskId":"3"}
+    );
+    defer stop.deinit();
+    try std.testing.expectEqualStrings("3", stop.value.taskId.value);
+    const invalid_sends = [_][]const u8{
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"}},
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"now"},
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"next_run","runId":"4"},
+    };
+    for (invalid_sends) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskSendInput, payload));
+    const invalid_queued = [_][]const u8{
+        \\{"taskId":"3"},
+        \\{"taskId":"3","operationId":"op-1","runId":"4"},
+        \\{"taskId":"3","operationId":"op-1","text":"edited"},
+    };
+    for (invalid_queued) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskQueuedInput, payload));
+    // Stopping a Run for a message names the Run too.
+    var interrupt = try parsePayload(TaskInterruptInput,
+        \\{"taskId":"3","runId":"4","operationId":"op-1"}
+    );
+    defer interrupt.deinit();
+    try std.testing.expectEqualStrings("4", interrupt.value.runId);
+    const invalid_interrupts = [_][]const u8{
+        \\{"taskId":"3","operationId":"op-1"},
+        \\{"taskId":"3","runId":null,"operationId":"op-1"},
+        \\{"taskId":"3","runId":"4","operationId":"op-1","text":"edited"},
+    };
+    for (invalid_interrupts) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskInterruptInput, payload));
+    // Nothing goes back to a draft any more (#701): a stop names the Task.
+    const invalid_stops = [_][]const u8{
+        \\{"taskId":"3","returnToDraft":[]},
+        \\{"taskId":"3","returnToDraft":["op-1"]},
+        \\{"taskId":"3","queuedInputs":"keep"},
+        \\{"taskId":"3","runId":"4"},
+        // An identity is a JSON string, never the bytes of an array.
+        \\{"taskId":[51]},
+    };
+    for (invalid_stops) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskStop(payload));
+    // A message `stopInput` or `deleteInput` names is named by strings only.
+    var named = try parsePayload(TaskInputRef,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer named.deinit();
+    try std.testing.expectEqualStrings("3", named.value.taskId.value);
+    try std.testing.expectEqualStrings("op-1", named.value.operationId.value);
+    for ([_][]const u8{
+        \\{"taskId":[49],"operationId":[65]},
+        \\{"taskId":"3","operationId":[65]},
+        \\{"taskId":3,"operationId":"op-1"},
+        \\{"taskId":"3"},
+        \\{"taskId":"3","operationId":"op-1","runId":"4"},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":true},
+    }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskInputRef, payload));
+    // `deleteInput` optionally carries `returnedToDraft` as a boolean.
+    var del_default = try parsePayload(TaskDeleteInput,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer del_default.deinit();
+    try std.testing.expectEqual(false, del_default.value.returnedToDraft);
+    var del_returned = try parsePayload(TaskDeleteInput,
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":true}
+    );
+    defer del_returned.deinit();
+    try std.testing.expectEqual(true, del_returned.value.returnedToDraft);
+    var del_explicit_false = try parsePayload(TaskDeleteInput,
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":false}
+    );
+    defer del_explicit_false.deinit();
+    try std.testing.expectEqual(false, del_explicit_false.value.returnedToDraft);
+    for ([_][]const u8{
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":1},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":"true"},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":null},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":true,"runId":"4"},
+    }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskDeleteInput, payload));
+}
+
+test "a recovery names the turn, the action offered and the sentence the user sees, exactly" {
+    var recover = try parseTaskRecover(
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"继续"}
+    );
+    defer recover.deinit();
+    try std.testing.expectEqualStrings("7", recover.value.sourceRunId.value);
+    try std.testing.expectEqualStrings("继续", recover.value.text.?.value);
+    var retry = try parseTaskRecover(
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry","text":null}
+    );
+    defer retry.deinit();
+    try std.testing.expect(retry.value.text == null);
+    const invalid = [_][]const u8{
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":null},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"rollback","text":null},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":""},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"  "},
+        \\{"operationId":"op 1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue","note":"x"},
+        // Every field is a JSON string, never the bytes of an array.
+        \\{"operationId":"op-1","taskId":[51],"sourceRunId":"7","action":"continue","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":[55],"action":"continue","text":"Continue"},
+        \\{"operationId":[111,112],"taskId":"3","sourceRunId":"7","action":"continue","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":[67,111]},
+    };
+    for (invalid) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskRecover(payload));
+    var long: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer long.deinit();
+    try long.writer.writeAll("{\"operationId\":\"op-1\",\"taskId\":\"3\",\"sourceRunId\":\"7\",\"action\":\"continue\",\"text\":\"");
+    for (0..max_recover_text_bytes + 1) |_| try long.writer.writeByte('a');
+    try long.writer.writeAll("\"}");
+    try std.testing.expectError(error.InvalidBridgePayload, parseTaskRecover(long.written()));
 }
 
 test "Task model selection payload uses independent intent revision and exact source-qualified target" {

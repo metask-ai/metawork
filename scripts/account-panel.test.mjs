@@ -27,8 +27,11 @@ const { buildUsageCalendar } = await vite.ssrLoadModule(
 const { accountErrorMessageId } = await vite.ssrLoadModule(
   "/src/i18n/account-error.ts",
 );
-const { accountFeedback } = await vite.ssrLoadModule(
-  "/src/features/account/account-feedback.ts",
+const { accountReasonMessageId } = await vite.ssrLoadModule(
+  "/src/i18n/account-error.ts",
+);
+const { accountNotice } = await vite.ssrLoadModule(
+  "/src/features/account/AccountSettings.tsx",
 );
 const { FeedbackNotice } = await vite.ssrLoadModule(
   "/src/components/ui/FeedbackNotice.tsx",
@@ -69,6 +72,7 @@ const emptyAccountSummary = {
     errorCode: "none",
     safeDiagnostic: "",
   },
+  vipLevel: null,
 };
 
 const signedOut = {
@@ -89,6 +93,7 @@ const signedOut = {
   errorCode: "none",
   safeDiagnostic: "",
   summary: emptyAccountSummary,
+  avatarRevision: null,
 };
 
 const unavailableModels = {
@@ -161,6 +166,16 @@ const callbacks = {
   onBack() {},
 };
 
+/** `text` as static markup writes it. */
+function escapeHtml(text) {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;");
+}
+
 function withI18n(child) {
   return renderToStaticMarkup(
     createElement(
@@ -178,26 +193,30 @@ function withI18n(child) {
 }
 
 function renderSettings(account, models = readyModels, options = {}) {
-  const feedback = accountFeedback(account);
+  const { platform = "macos", ...pageOptions } = options;
+  const notice = accountNotice(account, platform);
   return withI18n(
     createElement(SettingsPage, {
       modelContext: "fixture:1",
       account,
-      accountFeedback: feedback
+      accountNotice: notice
         ? createElement(FeedbackNotice, {
-            title: translate("en-US", feedback.id),
+            title: translate("en-US", notice.title),
+            message: notice.message
+              ? translate("en-US", notice.message)
+              : undefined,
           })
         : null,
-      accountDiagnostics: feedback?.diagnostic
+      accountDiagnostics: notice?.diagnostic
         ? createElement(
             DiagnosticDisclosure,
             { label: "Account diagnostics" },
-            createElement("pre", null, feedback.diagnostic),
+            createElement("pre", null, notice.diagnostic),
           )
         : null,
       models,
       automaticWorkspaceRoot: readyAutomaticWorkspaceRoot,
-      initialSection: options.initialSection ?? "general",
+      initialSection: pageOptions.initialSection ?? "general",
       customProviderCapabilities: {
         management: false,
         secretCapture: false,
@@ -225,13 +244,12 @@ function renderSettings(account, models = readyModels, options = {}) {
       }),
       onRemoveCustomModel: async () => false,
       onTestCustomModel: async () => false,
-      onResetModels: async () => false,
       onChooseAutomaticWorkspaceRoot: async () => false,
       onResetAutomaticWorkspaceRoot: async () => false,
       onRetryAutomaticWorkspaceRoot: async () => false,
       onSetDefaultPermissionProfile() {},
       ...callbacks,
-      ...options,
+      ...pageOptions,
     }),
   );
 }
@@ -363,6 +381,107 @@ test("Account errors stay inside the Account failure domain", () => {
   );
 });
 
+test("a credential store that refused says why in the system's own words", () => {
+  const cases = [
+    // A locked macOS keychain names the keychain and how to unlock it.
+    {
+      code: "credential_store_write_locked",
+      platform: "macos",
+      id: "account.feedback.credential_locked_macos",
+    },
+    {
+      code: "credential_store_read_locked",
+      platform: "macos",
+      id: "account.feedback.credential_locked_macos",
+    },
+    {
+      code: "credential_store_write_locked",
+      platform: "linux",
+      id: "account.feedback.credential_locked",
+    },
+    // A refusal names the store the platform has.
+    {
+      code: "credential_store_write_denied",
+      platform: "macos",
+      id: "account.feedback.credential_denied_macos",
+    },
+    {
+      code: "credential_store_write_denied",
+      platform: "windows",
+      id: "account.feedback.credential_denied_windows",
+    },
+    {
+      code: "credential_store_read_denied",
+      platform: "linux",
+      id: "account.feedback.credential_denied",
+    },
+    // Anything else keeps what it said and adds what to do next.
+    {
+      code: "credential_store_write_failed",
+      platform: "macos",
+      id: "account.feedback.credential_write",
+    },
+    {
+      code: "credential_store_write_failed",
+      platform: "windows",
+      id: "account.feedback.credential_write",
+    },
+  ];
+  for (const { code, platform, id } of cases) {
+    const account = {
+      ...signedOut,
+      errorCode: code,
+      safeDiagnostic: code,
+    };
+    assert.equal(accountReasonMessageId(code, platform), id);
+    assert.deepEqual(accountNotice(account, platform), {
+      title: id,
+      message: null,
+      diagnostic: code,
+    });
+    const markup = renderSettings(account, unavailableModels, {
+      initialSection: "account",
+      platform,
+    });
+    assert.ok(
+      markup.includes(escapeHtml(translate("en-US", id))),
+      `${code} on ${platform}`,
+    );
+    // The sign-in stays on offer: nothing was saved.
+    assert.match(markup, />Sign in with Metask</);
+    // Neither store is named on a platform that does not have it.
+    if (platform !== "macos") assert.doesNotMatch(markup, /keychain/i);
+    if (platform !== "windows")
+      assert.doesNotMatch(markup, /Credential Manager/);
+  }
+  // A sign-out that could not clear the store says so as its own result,
+  // in the store's name; it is not why the account is signed out.
+  assert.equal(
+    accountReasonMessageId("credential_store_delete_denied", "windows"),
+    "account.feedback.credential_denied_windows",
+  );
+  assert.equal(
+    accountNotice(
+      { ...signedOut, errorCode: "credential_store_delete_denied" },
+      "windows",
+    ),
+    null,
+  );
+  // The store refused this device's sign-in, not the app: no message names it.
+  for (const locale of ["en-US", "zh-CN"])
+    for (const id of [
+      "account.feedback.credential_locked_macos",
+      "account.feedback.credential_locked",
+      "account.feedback.credential_denied_macos",
+      "account.feedback.credential_denied_windows",
+      "account.feedback.credential_denied",
+      "account.feedback.credential_read",
+      "account.feedback.credential_write",
+      "account.feedback.credential_delete",
+    ])
+      assert.doesNotMatch(translate(locale, id), /MetaWork/, `${id} ${locale}`);
+});
+
 test("refresh scheduling failure exposes the explicit Account retry", () => {
   const markup = renderSettings(
     {
@@ -412,12 +531,14 @@ test("Account settings render gateway usage history without legacy summaries", (
           errorCode: "none",
           safeDiagnostic: "",
         },
+        vipLevel: null,
       },
     },
     readyModels,
     { initialSection: "account" },
   );
   assert.match(markup, /Account usage/);
+  assert.doesNotMatch(markup, /VIP/);
   assert.doesNotMatch(markup, /Metask connected/);
   assert.match(markup, /whole Metask account, not only activity in MetaWork/);
   assert.match(markup, /m\*\*\*@example\.com/);
@@ -436,6 +557,27 @@ test("Account settings render gateway usage history without legacy summaries", (
   assert.doesNotMatch(markup, />Today</);
   assert.match(markup, />Refresh account usage</);
   assert.doesNotMatch(markup, /RPM|TPM|response time|API keys|standard cost/i);
+});
+
+test("Account settings show the VIP level beside the name and nothing more of it", () => {
+  for (const vipLevel of [0, 1, 5]) {
+    const markup = renderSettings(
+      {
+        ...readyAccount,
+        summary: { ...readyAccount.summary, vipLevel },
+      },
+      readyModels,
+      { initialSection: "account" },
+    );
+    assert.match(
+      markup,
+      new RegExp(
+        `</strong><span class="account-vip-level">VIP${vipLevel}</span>`,
+      ),
+    );
+    assert.equal(markup.match(/VIP/g).length, 1);
+    assert.doesNotMatch(markup, /membership/i);
+  }
 });
 
 test("Account summary failure stays local and legacy disabled projection hides usage", () => {
@@ -543,6 +685,140 @@ test("Account history calendar fills sparse days and keeps complete week columns
   assert.equal(compact.at(-1).date, "2026-09-15");
 });
 
+function usageHistory(totals) {
+  return {
+    availability: "ready",
+    startDate: "2025-09-15",
+    endDate: "2026-09-15",
+    days: Object.entries(totals).map(([date, totalTokens]) => ({
+      date,
+      inputTokens: totalTokens,
+      outputTokens: "0",
+      cacheCreationTokens: "0",
+      cacheReadTokens: "0",
+      totalTokens,
+      actualCostU: "0",
+    })),
+    syncedAt: "1789343000000",
+    errorCode: "none",
+    safeDiagnostic: "",
+  };
+}
+
+function usedDayLevels(calendar) {
+  return Object.fromEntries(
+    calendar
+      .filter((day) => day.totalTokens !== "0")
+      .map((day) => [day.date, day.level]),
+  );
+}
+
+test("Account history levels keep quartiles of the used days", () => {
+  const calendar = buildUsageCalendar(
+    usageHistory({
+      "2025-09-22": "30",
+      "2025-10-20": "80",
+      "2025-11-17": "10",
+      "2025-12-15": "50",
+      "2026-01-12": "70",
+      "2026-02-09": "20",
+      "2026-03-09": "60",
+      "2026-04-06": "40",
+    }),
+    53,
+  );
+  assert.deepEqual(usedDayLevels(calendar), {
+    "2025-09-22": 2,
+    "2025-10-20": 4,
+    "2025-11-17": 1,
+    "2025-12-15": 3,
+    "2026-01-12": 4,
+    "2026-02-09": 1,
+    "2026-03-09": 3,
+    "2026-04-06": 2,
+  });
+  assert.ok(
+    calendar
+      .filter((day) => day.totalTokens === "0")
+      .every((day) => day.level === 0),
+  );
+});
+
+test("Account history gives the heaviest days the deepest level", () => {
+  for (const visibleWeeks of [53, 13]) {
+    assert.deepEqual(
+      usedDayLevels(
+        buildUsageCalendar(usageHistory({ "2026-09-15": "10" }), visibleWeeks),
+      ),
+      { "2026-09-15": 4 },
+    );
+  }
+
+  const equal = buildUsageCalendar(
+    usageHistory({
+      "2026-01-05": "500",
+      "2026-03-02": "500",
+      "2026-07-01": "500",
+      "2026-09-14": "500",
+    }),
+    53,
+  );
+  assert.deepEqual(usedDayLevels(equal), {
+    "2026-01-05": 4,
+    "2026-03-02": 4,
+    "2026-07-01": 4,
+    "2026-09-14": 4,
+  });
+
+  const tied = buildUsageCalendar(
+    usageHistory({
+      "2025-10-06": "100",
+      "2025-12-01": "200",
+      "2026-02-02": "300",
+      "2026-04-06": "900",
+      "2026-06-01": "900",
+      "2026-08-03": "900",
+    }),
+    53,
+  );
+  assert.deepEqual(usedDayLevels(tied), {
+    "2025-10-06": 1,
+    "2025-12-01": 1,
+    "2026-02-02": 2,
+    "2026-04-06": 4,
+    "2026-06-01": 4,
+    "2026-08-03": 4,
+  });
+});
+
+test("Account history levels come from the whole history in every view", () => {
+  const history = usageHistory({
+    "2025-10-06": "1000",
+    "2025-11-03": "2000",
+    "2025-12-01": "3000",
+    "2026-01-05": "4000",
+    "2026-03-02": "5000",
+    "2026-05-04": "6000",
+    "2026-07-01": "10",
+    "2026-08-03": "20",
+    "2026-09-01": "30",
+    "2026-09-15": "7000",
+  });
+  const desktop = buildUsageCalendar(history, 53);
+  const compact = buildUsageCalendar(history, 13);
+  const desktopLevels = new Map(desktop.map((day) => [day.date, day.level]));
+  assert.equal(compact.length, 86);
+  for (const day of compact) {
+    assert.equal(day.level, desktopLevels.get(day.date), day.date);
+  }
+  assert.deepEqual(usedDayLevels(compact), {
+    "2026-07-01": 1,
+    "2026-08-03": 1,
+    "2026-09-01": 1,
+    "2026-09-15": 4,
+  });
+});
+
 test("pre-sync Account usage remains actionable without a legacy balance", () => {
   const markup = renderSettings(readyAccount, readyModels, {
     initialSection: "account",
@@ -562,45 +838,35 @@ test("Account usage formatting preserves decimal precision without number coerci
   assert.equal(formatAccountSyncedAt("18446744073709551615", "en-US"), null);
 });
 
-test("Models canonical recovery preserves Account identity without restoring default selectors", () => {
+test("custom models that cannot be used say why, and offer nothing to press", () => {
   const accountMarkup = renderSettings(readyAccount, readyModels, {
     initialSection: "account",
   });
-  const modelsMarkup = renderSettings(
-    readyAccount,
-    {
-      ...readyModels,
-      persistenceHealth: "recovery_required",
-      errorCode: "persistence_unavailable",
-    },
-    { initialSection: "models" },
-  );
   assert.match(accountMarkup, /Metask User/);
-  assert.match(modelsMarkup, /Custom model configuration cannot be read/);
-  const retainedMarkup = renderSettings(
-    readyAccount,
-    { ...readyModels, errorCode: "credentials_retained" },
-    { initialSection: "models" },
-  );
-  assert.match(retainedMarkup, /The original configuration was saved aside/);
-  assert.doesNotMatch(modelsMarkup, />Sign in with Metask</);
-  assert.doesNotMatch(modelsMarkup, /id="settings-model"/);
-  assert.match(modelsMarkup, />Recover model configuration</);
+  for (const persistenceHealth of ["read_failed", "outcome_unknown"]) {
+    const markup = renderSettings(
+      readyAccount,
+      {
+        ...readyModels,
+        persistenceHealth,
+        errorCode: "persistence_unavailable",
+      },
+      { initialSection: "models" },
+    );
+    const message = translate("en-US", `settings.models.${persistenceHealth}`);
+    assert.ok(markup.includes(message), persistenceHealth);
+    assert.doesNotMatch(markup, />Sign in with Metask</);
+    assert.doesNotMatch(markup, /id="settings-model"/);
+    assert.doesNotMatch(markup, /Recover/);
+  }
 });
 
-test("Models without a persistence capability do not offer destructive reset", () => {
-  const markup = renderSettings(
-    readyAccount,
-    {
-      ...readyModels,
-      availability: "unavailable",
-      persistenceHealth: "unavailable",
-      errorCode: "persistence_unavailable",
-    },
-    { initialSection: "models" },
-  );
-  assert.doesNotMatch(markup, />Recover model configuration</);
-  assert.doesNotMatch(markup, /id="settings-model"/);
+test("saved settings that cannot be read say so in General", () => {
+  const message = translate("en-US", "settings.read_failed");
+  const general = (settingsReadFailed) =>
+    renderSettings(readyAccount, readyModels, { settingsReadFailed });
+  assert.ok(general(true).includes(message));
+  assert.ok(!general(false).includes(message));
 });
 
 test("Execution commands never enter the Account busy or error scope", () => {

@@ -16,9 +16,6 @@ const vite = await createServer({
 const { SkillsPage, filterSkills } = await vite.ssrLoadModule(
   "/src/features/skills/SkillsPage.tsx",
 );
-const { statusVisibleInCommandBar } = await vite.ssrLoadModule(
-  "/src/stores/feedback-state.ts",
-);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -183,6 +180,34 @@ function render(props = {}) {
   );
 }
 
+test("skill columns follow the inner catalog width independently of the header", async () => {
+  const markup = render();
+  assert.match(
+    markup,
+    /<section class="skill-group[^"]*"[^>]*>[\s\S]*?<ul class="skill-list"/,
+  );
+  const css = await readFile(
+    join(process.cwd(), "frontend/src/index.css"),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.skills-page \.skill-group\s*\{[^}]*container:\s*skill-catalog \/ inline-size/,
+  );
+  assert.match(
+    css,
+    /\.skills-page \.skill-list\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/,
+  );
+  assert.match(
+    css,
+    /@container skill-catalog \(min-width: 620px\)\s*\{\s*\.skills-page \.skill-list\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/,
+  );
+  assert.match(
+    css,
+    /@container skills-center \(max-width: 759px\)\s*\{\s*\.skills-page \.skills-page-inner/,
+  );
+});
+
 test("Skills center renders a compact local management surface", () => {
   const markup = render();
   assert.match(markup, /<h1[^>]*tabindex="-1"[^>]*>Skills<\/h1>/);
@@ -285,6 +310,23 @@ test("Skills center distinguishes unavailable, empty, and filtered states", () =
     }),
     /Skill management is unavailable/,
   );
+  // Files that could not be read, or a damaged one that could not be set
+  // aside: only the next start reads them again.
+  for (const health of ["read_failed", "corrupt"]) {
+    assert.match(
+      render({
+        management: { ...readyManagement, availability: health, assets: [] },
+      }),
+      /Your saved skill installation records cannot be read right now/,
+    );
+    assert.match(
+      render({
+        management: { ...readyManagement, enablementAvailability: health },
+        catalog: { revision: "1", availability: "unavailable", issues: [] },
+      }),
+      /Your saved skill switches cannot be read right now/,
+    );
+  }
   assert.match(
     render({
       management: {
@@ -344,23 +386,4 @@ test("Skills route uses canonical management and enablement commands", async () 
   );
   assert.match(page, /<Switch\.Root/);
   assert.match(page, /expectedSelectionRevision/);
-});
-
-test("Skills and Task issues stay in their business contexts", () => {
-  assert.equal(
-    statusVisibleInCommandBar({
-      id: "skills.catalog_refresh_failed",
-      tone: "attention",
-      audience: { scope: "skills" },
-    }),
-    false,
-  );
-  assert.equal(
-    statusVisibleInCommandBar({
-      id: "run.failed",
-      tone: "attention",
-      audience: { scope: "task", taskId: "9" },
-    }),
-    false,
-  );
 });

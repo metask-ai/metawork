@@ -22,7 +22,7 @@ import type {
   AutomaticWorkspaceRootMutationOutcome,
 } from "./AutomaticWorkspaceRootSetting.tsx";
 
-/** The Host requests this feature sends (D13): `metawork.workspaces`. */
+/** The Host requests this feature sends: `metawork.workspaces`. */
 type WorkspaceHost = Pick<BridgeClient, "workspaces">;
 
 function errorText(error: unknown) {
@@ -41,10 +41,10 @@ export type WorkspaceChoiceFeedback = NonNullable<
 export type WorkspaceChoices = {
   /**
    * Asks the Host for a directory in its native dialog. Answers the choice
-   * once the committed view it made is read, and a view that cannot be read
-   * fails it; answers null when there is no choice to apply: it failed,
-   * another choice or Add project was in flight, the session was
-   * unavailable, or the answer came in a newer generation.
+   * once the committed view it made was read, or could not be; answers null
+   * when there is no choice to apply: it failed, another choice or Add
+   * project was in flight, the session was unavailable, or the answer came
+   * in a newer generation.
    */
   choose(feedback: WorkspaceChoiceFeedback): Promise<WorkspaceChoice | null>;
   /** Asks the Host for a directory in its native dialog, as a project. */
@@ -53,8 +53,8 @@ export type WorkspaceChoices = {
 
 /**
  * The commands that ask the person for a directory: a choice for a new
- * task's draft, and Add project. Each holds `workspace.choose` (plan §6,
- * D4) from its Host command to the end of the committed view it waits
+ * task's draft, and Add project. Each holds `workspace.choose`
+ * from its Host command to the end of the committed view it waits
  * for, one at a time; other features observe the key. A new generation
  * ends what an older one held, and an answer it brings back is dropped.
  */
@@ -64,9 +64,9 @@ export function useWorkspaceChoices(): WorkspaceChoices {
   // The person's choice, under the key, through the view it waits for.
   const choice = useHostCommand({ exclusive: true });
   // Its Host command: an answer of an older generation ends the choice
-  // there, before any view is read for it. Neither `refresh` option fits
-  // the orders below: a choice fails when its view cannot be read, and Add
-  // project shows its result before it reads the view, under the key.
+  // there, before any view is read for it. The `refresh` option does not
+  // fit Add project, which shows its result before it reads the view, under
+  // the key.
   const host = useHostCommand<WorkspaceChoice>();
   return {
     async choose(feedback) {
@@ -75,7 +75,10 @@ export function useWorkspaceChoices(): WorkspaceChoices {
           const result = await settledValue(
             host.run(() => client.workspaces.choose()),
           );
-          await refresh();
+          // Committed already: a failed read of the view is the
+          // connection's to report. The draft takes no message in a
+          // directory until a view shows it.
+          await refresh().catch(() => undefined);
           return result;
         },
         { key: "workspace.choose", feedback },
@@ -134,15 +137,18 @@ export function useProjectCommands(): ProjectCommands {
   // explained from the view read after it.
   const pin = useHostCommand({ refreshOnError: true });
   const open = useHostCommand<WorkspaceOpenResult>();
-  const removal = useHostCommand();
+  // The view is read after any answer, before the menu learns it; one that
+  // cannot be read is the connection's to report, never the removal's.
+  const removal = useHostCommand<{ accepted: boolean }>({
+    refresh: true,
+    refreshOnError: true,
+  });
   return {
     async setPinned(workspace, pinned) {
       const audience = {
         scope: "workspace" as const,
         workspaceId: workspace.id,
       };
-      // Settled without a security epoch on main, the pin's feedback never
-      // kept a diagnostic; it carries none.
       const outcome = await pin.run(
         () =>
           client.workspaces.setProjectPinned(
@@ -158,7 +164,9 @@ export function useProjectCommands(): ProjectCommands {
               if (result.kind === "settled")
                 return result.value.reason === null
                   ? null
-                  : attentionStatus("workspace.pin_failed", audience);
+                  : attentionStatus("workspace.pin_failed", audience, {
+                      diagnostic: result.value.reason,
+                    });
               const timedOut =
                 result.error instanceof BridgeCommandTimeoutError;
               const confirmed =
@@ -174,6 +182,7 @@ export function useProjectCommands(): ProjectCommands {
                       ? "workspace.pin_not_confirmed"
                       : "workspace.pin_failed",
                     audience,
+                    { diagnostic: errorText(result.error) },
                   );
             },
           },
@@ -186,14 +195,12 @@ export function useProjectCommands(): ProjectCommands {
         open.run(() => client.workspaces.open(workspace.id, workspace.epoch)),
       ),
     async remove(workspace) {
-      const outcome = await removal.run(() =>
-        client.workspaces.removeProject(workspace.id, workspace.epoch),
+      const result = await settledValue(
+        removal.run(() =>
+          client.workspaces.removeProject(workspace.id, workspace.epoch),
+        ),
       );
-      // The view is read after any answer, before the menu learns it; a
-      // view that cannot be read fails the removal.
-      if (outcome.kind === "settled" || outcome.kind === "failed")
-        await refresh();
-      return (await settledValue(Promise.resolve(outcome))).accepted;
+      return result.accepted;
     },
   };
 }

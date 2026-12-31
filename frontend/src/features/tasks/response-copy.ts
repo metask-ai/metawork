@@ -32,6 +32,9 @@ export function runInputClipboardText(input: RunInputView): string {
       return [`/${input.skill.invocationName}`, input.text]
         .filter(Boolean)
         .join(" ");
+    case "retry":
+    case "goal":
+      return "";
   }
 }
 

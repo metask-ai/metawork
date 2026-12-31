@@ -33,7 +33,7 @@ export type FeedbackReport = {
   crash?: boolean;
   /**
    * Sent by MetaWork on its own under the automatic reporting setting: the
-   * Host adds no account and no logs, and it carries nothing the user wrote.
+   * Host adds no logs, and it carries nothing the user wrote.
    */
   automatic?: true;
   /** The Task, and Run, the user reported from. */
@@ -115,12 +115,13 @@ export function newFeedbackKey() {
 
 /**
  * What the user asked to report. `sessions` are the Tasks whose conversation
- * the user may attach, none of them chosen to begin with; `taskId` and
- * `runId` name what the user reported from.
+ * the user may attach. `taskId` and `runId` name what the user reported from.
  */
 export type FeedbackRequest = {
   kind: FeedbackKind;
   diagnostics?: FeedbackDiagnostics;
+  /** Localized context for the dialog only. */
+  errorSummary?: string;
   model?: string;
   sessions?: string[];
   taskId?: string;

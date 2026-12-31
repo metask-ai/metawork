@@ -2,6 +2,7 @@
 //! are borrowed only for bounded synchronous resolution.
 
 const std = @import("std");
+const config_file = @import("config_file");
 
 pub const credential_slot_prefix = "custom-provider-";
 pub const credential_slot_bytes = credential_slot_prefix.len + 32;
@@ -18,6 +19,23 @@ pub const OwnedCatalogCompletion = struct {
         self.* = undefined;
     }
 };
+
+/// The files Application hands Models, each an error where the file cannot
+/// be used in this launch.
+pub const Files = struct {
+    custom_models: anyerror!config_file.File,
+    reasoning_efforts: anyerror!config_file.File,
+};
+
+pub const testing = if (@import("builtin").is_test) struct {
+    /// The Models files of a test in the directory at `directory`, borrowed.
+    pub fn files(directory: []const u8) Files {
+        return .{
+            .custom_models = config_file.testing.file(.custom_models, directory),
+            .reasoning_efforts = config_file.testing.file(.reasoning_efforts, directory),
+        };
+    }
+} else struct {};
 
 pub const CredentialVault = struct {
     context: *anyopaque,

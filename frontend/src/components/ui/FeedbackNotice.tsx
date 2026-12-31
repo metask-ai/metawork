@@ -12,6 +12,7 @@ export function FeedbackNotice({
   onDismiss,
   actions,
   pending = false,
+  tone = "attention",
 }: {
   title: string;
   message?: string;
@@ -21,17 +22,21 @@ export function FeedbackNotice({
   onDismiss?: () => void;
   actions?: ReactNode;
   pending?: boolean;
+  /** `notice`: said for the user to know, with nothing to put right. */
+  tone?: "attention" | "notice";
 }) {
   const detailsId = useId();
   const [expanded, setExpanded] = useState(false);
+  const neutral = pending || tone === "notice";
   return (
     <section
       className="feedback-notice"
       aria-label={title}
       data-pending={pending}
+      data-tone={tone}
     >
       <div className="feedback-notice-heading">
-        <Icon name={pending ? "info" : "warning"} />
+        <Icon name={neutral ? "info" : "warning"} />
         <strong>{title}</strong>
         {onDismiss && (
           <Button

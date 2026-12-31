@@ -13,6 +13,8 @@ const gemini = @import("completion/gemini_codec.zig");
 const anthropic = @import("completion/anthropic_codec.zig");
 const model_binding = @import("agent_model_binding");
 
+/// One auxiliary call on top of Completion; see that file.
+pub const auxiliary = @import("completion/auxiliary.zig");
 pub const Protocol = @import("agent_protocol").Protocol;
 pub const Transport = transport.Transport;
 pub const HttpRequest = transport.HttpRequest;
@@ -527,6 +529,7 @@ test "Completion clears its owned credential copy" {
 test "Completion public surface is fully analyzed" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Completion);
+    std.testing.refAllDecls(auxiliary);
 }
 
 test "image requests encode the ordered parts in all four provider dialects" {

@@ -15,6 +15,7 @@ const execution_host = @import("app_execution_host");
 const process_spawn = @import("app_process_spawn");
 const execution_mode = @import("app_execution_mode");
 const execution_client = @import("app_execution_client");
+const commit_headroom = @import("metawork_commit_headroom");
 const agent_link = @import("metawork_agent_link");
 const lifecycle = @import("lifecycle_fixture");
 const fault = @import("app_fault");
@@ -451,6 +452,13 @@ test "a child that stops reading with its pipe full is ended within the grace, a
     // grace period started only after joining the writer would never end.
     // Bounded from outside, so a regression fails here instead of hanging
     // the test process: past the bound the test ends the child itself.
+    //
+    // No upper bound on the time the stop takes beyond that: what follows
+    // the grace -- the system ending the child, the pipe closing under the
+    // writer, the joins -- is the machine's, and a runner stalled for a few
+    // seconds made a margin of 3 s over the grace fail with nothing wrong.
+    // That the grace ran from the start of the stop shows instead as the
+    // child ended by the stop's own deadline, no sooner than the grace.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var host: execution_host.Host = undefined;
@@ -481,13 +489,15 @@ test "a child that stops reading with its pipe full is ended within the grace, a
     var stop: Stop = .{};
     const started = std.Io.Timestamp.now(io, .awake);
     const thread = try std.Thread.spawn(.{}, Stop.run, .{ &stop, &host });
-    const returned = execution_host.setWithin(io, &stop.done, execution_host.stop_grace_ms + 10_000);
+    const returned = execution_host.setWithin(io, &stop.done, execution_host.stop_grace_ms + wait_limit_ms);
     if (!returned) _ = host.terminate();
     thread.join();
     const elapsed_ms = started.durationTo(.now(io, .awake)).toMilliseconds();
+    if (!returned) std.debug.print("the stop had not returned {d} ms after it began\n", .{elapsed_ms});
     try std.testing.expect(returned);
     try std.testing.expectEqual(execution_host.Stopped.killed, stop.result);
-    try std.testing.expect(elapsed_ms < @as(i64, @intCast(execution_host.stop_grace_ms + 3_000)));
+    try std.testing.expect(host.terminatedByUs());
+    try std.testing.expect(elapsed_ms >= @as(i64, @intCast(execution_host.stop_grace_ms)));
 }
 
 test "a child that leaves by itself is reported as exited even when the deadline passes after it is collected" {
@@ -737,7 +747,10 @@ const product_limits: product_control.Limits = .{
 fn turn(control: *product_control.Runtime, owner: *execution_client.Owner) !void {
     try control.drainAgentEvents();
     if (owner.takeLoss()) |range| {
-        control.abandonSessionsInRouteRange(range.first, range.end);
+        control.abandonSessionsInRouteRange(range.first, range.end, switch (range.cause) {
+            .resource_exhaustion => .resource_exhaustion,
+            .unexpected => .unexpected,
+        });
         control.expireMcpCatalog();
         control.expireSkillCatalogs();
     }
@@ -875,6 +888,62 @@ test "Product with an empty local queue waits for execution to forward preceding
     try std.testing.expectEqual(blocked.preceding_event_sequence, forwarded.preceding_event_sequence);
     try control.drainAgentEvents();
     try std.testing.expectEqual(forwarded.request_id, task.runtime.pending_ui_request_id);
+}
+
+test "an inserted message ends requests waiting in the execution process, the one it finds and the next" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "Request permission twice" });
+    const task = control.testTask(task_id).?;
+    const session = task.runtime.attached().?.binding.owner.?.session;
+    _ = try waitApproval(&wake, session, 1, true);
+    try control.drainAgentEvents();
+    _ = try control.sendInput("insert", task_id, .{ .text = "never mind, leave it" });
+    try std.testing.expect(control.insertTaskInput(task_id, "insert") == .accepted);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    _ = try waitApproval(&wake, session, 2, true);
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+    for (task.durable.ui_history[0..2]) |record| try std.testing.expectEqual(.skipped_for_input, record.?.state);
+    try std.testing.expect(session.pendingUiObservation() == null);
+}
+
+test "a stop ends a batch in the execution process, whether the next request comes after it or already waits" {
+    for ([_]bool{ false, true }) |waits| {
+        const fixture = try fixturePath();
+        defer allocator.free(fixture);
+        var wake: Wake = .{};
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, null);
+        defer owner.deinit();
+        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+        defer control.deinit();
+        try lifecycle.installProductControlExecution(&control);
+        var input = lifecycle.productControlTaskInput();
+        input.approval_mode = .manual;
+        const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        const run_id = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "Request permission twice" });
+        const session = control.testTask(task_id).?.runtime.attached().?.binding.owner.?.session;
+        _ = try waitApproval(&wake, session, 1, true);
+        try control.drainAgentEvents();
+        if (waits) {
+            // Only the execution process knows of the second request yet.
+            try control.respondUi(task_id, run_id, 1, .{ .permission = .deny_once });
+            _ = try waitApproval(&wake, session, 2, true);
+        }
+        try control.cancel(task_id, run_id);
+        try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"cancelled\"");
+    }
 }
 
 test "a live approval update crosses the execution link with Run identity and returns terminal verification" {
@@ -1051,17 +1120,16 @@ test "a Skill selected with attachments crosses into the execution process as th
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
-    var skill_enablement_store = try lifecycle.product_skill.enablement.FileStore.init(io, root);
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: lifecycle.product_skill.enablement.FileStore = .{ .file = lifecycle.config_file.testing.file(.skill_enablement, root) };
     var attachment_store = try product_control.AttachmentFileStore.init(io, allocator, root);
     defer attachment_store.deinit();
     {
-        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, .{
-            .directories = .{ .canonical_user_home = root },
-            .skill_enablement = .{ .file_store = &skill_enablement_store },
-            .attachment_store = &attachment_store,
-            .attachment_images = .{ .decode_fn = lifecycle.decodeTestAttachmentImage },
-        });
+        var configuration = lifecycle.productControlConfiguration();
+        configuration.directories.canonical_user_home = root;
+        configuration.skill_enablement = .{ .file_store = &skill_enablement_store };
+        configuration.attachment_store = &attachment_store;
+        configuration.attachment_images = .{ .decode_fn = lifecycle.decodeTestAttachmentImage };
+        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
         defer control.deinit();
         try lifecycle.installProductControlExecution(&control);
         const workspace_id = try control.openWorkspace(lifecycle.productControlTaskInput());
@@ -1106,6 +1174,10 @@ fn expectLoss(capture: *EventRecorder, level: log.Level, reason: []const u8, dea
         lived_ms: i64,
         reason: []const u8,
         silent_ms: ?i64,
+        self_reported: bool,
+        commit_available_mib: ?u64,
+        commit_limit_mib: ?u64,
+        cause: ?[]const u8,
         origin: ?log.Origin,
     };
     const parsed = try std.json.parseFromSlice(Fields, allocator, observation.fields.json(), .{});
@@ -1115,8 +1187,15 @@ fn expectLoss(capture: *EventRecorder, level: log.Level, reason: []const u8, dea
     try std.testing.expect(fields.pid > 0 and fields.lived_ms >= 0);
     try std.testing.expectEqualStrings(reason, fields.reason);
     try std.testing.expectEqual(if (level == .info) null else @as(?log.Origin, .unknown), fields.origin);
+    // None of these processes ran out of memory. An orderly stop is not
+    // judged, and reads nothing.
+    try std.testing.expect(!fields.self_reported);
+    if (level == .info) {
+        try std.testing.expect(fields.cause == null and fields.commit_limit_mib == null);
+    } else try std.testing.expectEqualStrings("unexpected", fields.cause.?);
     if (deadline_ms) |ms| {
-        try std.testing.expect((fields.silent_ms orelse return error.MissingSilentDuration) > ms);
+        const silent_ms = fields.silent_ms orelse return error.MissingSilentDuration;
+        try std.testing.expect(silent_ms > ms and silent_ms < 2 * ms);
     } else try std.testing.expectEqual(null, fields.silent_ms);
 }
 
@@ -1174,6 +1253,11 @@ test "a process killed under a running Task leaves Product up and the cut Run in
         try std.testing.expect(cut.event_projection_failure != null);
         try std.testing.expect(cut.coverage == .excluded);
         try std.testing.expect(owner.currentProcess() == null);
+        // The Agent had begun the Run when its process went: Core had the
+        // input, so the turn is offered to continue with MetaWork's account
+        // of it (#701), whatever the lost process's terminal could report.
+        try std.testing.expectEqual(task_state.CoreHandoff.handed, cut.core_handoff.load(.acquire));
+        try waitSnapshot(&control, &owner, "\"recovery\":{\"action\":\"continue\",\"blocker\":null}");
 
         try expectLoss(&losses, .@"error", "link_closed", null);
 
@@ -1294,9 +1378,8 @@ test "a Task idle when its process dies is given up, and its next message starts
     }
     const script = try std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_LOG_SCAN");
     defer allocator.free(script);
-    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
     const scan = try std.process.run(allocator, io, .{
-        .argv = &.{ "node", script, directory, logging.systemLanguage(&language_buffer).bytes() },
+        .argv = &.{ "node", script, directory },
         .timeout = .{ .deadline = logging.deadline(io, 30_000) },
     });
     defer allocator.free(scan.stdout);
@@ -1534,13 +1617,32 @@ test "a responsive execution process survives a two-hour jump before its next he
 }
 
 test "a process that stops answering is given up within the deadline, and a call waiting on it returns" {
+    // The heartbeat's clock moves only as this test says, so a slow machine
+    // costs the process nothing while it starts and while it answers. The
+    // same deadline bounds the exchange of identity, on the awake clock, so
+    // it is not a short one.
+    const deadline_ms = test_handshake_deadline_ms;
+    const Clock = struct {
+        var now_ms: std.atomic.Value(i64) = .init(0);
+        /// The calls in flight to the suspended process. While there is one,
+        /// a second goes by with every reading.
+        var waiting: std.atomic.Value(?*const std.atomic.Value(u32)) = .init(null);
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .boot) return io.vtable.now(context, clock);
+            const calls = if (waiting.load(.acquire)) |count| count.load(.acquire) else 0;
+            const value = if (calls == 0) now_ms.load(.acquire) else now_ms.fetchAdd(1_000, .acq_rel) + 1_000;
+            return .{ .nanoseconds = @as(i96, value) * std.time.ns_per_ms };
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     var losses: EventRecorder = .{ .event = .@"execution.lost" };
-    const deadline_ms: u64 = 300;
-    try owner.init(io, allocator, .{
+    try owner.init(.{ .userdata = io.userdata, .vtable = &vtable }, allocator, .{
         .identity = matching_identity,
         .message_limits = fixture_message_limits,
         .queue_limits = .{},
@@ -1557,25 +1659,36 @@ test "a process that stops answering is given up within the deadline, and a call
         const task_id = try createRunningTask(&control, "Say something short");
         try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
         const first = owner.currentProcess() orelse return error.NoProcess;
+        const generation = running: {
+            owner.mutex.lockUncancelable(owner.io);
+            defer owner.mutex.unlock(owner.io);
+            break :running owner.current orelse return error.NoProcess;
+        };
 
         // Answers for as long as it answers pings: well past the deadline,
         // the process is still the same one.
-        try std.Io.sleep(io, .fromMilliseconds(@intCast(deadline_ms * 3)), .awake);
+        for (0..6) |_| {
+            const asked_ms = Clock.now_ms.fetchAdd(deadline_ms / 2, .acq_rel) + deadline_ms / 2;
+            var waited: u64 = 0;
+            // Idle too, so that the call below is the only one in flight.
+            while (generation.answered_ms.load(.acquire) < asked_ms or generation.in_flight.load(.acquire) != 0) : (waited += wait_tick_ms) {
+                try std.testing.expectEqual(@as(?u32, first), owner.currentProcess());
+                if (waited >= wait_limit_ms) return error.PingNeverAnswered;
+                try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+            }
+        }
         try std.testing.expectEqual(first, owner.currentProcess().?);
         try std.testing.expect(owner.takeLoss() == null);
 
         try suspendProcess(execution_client.TestSupport.currentChild(&owner) orelse return error.NoProcess);
+        Clock.waiting.store(&generation.in_flight, .release);
         // A call on the UI's own thread, as Product's projection makes on every
         // Task read. With the process stopped, nothing but the liveness check
         // can end this wait.
-        const started = std.Io.Timestamp.now(io, .awake);
         const admission = owner.runtimePort().restoreAdmission(null);
-        const waited_ms = started.durationTo(.now(io, .awake)).toMilliseconds();
-        // The lost answer: the process holds nothing any more.
+        // The lost answer: the process holds nothing any more. The loss below
+        // says the call did wait: the deadline passes only while it does.
         try std.testing.expectEqual(agent.RuntimePort.RestoreAdmission.available, admission);
-        // It did wait: nothing answered it but the end of the process.
-        try std.testing.expect(waited_ms >= @as(i64, @intCast(deadline_ms / 2)));
-        try std.testing.expect(waited_ms < 10_000);
 
         // Given up exactly as a crash is: the process is ended, and its Task
         // detached for the next message to restore.
@@ -1804,7 +1917,7 @@ const DyingStarts = struct {
     fn quickLosses(self: DyingStarts) u32 {
         self.owner.mutex.lockUncancelable(io);
         defer self.owner.mutex.unlock(io);
-        return self.owner.quick_losses;
+        return self.owner.policy.quick_losses;
     }
 };
 
@@ -1817,6 +1930,20 @@ fn expectStartHeld(holds: *EventRecorder, count: usize, quick_losses: i64, hold_
     try std.testing.expectEqualStrings("unknown", row.value.object.get("origin").?.string);
     try std.testing.expectEqual(quick_losses, row.value.object.get("quick_losses").?.integer);
     try std.testing.expectEqual(hold_ms, row.value.object.get("hold_ms").?.integer);
+}
+
+/// Forwards each record to every recorder, each of which keeps its own event.
+const Recorders = struct {
+    each: []const *EventRecorder,
+
+    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+        const self: *Recorders = @ptrCast(@alignCast(context));
+        for (self.each) |recorder| EventRecorder.collect(recorder, level, event, fields);
+    }
+};
+
+fn recordedFields(record: EventRecorder.Observation) !std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
 }
 
 test "a process that dies on every start is not started again on every ask" {
@@ -1832,7 +1959,9 @@ test "a process that dies on every start is not started again on every ask" {
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--no-runtime" }, fixture_message_limits, null);
     var holds: EventRecorder = .{ .event = .@"execution.start_held" };
-    owner.options.log_sink = log.testing.sink(&holds, EventRecorder.collect);
+    var pauses: EventRecorder = .{ .event = .@"execution.starts_paused" };
+    var recorders: Recorders = .{ .each = &.{ &holds, &pauses } };
+    owner.options.log_sink = log.testing.sink(&recorders, Recorders.collect);
     owner.options.restart_clock = clock.restartClock();
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -1848,22 +1977,707 @@ test "a process that dies on every start is not started again on every ask" {
         try std.testing.expectEqual(@as(u32, @intCast(start)), owner.started);
     }
     try expectStartHeld(&holds, 1, 3, 2_000);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .held, .restart_available = true, .last_loss = .unexpected }, owner.status());
     // Held, no ask starts one until the hold is over, however many come.
     try starts.askHeld(100);
     clock.advance(1_999);
     try starts.askHeld(1);
-    // Over: one start, one more quick death, and a hold twice as long.
+    // Over: one start, one more quick death, and a hold twice as long. That
+    // is the fourth loss within a minute, which also pauses starts.
     clock.advance(1);
     try starts.askAndLose();
     try std.testing.expectEqual(@as(u32, 4), owner.started);
     try expectStartHeld(&holds, 2, 4, 4_000);
+    const paused = pauses.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), paused.count);
+    try std.testing.expectEqual(.@"error", paused.level);
+    {
+        const row = try recordedFields(paused);
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 4), row.value.object.get("losses").?.integer);
+        try std.testing.expectEqual(@as(i64, 60_000), row.value.object.get("window_ms").?.integer);
+    }
+    // Paused, no ask starts one, however long after the hold.
+    clock.advance(3_600_000);
     try starts.askHeld(100);
-    clock.advance(3_999);
-    try starts.askHeld(1);
-    clock.advance(1);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .paused, .restart_available = true, .last_loss = .unexpected }, owner.status());
+
+    // Asked for in so many words, every count starts over. That starts
+    // nothing by itself; the next ask does, and its death is the first quick
+    // loss, not the fifth.
+    try std.testing.expectEqual(execution_client.Owner.RestartOutcome.resumed, owner.restart());
+    try std.testing.expectEqual(@as(u32, 4), owner.started);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = .unexpected }, owner.status());
+    try std.testing.expectEqual(execution_client.Owner.RestartOutcome.not_held, owner.restart());
     try starts.askAndLose();
     try std.testing.expectEqual(@as(u32, 5), owner.started);
-    try expectStartHeld(&holds, 3, 5, 8_000);
+    try std.testing.expectEqual(@as(u32, 1), starts.quickLosses());
+    try starts.askAndLose();
+    try std.testing.expectEqual(@as(u32, 6), owner.started);
+    try std.testing.expectEqual(@as(usize, 2), holds.snapshot().count);
+    try std.testing.expectEqual(@as(usize, 1), pauses.snapshot().count);
+}
+
+/// The machine's headroom as a test sets it, out of a fixed limit.
+const FakeMachine = struct {
+    available_bytes: std.atomic.Value(u64) = .init(0),
+    const limit_bytes: u64 = 64 << 30;
+    /// 0.15% of the limit: the machine of #51537 when it failed.
+    const exhausted: u64 = limit_bytes / 1000 * 15 / 10;
+    /// 20%: ordinary use.
+    const ordinary: u64 = limit_bytes / 5;
+
+    fn read(context: ?*anyopaque) ?commit_headroom.Counters {
+        const self: *FakeMachine = @ptrCast(@alignCast(context.?));
+        return .{ .limit_pages = limit_bytes, .total_pages = limit_bytes - self.available_bytes.load(.acquire), .page_bytes = 1 };
+    }
+
+    fn source(self: *FakeMachine) commit_headroom.Source {
+        return .{ .context = self, .read_fn = read };
+    }
+};
+
+fn waitForLoss(owner: *execution_client.Owner) !execution_client.RouteRange {
+    var waited: u64 = 0;
+    while (true) : (waited += wait_tick_ms) {
+        if (owner.takeLoss()) |range| {
+            owner.sweep();
+            return range;
+        }
+        if (waited >= wait_limit_ms) return error.LossNeverReported;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+}
+
+test "a process out of memory says so, and the next start waits until the machine has room" {
+    // The fixture's server refuses every allocation once a Session has
+    // opened, so registering the Session is what fails, as an allocation on
+    // the link did in #51537. Its report has to leave without memory.
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var clock: ManualClock = .{};
+    var machine: FakeMachine = .{};
+    machine.available_bytes.store(FakeMachine.exhausted, .release);
+    var reports: EventRecorder = .{ .event = .@"execution.resource_failure_reported" };
+    var losses: EventRecorder = .{ .event = .@"execution.lost" };
+    var reaps: EventRecorder = .{ .event = .@"execution.reaped" };
+    var deferrals: EventRecorder = .{ .event = .@"execution.start_deferred" };
+    var resumptions: EventRecorder = .{ .event = .@"execution.start_resumed" };
+    var recorders: Recorders = .{ .each = &.{ &reports, &losses, &reaps, &deferrals, &resumptions } };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--refuse-memory-after-open" }, fixture_message_limits, null);
+    owner.options.log_sink = log.testing.sink(&recorders, Recorders.collect);
+    owner.options.restart_clock = clock.restartClock();
+    owner.options.headroom = machine.source();
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const port = owner.runtimePort();
+
+    if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    const range = try waitForLoss(&owner);
+    try std.testing.expectEqual(.resource_exhaustion, range.cause);
+    // The cause is for the Sessions of the process it names, and no other.
+    try std.testing.expectEqual(@as(u32, 1), range.processes().first);
+    try std.testing.expectEqual(@as(u32, 1), range.processes().last);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .deferred, .restart_available = true, .last_loss = .resource_exhaustion }, owner.status());
+
+    // Each fact on its own. The process's report, with the machine as it
+    // read it: a real reading on Windows, none elsewhere.
+    const report = reports.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), report.count);
+    {
+        const row = try recordedFields(report);
+        defer row.deinit();
+        const fields = row.value.object;
+        try std.testing.expectEqual(@as(i64, 1), fields.get("process_number").?.integer);
+        switch (builtin.os.tag) {
+            .windows => try std.testing.expect(fields.get("commit_limit_mib").?.integer > 0),
+            else => try std.testing.expect(fields.get("commit_limit_mib").? == .null),
+        }
+    }
+    // Why this half gave it up, its own reading, and the verdict.
+    const loss = losses.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), loss.count);
+    try std.testing.expectEqual(.@"error", loss.level);
+    {
+        const row = try recordedFields(loss);
+        defer row.deinit();
+        const fields = row.value.object;
+        try std.testing.expectEqualStrings("link_closed", fields.get("reason").?.string);
+        try std.testing.expect(fields.get("self_reported").?.bool);
+        try std.testing.expectEqual(@as(i64, @intCast(FakeMachine.exhausted >> 20)), fields.get("commit_available_mib").?.integer);
+        try std.testing.expectEqualStrings("resource_exhaustion", fields.get("cause").?.string);
+        try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    }
+    // How it ended: by itself, for want of memory. Reaped once the sweep
+    // finds nothing left using it.
+    var waited: u64 = 0;
+    while (reaps.snapshot().count == 0) : (waited += wait_tick_ms) {
+        if (waited >= wait_limit_ms) return error.NeverReaped;
+        owner.sweep();
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    const reap = reaps.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), reap.count);
+    {
+        const row = try recordedFields(reap);
+        defer row.deinit();
+        const fields = row.value.object;
+        if (!fields.get("terminated_by_us").?.bool)
+            try std.testing.expectEqual(@as(i64, @intFromEnum(execution_mode.Exit.resource_unavailable)), fields.get("exit_status").?.integer);
+    }
+    try std.testing.expectEqual(@as(usize, 1), deferrals.snapshot().count);
+
+    // Deferred: every ask is answered at once, and none starts a process.
+    const started = owner.started;
+    for (0..50) |_| if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {};
+    try std.testing.expectEqual(started, owner.started);
+    try std.testing.expect(owner.takeLoss() == null);
+    try std.testing.expectEqual(@as(usize, 0), resumptions.snapshot().count);
+
+    // The machine has room again, and the next ask starts one. It runs out
+    // of memory too and says so, but this time the machine had room by
+    // every reading: that is not the machine's doing, and nothing waits.
+    machine.available_bytes.store(FakeMachine.ordinary, .release);
+    if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    try std.testing.expectEqual(started + 1, owner.started);
+    try std.testing.expectEqual(@as(usize, 1), resumptions.snapshot().count);
+    {
+        const row = try recordedFields(resumptions.snapshot());
+        defer row.deinit();
+        try std.testing.expectEqualStrings("recovered", row.value.object.get("reason").?.string);
+    }
+    const again = try waitForLoss(&owner);
+    try std.testing.expectEqual(.unexpected, again.cause);
+    try std.testing.expectEqual(@as(usize, 2), reports.snapshot().count);
+    try std.testing.expectEqual(@as(usize, 1), deferrals.snapshot().count);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = .unexpected }, owner.status());
+}
+
+test "status and a restart answer while a start is under way" {
+    // A start holds the spawn lock until its process has agreed on identity,
+    // and the main thread asks for both, so neither may wait for that lock.
+    // The gate holds a start there; were either to wait, the gate would give
+    // way at its own limit and the start would be seen to finish first.
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        open: std.Io.Event = .unset,
+
+        fn call(context: ?*anyopaque, _: *const std.atomic.Value(bool)) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.open.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(wait_limit_ms), .clock = .awake } }) catch {};
+        }
+    };
+    const Asking = struct {
+        fn run(owner: *execution_client.Owner, root: []const u8, done: *std.atomic.Value(bool)) void {
+            if (owner.runtimePort().createSessionRoute(plainSessionOptions(root))) |_| {} else |_| {}
+            done.store(true, .release);
+        }
+    };
+    var gate: Gate = .{};
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, allocator, .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ fixture, "--with-runtime", "--no-runtime" } },
+        .wake = wake.notifier(),
+        .after_start = .{ .context = &gate, .call_fn = Gate.call },
+    });
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    var done: std.atomic.Value(bool) = .init(false);
+    const asking = try std.Thread.spawn(.{}, Asking.run, .{ &owner, root, &done });
+    gate.entered.waitUncancelable(io);
+    const status = owner.status();
+    const restarted = owner.restart();
+    const answered_first = !done.load(.acquire);
+    gate.open.set(io);
+    asking.join();
+    try std.testing.expect(answered_first);
+    // The held process may already have been lost by then; one loss holds
+    // nothing back either way.
+    try std.testing.expectEqual(.available, status.availability);
+    try std.testing.expect(!status.restart_available);
+    try std.testing.expectEqual(execution_client.Owner.RestartOutcome.not_held, restarted);
+    _ = try waitForLoss(&owner);
+}
+
+/// What `shared_sessions.zig` hands the owner, without its disk.
+const SharedAnswer = struct {
+    asked: usize = 0,
+
+    fn settle(context: *anyopaque) ?execution_host.SharedSessions {
+        const self: *SharedAnswer = @ptrCast(@alignCast(context));
+        self.asked += 1;
+        return .{ .given = "/home/u (work)/.metask/sessions", .closed = &.{ "/home/u (work)/.metask/sessions/**", "/moved/sessions/**" } };
+    }
+};
+
+/// What a process said of why it went can be read after its loss is counted: a
+/// request that finds it gone counts the loss too.
+fn waitForRefusal(refusals: *EventRecorder, count: usize) !void {
+    var waited: u64 = 0;
+    while (refusals.snapshot().count < count) : (waited += wait_tick_ms) {
+        if (waited >= wait_limit_ms) return error.RefusalNeverRead;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+}
+
+test "a process that will not run with the shared sessions it was given says why and is not started again on its own" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    for ([_][]const []const u8{
+        // As the window passes them: it runs.
+        &.{ fixture, "--with-runtime" },
+        // One pattern more than belongs to them: it does not.
+        &.{ fixture, "--with-runtime", "--sessions-closed=/another/**" },
+    }, [_]bool{ true, false }) |argv, runs| {
+        var wake: Wake = .{};
+        var clock: ManualClock = .{};
+        var answer: SharedAnswer = .{};
+        var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, argv, fixture_message_limits, null);
+        owner.options.shared_sessions = .{ .context = &answer, .settle_fn = SharedAnswer.settle };
+        owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+        owner.options.restart_clock = clock.restartClock();
+        defer owner.deinit();
+        const port = owner.runtimePort();
+        if (runs) {
+            const route = try port.createSessionRoute(plainSessionOptions(root));
+            try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+            try port.releaseClosedSession(route.session);
+            try std.testing.expectEqual(@as(usize, 0), refusals.snapshot().count);
+            continue;
+        }
+        const starts: DyingStarts = .{ .owner = &owner, .root = root };
+        const refused: execution_client.Owner.Status = .{ .availability = .paused, .restart_available = true, .last_loss = .unexpected, .refusal = .shared_sessions_arguments };
+        try starts.askAndLose();
+        try waitForRefusal(&refusals, 1);
+        try std.testing.expectEqual(@as(u32, 1), owner.started);
+        try std.testing.expectEqual(refused, owner.status());
+        const observed = refusals.snapshot();
+        try std.testing.expectEqual(@as(usize, 1), observed.count);
+        try std.testing.expectEqual(log.Level.@"error", observed.level);
+        try std.testing.expect(std.mem.indexOf(u8, observed.fields.json(), "\"reason\":\"shared_sessions_arguments\"") != null);
+        // However often and however much later something asks.
+        clock.advance(24 * 60 * 60 * 1_000);
+        try starts.askHeld(20);
+        try std.testing.expectEqual(@as(u32, 1), owner.started);
+        // Someone asking for it gets one more, given the same, and no other.
+        try std.testing.expectEqual(execution_client.Owner.RestartOutcome.resumed, owner.restart());
+        try std.testing.expect(owner.status().refusal == null);
+        try starts.askAndLose();
+        try waitForRefusal(&refusals, 2);
+        try std.testing.expectEqual(@as(u32, 2), owner.started);
+        try std.testing.expectEqual(refused, owner.status());
+        try std.testing.expectEqual(@as(usize, 2), answer.asked);
+    }
+}
+
+/// A process that refuses to start has gone, and nothing can be written to it,
+/// before the window reads a word of it.
+const GoneUnread = struct {
+    /// How long the reader has not begun by then. Null: until `read`.
+    late_ms: ?i64,
+    read: std.Io.Event = .unset,
+    /// It never came to that.
+    still_writable: std.atomic.Value(bool) = .init(false),
+    /// When it had, which is when the request goes on.
+    since: ?std.Io.Timestamp = null,
+
+    fn started(context: ?*anyopaque, lost: *const std.atomic.Value(bool)) void {
+        const self: *GoneUnread = @ptrCast(@alignCast(context.?));
+        self.untilUnwritable(lost);
+        self.since = .now(io, .awake);
+    }
+
+    fn untilUnwritable(self: *GoneUnread, lost: *const std.atomic.Value(bool)) void {
+        execution_client.TestSupport.untilUnwritable(lost, wait_limit_ms) catch self.still_writable.store(true, .release);
+    }
+
+    fn reading(context: ?*anyopaque, lost: *const std.atomic.Value(bool)) void {
+        const self: *GoneUnread = @ptrCast(@alignCast(context.?));
+        // Only once the request is there to find it gone.
+        self.untilUnwritable(lost);
+        if (self.late_ms) |ms|
+            std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {}
+        else
+            self.read.waitUncancelable(io);
+    }
+};
+
+test "a request that finds a process gone lets it be read why it went, and does not wait for one that cannot be read" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    // Long enough for the one to be read on any machine, and to be seen of the other.
+    for ([_]?i64{ 100, null }, [_]u64{ wait_limit_ms, 300 }) |late_ms, last_words_ms| {
+        errdefer std.debug.print("read after {?d} ms\n", .{late_ms});
+        var wake: Wake = .{};
+        var answer: SharedAnswer = .{};
+        var gone: GoneUnread = .{ .late_ms = late_ms };
+        var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--sessions-closed=/another/**" }, fixture_message_limits, null);
+        owner.options.shared_sessions = .{ .context = &answer, .settle_fn = SharedAnswer.settle };
+        owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+        owner.options.last_words_ms = last_words_ms;
+        owner.options.after_start = .{ .context = &gone, .call_fn = GoneUnread.started };
+        owner.options.before_reading = .{ .context = &gone, .call_fn = GoneUnread.reading };
+        defer owner.deinit();
+        defer gone.read.set(io);
+        if (owner.runtimePort().createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+        const waited_ms = gone.since.?.durationTo(.now(io, .awake)).toMilliseconds();
+        const status = owner.status();
+        try std.testing.expect(!gone.still_writable.load(.acquire));
+        try std.testing.expectEqual(.unexpected, status.last_loss.?);
+        if (late_ms != null) {
+            // Known by the time anyone is told that the process has gone.
+            try std.testing.expectEqual(@as(@TypeOf(status.refusal), .shared_sessions_arguments), status.refusal);
+            try std.testing.expectEqual(.paused, status.availability);
+            continue;
+        }
+        try std.testing.expect(status.refusal == null);
+        try std.testing.expect(waited_ms >= last_words_ms);
+        try std.testing.expect(waited_ms < last_words_ms + wait_limit_ms);
+        // Read after all, it still holds the next start back.
+        gone.read.set(io);
+        var waited: u64 = 0;
+        while (refusals.snapshot().count == 0) : (waited += wait_tick_ms) {
+            if (waited >= wait_limit_ms) return error.RefusalNeverRead;
+            try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+        }
+        try std.testing.expectEqual(.paused, owner.status().availability);
+        try std.testing.expectEqual(@as(u32, 1), owner.started);
+    }
+}
+
+test "a process slow to write its last frame does not go before the window has why it will not run" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    // Its writer is held inside another message until the window reads, and the
+    // window reads once the process has gone, or has had time to go.
+    const Late = struct {
+        fn read(_: ?*anyopaque, lost: *const std.atomic.Value(bool)) void {
+            execution_client.TestSupport.untilUnwritable(lost, 300) catch {};
+        }
+    };
+    var wake: Wake = .{};
+    var answer: SharedAnswer = .{};
+    var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--sessions-closed=/another/**", "--slow-last-frame" }, fixture_message_limits, null);
+    owner.options.shared_sessions = .{ .context = &answer, .settle_fn = SharedAnswer.settle };
+    owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+    owner.options.before_reading = .{ .context = null, .call_fn = Late.read };
+    defer owner.deinit();
+    if (owner.runtimePort().createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    try waitForRefusal(&refusals, 1);
+    const status = owner.status();
+    try std.testing.expectEqual(@as(@TypeOf(status.refusal), .shared_sessions_arguments), status.refusal);
+    try std.testing.expectEqual(.paused, status.availability);
+    try std.testing.expectEqual(@as(u32, 1), owner.started);
+}
+
+const late_sessions: execution_host.SharedSessions = .{
+    .given = "/home/u/.metask/sessions",
+    .closed = &.{"/home/u/.metask/sessions/**"},
+};
+
+/// What the window changes together with the process, and who asks meanwhile.
+const Taking = struct {
+    owner: *execution_client.Owner,
+    root: []const u8,
+    adopted: u32 = 0,
+    /// A Session asked for while the process is being replaced.
+    during: ?std.Thread = null,
+    during_done: std.atomic.Value(bool) = .init(false),
+    during_process: std.atomic.Value(u32) = .init(0),
+    asks_during: bool = false,
+
+    fn adopt(context: *anyopaque) void {
+        const self: *Taking = @ptrCast(@alignCast(context));
+        self.adopted += 1;
+        if (!self.asks_during) return;
+        self.during = std.Thread.spawn(.{}, ask, .{self}) catch return;
+        // Long enough for it to be opened, were it not kept waiting.
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        if (self.during_done.load(.acquire)) self.during_process.store(0, .release);
+    }
+
+    fn ask(self: *Taking) void {
+        const number = openAndClose(self.owner, self.root) catch 0;
+        self.during_process.store(number, .release);
+        self.during_done.store(true, .release);
+    }
+
+    fn take(self: *Taking) execution_client.Owner.Taken {
+        return self.owner.takePrepared(self, adopt);
+    }
+};
+
+/// Opens a Session and closes it; the number of the process it was in.
+fn openAndClose(owner: *execution_client.Owner, root: []const u8) !u32 {
+    const port = owner.runtimePort();
+    const route = try port.createSessionRoute(plainSessionOptions(root));
+    const number = execution_client.processNumberForSession(route.id).?;
+    if (route.session.closeOutcome(.session_close) != .closed) return error.SessionNotClosed;
+    try port.releaseClosedSession(route.session);
+    return number;
+}
+
+test "another process takes the place of an idle one, and nothing is lost with it" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var wake: Wake = .{};
+    var losses: EventRecorder = .{ .event = .@"execution.lost" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    owner.options.log_sink = log.testing.sink(&losses, EventRecorder.collect);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+    var taking: Taking = .{ .owner = &owner, .root = root, .asks_during = true };
+    // There is none to take yet.
+    try std.testing.expectEqual(.gone, taking.take());
+
+    const open = try port.createSessionRoute(plainSessionOptions(root));
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    try std.testing.expect(owner.prepare(late_sessions));
+    // Beside the first, which stays the one in use for as long as a Session
+    // lives there.
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    try std.testing.expect(owner.occupied());
+    try std.testing.expectEqual(.occupied, taking.take());
+    try std.testing.expectEqual(@as(u32, 0), taking.adopted);
+    try std.testing.expect(open.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(open.session);
+    owner.sweep();
+    try std.testing.expect(!owner.occupied());
+
+    try std.testing.expectEqual(.taken, taking.take());
+    // Whoever asked while it was replaced waited, and was given the new one.
+    taking.during.?.join();
+    try std.testing.expectEqual(@as(u32, 2), taking.during_process.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), taking.adopted);
+    try std.testing.expectEqual(@as(?u32, 2), owner.currentProcess());
+    try std.testing.expectEqual(@as(u32, 2), try openAndClose(&owner, root));
+    // The first is not a loss: nothing was in it and nothing is held back.
+    try std.testing.expect(owner.takeLoss() == null);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = null }, owner.status());
+    try std.testing.expectEqual(@as(usize, 1), losses.snapshot().count);
+    try std.testing.expectEqual(log.Level.info, losses.snapshot().level);
+    try std.testing.expectEqual(.gone, taking.take());
+}
+
+test "a process that will not run with a directory that came late changes nothing" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var wake: Wake = .{};
+    var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+    const open = try port.createSessionRoute(plainSessionOptions(root));
+    var taking: Taking = .{ .owner = &owner, .root = root };
+    for (1..4) |count| {
+        try std.testing.expect(!owner.prepare(.{ .given = late_sessions.given, .closed = &.{""} }));
+        try std.testing.expectEqual(count, refusals.snapshot().count);
+        try std.testing.expectEqual(.gone, taking.take());
+    }
+    // Starts are not paused, and what is open goes on.
+    try std.testing.expect(owner.takeLoss() == null);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = null }, owner.status());
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    try std.testing.expect(open.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(open.session);
+    try std.testing.expectEqual(@as(u32, 1), try openAndClose(&owner, root));
+    try std.testing.expectEqual(@as(u32, 0), taking.adopted);
+}
+
+test "Sessions asked for while another process takes over are opened, each in the process of its time" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const Asking = struct {
+        owner: *execution_client.Owner,
+        root: []const u8,
+        stop: *std.atomic.Value(bool),
+        opened: std.atomic.Value(u32) = .init(0),
+        failure: ?anyerror = null,
+        backwards: bool = false,
+
+        /// The fixture's Core keeps a place for every Session it ever made, and
+        /// has 128 in a process: two of these and the test itself fit.
+        const most_in_one = 50;
+
+        fn run(self: *@This()) void {
+            var last: u32 = 0;
+            var here: u32 = 0;
+            while (!self.stop.load(.acquire)) {
+                // Now and then nobody has one open, as in the application.
+                std.Io.sleep(io, .fromMilliseconds(2), .awake) catch {};
+                if (here == most_in_one and self.owner.currentProcess() == last) continue;
+                const number = openAndClose(self.owner, self.root) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                if (number < last) self.backwards = true;
+                here = if (number == last) here + 1 else 1;
+                last = number;
+                _ = self.opened.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var taking: Taking = .{ .owner = &owner, .root = root };
+    // The process to be replaced is the first.
+    try std.testing.expectEqual(@as(u32, 1), try openAndClose(&owner, root));
+    var stop: std.atomic.Value(bool) = .init(false);
+    var asking: [2]Asking = @splat(.{ .owner = &owner, .root = root, .stop = &stop });
+    var threads: [asking.len]std.Thread = undefined;
+    const prepared = owner.prepare(late_sessions);
+    for (&threads, &asking) |*thread, *each| thread.* = try std.Thread.spawn(.{}, Asking.run, .{each});
+    var waited: u64 = 0;
+    while (asking[0].opened.load(.acquire) == 0 and waited < wait_limit_ms) : (waited += 1)
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    waited = 0;
+    var taken = false;
+    while (prepared and !taken and waited < wait_limit_ms) switch (taking.take()) {
+        .taken => taken = true,
+        .occupied, .underway => {
+            owner.sweep();
+            std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+            waited += 1;
+        },
+        .stale, .gone => break,
+    };
+    // Some more in the new one.
+    const before = asking[0].opened.load(.acquire);
+    waited = 0;
+    while (taken and asking[0].failure == null and asking[0].opened.load(.acquire) < before + 3 and waited < wait_limit_ms) : (waited += 1)
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    stop.store(true, .release);
+    for (threads) |thread| thread.join();
+    try std.testing.expect(prepared);
+    for (&asking) |*each| {
+        if (each.failure) |failure| {
+            std.debug.print("after {d} Sessions: {t}, taken {}\n", .{ each.opened.load(.acquire), failure, taken });
+            return failure;
+        }
+        try std.testing.expect(!each.backwards);
+    }
+    try std.testing.expect(taken);
+    try std.testing.expectEqual(@as(u32, 2), try openAndClose(&owner, root));
+}
+
+test "a process prepared before the MCP servers changed is not used" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var recorder: RecordingTransport = .{};
+    defer recorder.deinit();
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+    var taking: Taking = .{ .owner = &owner, .root = "" };
+    try std.testing.expect(owner.prepare(late_sessions));
+
+    var transport_owner = recorder.owner();
+    var additions = try agent.McpRuntimeInput.init(allocator, 1, &.{.{
+        .id = "fixture-server",
+        .transport_owner = &transport_owner,
+        .secrets = &.{},
+        .transport = .stdio,
+        .namespace = "fixture",
+        .client_name = "MetaWork",
+        .client_version = "1",
+        .timeout_ms = 1_000,
+        .configuration_fingerprint = @splat(1),
+        .allowed_tools = &.{"echo"},
+    }});
+    defer additions.deinit();
+    var membership = try port.prepareMcpMembership(1, &additions, &.{"fixture-server"});
+    defer membership.deinit();
+    try std.testing.expectEqual(agent.McpConfigurationApplyOutcome.applied, try port.applyMcpConfiguration(&membership));
+    try std.testing.expectEqual(.stale, taking.take());
+    owner.discardPrepared();
+    owner.sweep();
+    // One prepared since has them.
+    try std.testing.expect(owner.prepare(late_sessions));
+    try std.testing.expectEqual(.taken, taking.take());
+    try std.testing.expectEqual(@as(?u32, 3), owner.currentProcess());
+}
+
+test "a deferral ends at its cap while the machine stays low" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var clock: ManualClock = .{};
+    var machine: FakeMachine = .{};
+    machine.available_bytes.store(FakeMachine.exhausted, .release);
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--refuse-memory-after-open" }, fixture_message_limits, null);
+    owner.options.restart_clock = clock.restartClock();
+    owner.options.headroom = machine.source();
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const port = owner.runtimePort();
+
+    if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    try std.testing.expectEqual(.resource_exhaustion, (try waitForLoss(&owner)).cause);
+    const started = owner.started;
+    clock.advance(29_999);
+    if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    try std.testing.expectEqual(started, owner.started);
+    clock.advance(1);
+    if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    try std.testing.expectEqual(started + 1, owner.started);
+    _ = try waitForLoss(&owner);
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,16 +2815,27 @@ const RecordingEffects = struct {
     video_len: usize = 0,
     report: [1024]u8 = undefined,
     report_len: usize = 0,
+    office_run_id: u64 = 0,
 
     fn of(context: ?*anyopaque) *RecordingEffects {
         return @ptrCast(@alignCast(context.?));
+    }
+
+    fn readOffice(_: *anyopaque, _: std.mem.Allocator, _: agent.read_office.Arguments, _: *const std.atomic.Value(bool)) agent.read_office.Outcome {
+        return .{ .failed = .unavailable };
+    }
+
+    fn pythonRuntime(context: *anyopaque, a: std.mem.Allocator, run_id: u64) ?agent.load_python_runtime.Outcome {
+        const self = of(context);
+        self.office_run_id = run_id;
+        return .{ .status = .ready, .python = a.dupe(u8, "/managed/python") catch return null, .version = a.dupe(u8, "2026.12.12") catch return null };
     }
 
     fn inspect(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
         const self = of(context);
         @memcpy(self.inspected[0..path.len], path);
         self.inspected_len = path.len;
-        return .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(1) } };
+        return .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(1), .kind = .file, .modified_ns = 0 } };
     }
 
     fn readVision(_: *anyopaque, a: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
@@ -2056,10 +2881,12 @@ const RecordingEffects = struct {
         return .{ .saved = agent.ImageGenerationReceipt.init("images/a.png", bytes.len, format) catch unreachable };
     }
 
-    fn commitVideo(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const agent.ImageGenerationCancellation) agent.VideoGenerationOutcome {
+    fn commitVideo(context: *anyopaque, id: *const agent.MediaJobId, file: ?*std.Io.Reader, _: ?u64, _: *const agent.ImageGenerationCancellation) agent.MediaJobOutcome {
         const self = of(context);
+        std.debug.assert(std.mem.eql(u8, id.view(), "vid_1"));
+        const reader = file orelse return .{ .failed = .unavailable };
         self.video_len = reader.readSliceShort(&self.video_bytes) catch 0;
-        return .{ .saved = agent.VideoGenerationReceipt.init("videos/a.mp4", 1024) catch unreachable };
+        return .{ .saved = agent.MediaJobReceipt.init("videos/a.mp4", 1024) catch unreachable };
     }
 };
 
@@ -2097,7 +2924,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     var effects: RecordingEffects = .{};
     const reader: agent.ImageGenerationCredentialReader = .{ .context = &effects, .read_fn = RecordingEffects.readCredential };
     const transport: agent.CompletionTransport = .{ .context = &effects, .perform_fn = RecordingEffects.perform };
-    const prepared = route.session.prepareRunWithVision(.{ .text = "hello" }, .{
+    const prepared = route.session.prepareRunWithReaders(.{ .text = "hello" }, .{
         .binding = .{
             .endpoint = "https://media.example.test/v1/images/generations",
             .source = "fixture-source",
@@ -2121,7 +2948,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .transport = transport,
         .can_disable_reasoning = true,
         .target = .{ .provider_id = "fixture-source", .protocol = .anthropic_messages, .model = "vision", .base_url = "https://media.example.test/v1/messages" },
-    });
+    }, .{ .context = &effects, .read_fn = RecordingEffects.readOffice, .python_runtime_fn = RecordingEffects.pythonRuntime });
 
     const run_id = prepared catch |err| {
         std.debug.print("prepare: {s}\n", .{@errorName(err)});
@@ -2132,11 +2959,12 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
 
     // What the execution half got back from each effect, as it reported it.
     try std.testing.expectEqualStrings(
-        "vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
-            "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;",
+        "office=ready:/managed/python:2026.12.12;vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
+            "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;video_failed=unavailable;",
         effects.report[0..effects.report_len],
     );
-    // And what reached the Host's.
+    // And what reached the Host's: the Office answer is for the Run itself.
+    try std.testing.expectEqual(run_id, effects.office_run_id);
     try std.testing.expectEqualStrings("out/report.txt", effects.inspected[0..effects.inspected_len]);
     try std.testing.expectEqualStrings("PNGBYTES", effects.image_bytes[0..effects.image_len]);
     try std.testing.expectEqualStrings("MP4BYTES", effects.video_bytes[0..effects.video_len]);
@@ -2158,6 +2986,8 @@ test "an execution process that faults in a Run leaves a record of its own, whic
     defer root_dir.cleanup();
     const root = try root_dir.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
+    const faults = try std.fs.path.join(allocator, &.{ root, "faults" });
+    defer allocator.free(faults);
 
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
@@ -2185,7 +3015,10 @@ test "an execution process that faults in a Run leaves a record of its own, whic
             try control.drainAgentEvents();
             if (owner.takeLoss()) |range| {
                 lost = range;
-                control.abandonSessionsInRouteRange(range.first, range.end);
+                control.abandonSessionsInRouteRange(range.first, range.end, switch (range.cause) {
+                    .resource_exhaustion => .resource_exhaustion,
+                    .unexpected => .unexpected,
+                });
                 control.expireMcpCatalog();
                 control.expireSkillCatalogs();
             }
@@ -2199,7 +3032,7 @@ test "an execution process that faults in a Run leaves a record of its own, whic
 
         // The process's own record, under its own role.
         var record_storage: [fault.record_bytes]u8 = undefined;
-        const record = fault.readRoleRecord(io, root, .execution, &record_storage) orelse
+        const record = fault.readRoleRecord(io, faults, .execution, &record_storage) orelse
             return error.NoExecutionRecord;
         try std.testing.expectEqual(fault.Role.execution, record.role);
         try std.testing.expectEqual(range.process_id, record.pid);
@@ -2216,21 +3049,21 @@ test "an execution process that faults in a Run leaves a record of its own, whic
         // wrote to it.
         try std.testing.expectError(
             error.FileNotFound,
-            root_dir.dir.access(io, fault.directory_name ++ std.fs.path.sep_str ++ fault.record_file_name, .{}),
+            root_dir.dir.access(io, "faults/" ++ fault.record_file_name, .{}),
         );
 
         // Reported for the process lost, and only for it: another id, or a
         // process spawned after this record was written, finds nothing.
         var summary_storage: [8 * 1024]u8 = undefined;
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, root, range.process_id +% 1, range.spawned_unix_ms, &summary_storage));
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, root, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage));
-        const summary = fault.reportExecutionLoss(io, root, range.process_id, range.spawned_unix_ms, &summary_storage);
+        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id +% 1, range.spawned_unix_ms, &summary_storage));
+        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage));
+        const summary = fault.reportExecutionLoss(io, faults, range.process_id, range.spawned_unix_ms, &summary_storage);
         try std.testing.expect(std.mem.startsWith(u8, summary, "The execution process ended with a fault."));
         var task_text: [32]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, summary, try std.fmt.bufPrint(&task_text, "Task {d} Run", .{task_id})) != null);
         const written = try root_dir.dir.readFileAlloc(
             io,
-            fault.directory_name ++ std.fs.path.sep_str ++ fault.execution_report_file_name,
+            "faults/" ++ fault.execution_report_file_name,
             allocator,
             .limited(16 * 1024),
         );
@@ -2498,8 +3331,8 @@ test "a process the execution process starts does not hold the link once that pr
 test "a process stuck before it agrees on identity is ended within the deadline, and the ask answered" {
     // The start holds the spawn lock: without a bound on the exchange, every
     // later ask, and the Owner's shutdown at exit, would wait with it. The
-    // fixture's own hang ends after eight seconds, so a missing bound shows
-    // as a slow answer rather than a test that never returns.
+    // fixture's own hang ends after eight seconds, so without a bound it
+    // agrees after all and serves the ask.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var tmp = std.testing.tmpDir(.{});
@@ -2519,10 +3352,7 @@ test "a process stuck before it agrees on identity is ended within the deadline,
     defer owner.deinit();
     const port = owner.runtimePort();
 
-    const asked = std.Io.Timestamp.now(io, .awake);
     if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
-    const answered_ms = asked.durationTo(.now(io, .awake)).toMilliseconds();
-    try std.testing.expect(answered_ms < 4_000);
     try std.testing.expectEqual(@as(u32, 1), owner.started);
     try std.testing.expect(owner.current == null);
     // The process was ended and reaped by the failed start, not left behind.
@@ -2554,4 +3384,472 @@ test "a child the reaper has collected is not signalled: its pid may already nam
         try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
     }
     try std.testing.expect(!host.terminate());
+}
+
+// ---------------------------------------------------------------------------
+// A brief shortage, ridden out
+// ---------------------------------------------------------------------------
+//
+// A window refuses every allocation and every thread start the link makes,
+// as a machine out of commit does for a second: in the execution process (the
+// fixture's `--starve-on`), in this one (the Owner's allocator and thread
+// gate), or in both at once. Nothing runs short for real. Two Runs are held in
+// flight over there throughout, and the heartbeat is the real one.
+
+const starvation = @import("starvation");
+const task_state = lifecycle.product_task.testing.state_module;
+
+const shortage_limits: product_control.Limits = .{
+    .worker_count = 4,
+    .queue_capacity = 4,
+    .max_tasks = 4,
+    .max_runs_per_task = 3,
+};
+
+/// What this side records of a shortage and of a loss.
+const ShortageLog = struct {
+    mutex: std.Io.Mutex = .init,
+    shortages: usize = 0,
+    shortage: log.Fields = undefined,
+    shortage_level: log.Level = undefined,
+    losses: usize = 0,
+    loss: log.Fields = undefined,
+    pid: u32 = 0,
+
+    fn sink(self: *ShortageLog) log.Sink {
+        return log.testing.sink(self, collect);
+    }
+
+    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+        const self: *ShortageLog = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        switch (event) {
+            .@"execution.shortage_ended" => {
+                self.shortages += 1;
+                self.shortage = fields.*;
+                self.shortage_level = level;
+            },
+            .@"execution.lost" => {
+                self.losses += 1;
+                self.loss = fields.*;
+            },
+            .@"execution.started" => {
+                const Started = struct { pid: u32 };
+                const parsed = std.json.parseFromSlice(Started, allocator, fields.json(), .{ .ignore_unknown_fields = true }) catch return;
+                defer parsed.deinit();
+                self.pid = parsed.value.pid;
+            },
+            else => {},
+        }
+    }
+
+    fn snapshot(self: *ShortageLog) ShortageLog {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var copy = self.*;
+        copy.mutex = .init;
+        return copy;
+    }
+};
+
+/// A shortage summary's fields, as both halves log them.
+const ShortageSummary = struct {
+    outcome: []const u8,
+    span_ms: u64,
+    waited_ms: u64,
+    read_buffer: ?u32 = null,
+    send_copy: ?u32 = null,
+    receive_copy: ?u32 = null,
+    encode: ?u32 = null,
+    decode: ?u32 = null,
+    bookkeeping: ?u32 = null,
+    event: ?u32 = null,
+    call_thread: ?u32 = null,
+    watch_thread: ?u32 = null,
+    close_thread: ?u32 = null,
+};
+
+fn parseSummary(fields_json: []const u8) !std.json.Parsed(ShortageSummary) {
+    return std.json.parseFromSlice(ShortageSummary, allocator, fields_json, .{ .ignore_unknown_fields = true });
+}
+
+/// The `fields` of the first `event` record in execution process `pid`'s log,
+/// waiting for it to be written. Owned by the caller.
+fn waitExecutionRecord(dir: std.Io.Dir, pid: u32, event: []const u8) ![]u8 {
+    var name_storage: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_storage, "execution.{d}.log", .{pid});
+    var needle_storage: [96]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&needle_storage, "\"event\":\"{s}\"", .{event});
+    var waited: u64 = 0;
+    while (waited < wait_limit_ms) : (waited += 50) {
+        if (dir.readFileAlloc(io, name, allocator, .limited(1 << 20))) |contents| {
+            defer allocator.free(contents);
+            var lines = std.mem.splitScalar(u8, contents, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.indexOf(u8, line, needle) == null) continue;
+                const row = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+                defer row.deinit();
+                return std.json.Stringify.valueAlloc(allocator, row.value.object.get("fields").?, .{});
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    std.debug.print("never saw {s} in {s}\n", .{ event, name });
+    return error.ExecutionRecordNeverWritten;
+}
+
+fn runPhase(control: *product_control.Runtime, task_id: u64) task_state.RunPhase {
+    return task_state.runPhase(&control.testTask(task_id).?.durable.runs[0].?);
+}
+
+/// Turns the loop until the Task's first Run has a terminal phase.
+fn waitRunEnded(control: *product_control.Runtime, owner: *execution_client.Owner, task_id: u64) !task_state.RunPhase {
+    var waited: u64 = 0;
+    while (waited < wait_limit_ms) : (waited += wait_tick_ms) {
+        try turn(control, owner);
+        const phase = runPhase(control, task_id);
+        if (task_state.isTerminalPhase(phase)) return phase;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    printSnapshot(control);
+    return error.RunNeverEnded;
+}
+
+/// Opens the execution process's window: the file it waits for, then the
+/// one it makes once the window is open. The first goes again before any
+/// later process could find it.
+fn starveExecution(dir: std.Io.Dir) !void {
+    const file = try dir.createFile(io, "starve-now", .{});
+    file.close(io);
+    var waited: u64 = 0;
+    while (true) : (waited += wait_tick_ms) {
+        if (dir.access(io, "starve-now.open", .{})) break else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (waited >= wait_limit_ms) return error.StarvationNeverOpened;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    try dir.deleteFile(io, "starve-now");
+}
+
+const ShortageCase = struct {
+    /// The execution process's window, opened by the file it waits for.
+    execution_ms: ?u64 = null,
+    /// Instead of a duration, the execution process's window closes once it
+    /// has refused this many requests.
+    execution_refusals: ?u64 = null,
+    /// This process's window.
+    window_ms: ?u64 = null,
+    /// Ask for a third Task's Run while the execution process's window is
+    /// open: a Session made and a request thread started in the shortage.
+    third_task: bool = false,
+    /// Whether one side's allowance is spent before its window closes.
+    exhausted: enum { neither, execution, window } = .neither,
+};
+
+fn rideOutShortage(case: ShortageCase) !void {
+    const logging = @import("app_logging");
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const trigger = try std.fs.path.join(allocator, &.{ directory, "starve-now" });
+    defer allocator.free(trigger);
+    const starve_argument = try std.fmt.allocPrint(allocator, "--starve-on={s}:{d}", .{ trigger, case.execution_ms orelse 0 });
+    defer allocator.free(starve_argument);
+    const refusals_argument = try std.fmt.allocPrint(allocator, "--starve-refusals={d}", .{case.execution_refusals orelse 0});
+    defer allocator.free(refusals_argument);
+    const execution_starved = case.execution_ms != null or case.execution_refusals != null;
+    const argv: []const []const u8 = if (execution_starved)
+        &.{ fixture, "--with-runtime", "--hold-every-run", starve_argument, refusals_argument }
+    else
+        &.{ fixture, "--with-runtime", "--hold-every-run" };
+
+    var window: starvation.Starvation = .{ .child = allocator };
+    starvation.process = &window;
+    defer starvation.process = null;
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, window.allocator(), .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = argv },
+        .wake = wake.notifier(),
+        .refuse_thread = starvation.refuseThread,
+        .logging = .{ .directory = directory, .session = logging.newSession(io) },
+    });
+    var recorded: ShortageLog = .{};
+    owner.options.log_sink = recorded.sink();
+    defer owner.deinit();
+    defer window.finish();
+
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), shortage_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    // Two Runs in flight, each held inside `execute` over there.
+    const first = try createRunningTask(&control, "first");
+    try waitEvents(&owner, 1);
+    const second = try createRunningTask(&control, "second");
+    try waitEvents(&owner, 2);
+    const process = owner.currentProcess().?;
+    const pid = recorded.snapshot().pid;
+    try std.testing.expect(pid != 0);
+
+    // The shortage: the execution process's first, so that a request this
+    // side sends late in its own reaches that one still short.
+    if (execution_starved) try starveExecution(logs.dir);
+    if (case.window_ms) |ms| try window.openFor(io, ms);
+    // What crosses the link while it lasts: a Stop, both ways, and the
+    // events and terminal it brings back.
+    try control.stopTask(first);
+    const third: ?u64 = if (case.third_task) try createRunningTask(&control, "third") else null;
+
+    switch (case.exhausted) {
+        .neither => {
+            // The Stop's Run ends as stopped, not cut off.
+            const stopped = try waitRunEnded(&control, &owner, first);
+            try std.testing.expect(stopped != .interrupted);
+            if (third != null) try waitEvents(&owner, 3);
+            window.finish();
+            // The same process, never given up, and the other Runs in flight.
+            try std.testing.expectEqual(@as(?u32, process), owner.currentProcess());
+            try std.testing.expectEqual(@as(usize, 0), recorded.snapshot().losses);
+            try std.testing.expectEqual(task_state.RunPhase.running, runPhase(&control, second));
+            if (third) |id| try std.testing.expectEqual(task_state.RunPhase.running, runPhase(&control, id));
+
+            // Each side that was short logs one summary once it is quiet.
+            if (execution_starved) {
+                const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
+                defer allocator.free(fields);
+                const summary = try parseSummary(fields);
+                defer summary.deinit();
+                try std.testing.expectEqualStrings("recovered", summary.value.outcome);
+                // The request copy the reader could not make, waited out.
+                try std.testing.expect((summary.value.receive_copy orelse 0) >= 1);
+                if (case.execution_refusals) |refusals| {
+                    // Each refusal was one interval's wait: the window closed
+                    // on its last, not on a clock.
+                    const interval: u64 = (agent_link.shortage.Policy{}).interval_ms;
+                    try std.testing.expectEqual(refusals * interval, summary.value.waited_ms);
+                } else try std.testing.expect(summary.value.waited_ms >= 100);
+            }
+            if (case.window_ms != null) {
+                var waited: u64 = 0;
+                while (recorded.snapshot().shortages == 0) : (waited += wait_tick_ms) {
+                    if (waited >= wait_limit_ms) return error.ShortageNeverSummarized;
+                    try turn(&control, &owner);
+                    try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+                }
+                const observed = recorded.snapshot();
+                try std.testing.expectEqual(@as(usize, 1), observed.shortages);
+                try std.testing.expectEqual(log.Level.warn, observed.shortage_level);
+                const summary = try parseSummary(observed.shortage.json());
+                defer summary.deinit();
+                try std.testing.expectEqualStrings("recovered", summary.value.outcome);
+                // The Stop's request, encoded once the window closed.
+                try std.testing.expect((summary.value.encode orelse 0) >= 1);
+                try std.testing.expect(summary.value.waited_ms >= 100);
+            }
+
+            // After it, the link answers as it always did.
+            try control.stopTask(second);
+            try std.testing.expect(try waitRunEnded(&control, &owner, second) != .interrupted);
+            if (third) |id| {
+                try control.stopTask(id);
+                try std.testing.expect(try waitRunEnded(&control, &owner, id) != .interrupted);
+            }
+            try std.testing.expectEqual(@as(?u32, process), owner.currentProcess());
+            try std.testing.expectEqual(@as(usize, 0), recorded.snapshot().losses);
+        },
+        .execution => {
+            // Past its allowance the execution process ends as it always
+            // did, and its Runs are cut off with it.
+            try std.testing.expectEqual(task_state.RunPhase.interrupted, try waitRunEnded(&control, &owner, second));
+            window.finish();
+            const observed = recorded.snapshot();
+            try std.testing.expectEqual(@as(usize, 1), observed.losses);
+            const Loss = struct { reason: []const u8, self_reported: bool };
+            const loss = try std.json.parseFromSlice(Loss, allocator, observed.loss.json(), .{ .ignore_unknown_fields = true });
+            defer loss.deinit();
+            try std.testing.expectEqualStrings("link_closed", loss.value.reason);
+            // It said why on its way out.
+            try std.testing.expect(loss.value.self_reported);
+            const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
+            defer allocator.free(fields);
+            const summary = try parseSummary(fields);
+            defer summary.deinit();
+            try std.testing.expectEqualStrings("exhausted", summary.value.outcome);
+            try std.testing.expect(summary.value.span_ms >= 1_500);
+            const exiting = try waitExecutionRecord(logs.dir, pid, "execution.exiting");
+            defer allocator.free(exiting);
+            try std.testing.expect(std.mem.indexOf(u8, exiting, "\"reason\":\"resource_unavailable\"") != null);
+        },
+        .window => {
+            // Past this side's allowance the process is given up, as a call
+            // that could not be sent always gave it up.
+            try std.testing.expectEqual(task_state.RunPhase.interrupted, try waitRunEnded(&control, &owner, second));
+            window.finish();
+            const observed = recorded.snapshot();
+            try std.testing.expectEqual(@as(usize, 1), observed.losses);
+            const Loss = struct { reason: []const u8 };
+            const loss = try std.json.parseFromSlice(Loss, allocator, observed.loss.json(), .{ .ignore_unknown_fields = true });
+            defer loss.deinit();
+            try std.testing.expectEqualStrings("call_failed", loss.value.reason);
+            try std.testing.expectEqual(@as(usize, 1), observed.shortages);
+            try std.testing.expectEqual(log.Level.@"error", observed.shortage_level);
+            const summary = try parseSummary(observed.shortage.json());
+            defer summary.deinit();
+            try std.testing.expectEqualStrings("exhausted", summary.value.outcome);
+            try std.testing.expect(summary.value.span_ms >= 1_500);
+        },
+    }
+}
+
+test "a second-long shortage in the execution process is waited out: no Run is cut off and the link answers after it" {
+    try rideOutShortage(.{ .execution_ms = 1_000, .third_task = true });
+}
+
+test "a second-long shortage in the window's own process is waited out without giving the execution process up" {
+    try rideOutShortage(.{ .window_ms = 1_000 });
+}
+
+test "a shortage in both processes at once is waited out on each side, inside the heartbeat's deadline" {
+    // The execution process's window opens first and stays open until it has
+    // refused eight requests; the window's own opens after it and holds the
+    // Stop back for a second. The Stop then reaches that process still short,
+    // whenever it arrives, and is refused there eight times: each side waits
+    // in turn, inside one shortage of both. A window timed in the execution
+    // process instead raced the Stop across the processes: a runner slow by a
+    // few hundred milliseconds let it close before the Stop arrived.
+    try rideOutShortage(.{ .execution_refusals = 8, .window_ms = 1_000 });
+}
+
+test "an execution process still short when its allowance is spent ends as before, after logging the shortage" {
+    try rideOutShortage(.{ .execution_ms = 2_500, .exhausted = .execution });
+}
+
+/// A restore's checkpoint, read whole on the caller's thread and sent as
+/// one request.
+const LargeSource = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    fn read(context: ?*anyopaque, output: []u8) agent.CheckpointSourceReadResult {
+        const self: *LargeSource = @ptrCast(@alignCast(context.?));
+        const count = @min(output.len, self.bytes.len - self.offset);
+        if (count == 0) return .eof;
+        @memcpy(output[0..count], self.bytes[self.offset..][0..count]);
+        self.offset += count;
+        return .{ .bytes = count };
+    }
+};
+
+test "an execution process that cannot make room to read past its allowance says so as it ends" {
+    // The reader's reassembly buffer starts at 64 KiB. A request larger than
+    // that arriving in a shortage longer than the allowance leaves the reader
+    // refused room to the end, which ends the process; on its way out it
+    // reports the resource failure, as every other spent allowance does.
+    const logging = @import("app_logging");
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const trigger = try std.fs.path.join(allocator, &.{ directory, "starve-now" });
+    defer allocator.free(trigger);
+    const starve_argument = try std.fmt.allocPrint(allocator, "--starve-on={s}:{d}", .{ trigger, 4_000 });
+    defer allocator.free(starve_argument);
+
+    var wake: Wake = .{};
+    var machine: FakeMachine = .{};
+    machine.available_bytes.store(FakeMachine.exhausted, .release);
+    var recorded: ShortageLog = .{};
+    var reports: EventRecorder = .{ .event = .@"execution.resource_failure_reported" };
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, allocator, .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ fixture, "--with-runtime", starve_argument } },
+        .wake = wake.notifier(),
+        .logging = .{ .directory = directory, .session = logging.newSession(io) },
+        .headroom = machine.source(),
+    });
+    const Both = struct {
+        shortage: *ShortageLog,
+        reports: *EventRecorder,
+        fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            ShortageLog.collect(self.shortage, level, event, fields);
+            EventRecorder.collect(self.reports, level, event, fields);
+        }
+    };
+    var both: Both = .{ .shortage = &recorded, .reports = &reports };
+    owner.options.log_sink = log.testing.sink(&both, Both.collect);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const port = owner.runtimePort();
+
+    // A process up and answering, before the shortage.
+    const route = try port.createSessionRoute(plainSessionOptions(root));
+    const pid = recorded.snapshot().pid;
+    try std.testing.expect(pid != 0);
+
+    try starveExecution(logs.dir);
+
+    const bytes = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(bytes);
+    @memset(bytes, 'c');
+    var source: LargeSource = .{ .bytes = bytes };
+    if (port.restoreSessionRoute(.{
+        .session = plainSessionOptions(root),
+        .checkpoint_limits = .{
+            .hard_bytes = 1024 * 1024,
+            .max_section_bytes = 1024 * 1024,
+            .max_string_bytes = 1024 * 1024,
+            .max_messages = 16,
+            .max_blocks_per_message = 16,
+            .chunk_bytes = 64 * 1024,
+        },
+        .source = .{ .context = &source, .read_fn = LargeSource.read },
+        .expectation = .{ .logical_session_id = "starved", .checkpoint_generation = 1, .last_run_id = 0, .last_compact_id = 0, .model = "fixture-model" },
+    })) |_| return error.ProcessServed else |_| {}
+    const range = try waitForLoss(&owner);
+
+    // It was the reader that ran out of allowance...
+    const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
+    defer allocator.free(fields);
+    const summary = try parseSummary(fields);
+    defer summary.deinit();
+    try std.testing.expectEqualStrings("exhausted", summary.value.outcome);
+    try std.testing.expect((summary.value.read_buffer orelse 0) >= 1);
+    const exiting = try waitExecutionRecord(logs.dir, pid, "execution.exiting");
+    defer allocator.free(exiting);
+    try std.testing.expect(std.mem.indexOf(u8, exiting, "\"reason\":\"resource_unavailable\"") != null);
+    // ...and the report reached this half before the link closed.
+    try std.testing.expectEqual(@as(usize, 1), reports.snapshot().count);
+    const Loss = struct { reason: []const u8, self_reported: bool };
+    const loss = try std.json.parseFromSlice(Loss, allocator, recorded.snapshot().loss.json(), .{ .ignore_unknown_fields = true });
+    defer loss.deinit();
+    try std.testing.expectEqualStrings("link_closed", loss.value.reason);
+    try std.testing.expect(loss.value.self_reported);
+    try std.testing.expectEqual(.resource_exhaustion, range.cause);
+
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
+}
+
+test "a window still short when its allowance is spent gives the process up as before, after logging the shortage" {
+    try rideOutShortage(.{ .window_ms = 2_500, .exhausted = .window });
 }

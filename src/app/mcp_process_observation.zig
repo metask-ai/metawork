@@ -1,6 +1,7 @@
 //! Application-owned, reference-counted facts shared with a concrete STDIO owner.
 //! No diagnostic text, stderr, model data, or Product pointer crosses this seam.
 const std = @import("std");
+const builtin = @import("builtin");
 const contract = @import("metawork_product_mcp").contract;
 
 pub const Notifier = struct {
@@ -15,6 +16,7 @@ pub const Slot = struct {
     source: [32]u8,
     attempt: u64,
     fact: std.atomic.Value(contract.ProcessFact) = .init(.pending),
+    test_pid: if (builtin.is_test) std.atomic.Value(i32) else void = if (builtin.is_test) .init(0) else {},
     notifier: Notifier,
     notifications: std.atomic.Value(bool) = .init(true),
 
@@ -34,8 +36,14 @@ pub const Slot = struct {
         allocator.destroy(self);
     }
     pub fn record(self: *Slot, fact: contract.ProcessFact) void {
-        if (self.fact.swap(fact, .acq_rel) != fact and self.notifications.load(.acquire))
-            self.notifier.notify_fn(self.notifier.context);
+        var previous = self.fact.load(.acquire);
+        while (true) {
+            if (previous == .close_timed_out or previous == fact) return;
+            if (self.fact.cmpxchgWeak(previous, fact, .acq_rel, .acquire)) |observed| {
+                previous = observed;
+            } else break;
+        }
+        if (self.notifications.load(.acquire)) self.notifier.notify_fn(self.notifier.context);
     }
     pub fn snapshot(self: *const Slot) contract.ProcessObservation {
         return .{ .server_id = self.server_id, .source = self.source, .attempt = self.attempt, .fact = self.fact.load(.acquire) };
@@ -96,4 +104,18 @@ test "MCP process observations retain only the selected membership owners" {
     var removed = try composed.compose(.{ .allocator = std.testing.allocator }, &.{}, null);
     defer removed.deinit();
     try std.testing.expectEqual(@as(usize, 0), removed.slots.len);
+}
+
+test "a close timeout cannot be overwritten by a late pipe EOF" {
+    const Host = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    const server: contract.ServerWire = .{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "automatic", .timeout_ms = 1000, .transport = .{ .kind = "stdio", .command = "node" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} };
+    const slot = try Slot.init(std.testing.allocator, server, 1, .{ .context = &marker, .notify_fn = Host.notify });
+    defer slot.release();
+    slot.record(.spawned);
+    slot.record(.close_timed_out);
+    slot.record(.stdio_closed);
+    try std.testing.expectEqual(contract.ProcessFact.close_timed_out, slot.snapshot().fact);
 }

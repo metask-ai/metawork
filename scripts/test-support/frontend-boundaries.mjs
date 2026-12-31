@@ -5,11 +5,9 @@
 // real tree and the synthetic violation samples in
 // scripts/frontend-boundaries.test.mjs go through the same function.
 //
-// Layer names are the directory names. The approved plan
-// (docs/plans/frontend-architecture.md §9) gave the contracts their own
-// directory, contracts/, renamed the rest of the old bridge/ to services/,
-// and renamed app-state/ to stores/. A rename that forgets this table fails
-// R1 on every file it moved, instead of the rules going quiet.
+// Layer names are the directory names, whose owners
+// docs/architecture.md §8 defines. A rename that forgets this table
+// fails R1 on every file it moved, instead of the rules going quiet.
 // services/react/ is a layer of its own: the only part of services/ that may
 // use React. stores/react/ is the same for stores/: the React binding of the
 // stores, so that stores/ itself stays React-free (R6).
@@ -47,7 +45,7 @@ export const registeredServiceEntries = {
   "command-timeout.ts":
     "the error a Host command raises when the client stops waiting for it, which features tell apart without the client",
   "requests/":
-    "the typed requests of one Host namespace each, split out of client.ts (D13)",
+    "the typed requests of one Host namespace each, split out of client.ts",
   "react/":
     "the React binding of that channel: HostProvider, which holds the client and its connection, and the session hooks (a layer row of its own)",
   "connection.ts":
@@ -145,18 +143,27 @@ const nativeSdkPackage = "@native-sdk/cli";
 export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
 
 /**
+ * R13: the component that draws Office documents. One module names it, types
+ * included, so that another can take its place there alone.
+ */
+const officeComponentPackage = "@silurus/ooxml";
+export const officeComponentModule = "features/task-panel/office-document.ts";
+
+/**
  * R7: the Host access points. Getting the client, whether through
  * `useHostClient` or by importing services/client.ts for a value, is for a
  * feature's hooks (`features/<x>/hooks.ts` or `features/<x>/hooks/`) and
- * app/provider.tsx. services/ itself is the implementation. While app/ files
- * still name client members, R10 caps them and R7 lets them be.
+ * app/provider.tsx. services/ itself is the implementation. The app/ files
+ * R10 lists are registered Host access points too: App.tsx for the shell's
+ * own (native events, notification text, external links, the file menu),
+ * and the provider-level resources; R10 caps the client members each names.
  * The connection handle, `useHostConnection`, installs the snapshot
  * acceptance hub and sets the view scope, and `HostProvider` makes the
- * connection and takes the command bar port: only app/ takes them.
+ * connection and takes the feedback port: only app/ takes them.
  * services/react/runtime.ts holds what useHostCommand and useHostRead need
  * beyond the session (the generation now, the pending registry, the port):
  * nothing outside services/react takes it, types included, so those are
- * reached only through the hooks that pair them (plan §5.2).
+ * reached only through the hooks that pair them.
  */
 const hostClientModule = "services/client.ts";
 const hostBindingModule = "services/react/host.tsx";
@@ -198,13 +205,16 @@ export const storeProviders = {
 };
 
 /**
- * R10, the migration ratchet: the most distinct `client.<member>` an app/
- * file may name. Each migration PR lowers its number; an app/ file not listed
- * may name none, so calls cannot move into a new app/ file. Counted on the
- * syntax tree: member accesses whose object is `client` (or `….client`).
+ * R10: the most distinct `client.<member>` an app/ file may name, each cap
+ * what the file names now. An app/ file not listed may name none, so a
+ * feature's requests cannot land in app/: they belong in the feature's
+ * hooks (R7). The two legacy imports are registered transition code and
+ * leave the table with their files (docs/transition-compatibility.md).
+ * Counted on the syntax tree: member accesses whose object is `client` (or
+ * `….client`).
  */
 export const clientMemberCaps = {
-  "app/App.tsx": 38,
+  "app/App.tsx": 6,
   "app/host-settings.ts": 2,
   "app/legacy-handoff-drafts-import.ts": 2,
   "app/legacy-preferences-import.ts": 1,
@@ -510,8 +520,8 @@ export function checkBoundaries(files, options = {}) {
       );
 
     // R7 sorts out the layers that may reach services/ at all; R5 keeps the
-    // rest away. app/ files still under R10's caps are left to it until
-    // they migrate.
+    // rest away. The app/ files R10 caps are registered access points, which
+    // it holds to their caps.
     const hostAccessChecked =
       composition.has(from.layer) &&
       !isHostAccessPoint(path) &&
@@ -542,6 +552,17 @@ export function checkBoundaries(files, options = {}) {
             path,
             specifier,
             `only services/ imports ${nativeSdkPackage}, types included`,
+          );
+        if (
+          (specifier === officeComponentPackage ||
+            specifier.startsWith(`${officeComponentPackage}/`)) &&
+          path !== officeComponentModule
+        )
+          report(
+            "R13",
+            path,
+            specifier,
+            `only ${officeComponentModule} imports ${officeComponentPackage}, types included`,
           );
         continue;
       }
@@ -616,7 +637,7 @@ export function checkBoundaries(files, options = {}) {
           "R10",
           path,
           null,
-          `names ${members.size} distinct client members; the ratchet allows ${cap}`,
+          `names ${members.size} distinct client members; R10 allows ${cap}`,
         );
     }
   }

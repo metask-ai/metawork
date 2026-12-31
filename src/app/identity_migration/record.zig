@@ -30,6 +30,19 @@ pub const Paths = enum {
     done,
 };
 
+/// The user settings a moved root may lack. Releases before the Host kept
+/// them (0.3.7 and earlier) left them in the Renderer's storage, which the
+/// release identity cannot read on macOS.
+pub const Settings = enum {
+    /// The root did not move, or it moved with a settings directory: some
+    /// release that keeps them in the Host ran on it.
+    not_needed,
+    /// The root moved without one: the settings whose choice is lost are
+    /// still to be filled in (root.zig, `fillLostSettings`).
+    pending,
+    done,
+};
+
 pub const Credentials = enum {
     pending,
     done,
@@ -58,6 +71,7 @@ pub const Record = struct {
     /// data root did not move.
     old_root: ?[]const u8 = null,
     paths: Paths = .not_needed,
+    settings: Settings = .not_needed,
     account: Credentials = .pending,
     models: Credentials = .pending,
     mcp: Credentials = .pending,
@@ -78,7 +92,7 @@ pub const Record = struct {
 
     /// Complete once every step reached its end.
     pub fn settle(self: *Record) void {
-        if (self.paths != .pending and self.credentialsSettled()) self.completed = true;
+        if (self.paths != .pending and self.settings != .pending and self.credentialsSettled()) self.completed = true;
     }
 };
 
@@ -125,6 +139,8 @@ fn decode(arena: std.mem.Allocator, bytes: []const u8) !Record {
     if (record.schema != schema) return error.UnsupportedSchema;
     if (record.old_root) |root| if (root.len == 0 or !std.fs.path.isAbsolute(root)) return error.InvalidRoot;
     if ((record.old_root == null) != (record.paths == .not_needed)) return error.InvalidPaths;
+    // Only a root that moved can lack the settings.
+    if (record.old_root == null and record.settings != .not_needed) return error.InvalidSettings;
     inline for (.{ "account", "models", "mcp" }) |owner| {
         const waiting = @field(record.waiting, owner);
         if ((@field(record, owner) == .user_action) != (waiting.len != 0)) return error.InvalidWaiting;
@@ -154,6 +170,7 @@ test "identity migration record round trips and refuses what it does not know" {
         "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":true,\"extra\":1}",
         "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
         "{\"schema\":1,\"source\":\"x\",\"old_root\":\"relative/root\",\"paths\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
+        "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"settings\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
         // Entries wait exactly for an owner left to the user.
         "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"user_action\",\"mcp\":\"done\",\"completed\":true}",
         "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"waiting\":{\"account\":[],\"models\":[\"custom-provider-0\"],\"mcp\":[]},\"completed\":true}",
@@ -170,7 +187,11 @@ test "identity migration record settles only when every step reached its end" {
     record.mcp = .done;
     record.settle();
     try testing.expect(!record.completed);
+    record.settings = .pending;
     record.paths = .done;
+    record.settle();
+    try testing.expect(!record.completed);
+    record.settings = .done;
     record.settle();
     try testing.expect(record.completed);
 }

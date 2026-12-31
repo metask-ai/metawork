@@ -1,17 +1,24 @@
 import { Combobox as BaseCombobox } from "@base-ui/react/combobox";
 import type { ComponentProps } from "react";
 
+import { useSelectOpen } from "./open-menus.ts";
 import { cn, controlBase, controlFocus, focusRing } from "./utils.ts";
 
+function ComboboxRoot<Value, Multiple extends boolean | undefined = false>(
+  props: BaseCombobox.Root.Props<Value, Multiple>,
+) {
+  return <BaseCombobox.Root {...props} {...useSelectOpen(props)} />;
+}
+
 export const Combobox = {
-  Root: BaseCombobox.Root,
+  Root: ComboboxRoot,
   Label: ({
     className,
     ...props
   }: ComponentProps<typeof BaseCombobox.Label>) => (
     <BaseCombobox.Label
       className={cn(
-        "text-sm font-medium text-(--ui-content-primary)",
+        "text-[length:var(--text-control)] font-medium text-(--ui-content-primary)",
         className,
       )}
       {...props}
@@ -37,7 +44,7 @@ export const Combobox = {
   }: ComponentProps<typeof BaseCombobox.Input>) => (
     <BaseCombobox.Input
       className={cn(
-        "h-full min-w-0 flex-1 bg-transparent px-3 text-sm outline-none",
+        "h-full min-w-0 flex-1 bg-transparent px-3 text-[length:var(--text-control)] outline-none",
         className,
       )}
       {...props}
@@ -50,7 +57,7 @@ export const Combobox = {
   }: ComponentProps<typeof BaseCombobox.Trigger>) => (
     <BaseCombobox.Trigger
       className={cn(
-        "flex size-8 items-center justify-center text-xs text-(--ui-content-muted)",
+        "flex size-8 items-center justify-center text-[length:var(--text-label)] text-(--ui-content-muted)",
         focusRing,
         className,
       )}
@@ -66,7 +73,7 @@ export const Combobox = {
   }: ComponentProps<typeof BaseCombobox.Clear>) => (
     <BaseCombobox.Clear
       className={cn(
-        "flex size-8 items-center justify-center text-xs text-(--ui-content-muted)",
+        "flex size-8 items-center justify-center text-[length:var(--text-label)] text-(--ui-content-muted)",
         focusRing,
         className,
       )}
@@ -94,7 +101,7 @@ export const Combobox = {
   }: ComponentProps<typeof BaseCombobox.Popup>) => (
     <BaseCombobox.Popup
       className={cn(
-        "w-(--anchor-width) max-w-(--available-width) rounded-[7px] border border-(--ui-border) bg-(--ui-surface-panel) p-1 text-sm text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
+        "w-(--anchor-width) max-w-(--available-width) rounded-[7px] border border-(--ui-border) bg-(--ui-surface-panel) p-1 text-[length:var(--text-control)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}
       {...props}
@@ -114,7 +121,10 @@ export const Combobox = {
     ...props
   }: ComponentProps<typeof BaseCombobox.Empty>) => (
     <BaseCombobox.Empty
-      className={cn("px-2 py-3 text-xs text-(--ui-content-muted)", className)}
+      className={cn(
+        "px-2 py-3 text-[length:var(--text-label)] text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),
@@ -132,7 +142,7 @@ export const Combobox = {
     ...props
   }: ComponentProps<typeof BaseCombobox.ItemIndicator>) => (
     <BaseCombobox.ItemIndicator
-      className={cn("mr-2 text-(--ui-action-primary)", className)}
+      className={cn("mr-2 text-(--ui-content-primary)", className)}
       {...props}
     >
       ✓

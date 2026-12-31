@@ -11,6 +11,7 @@ const credentials_impl = @import("account_credentials_runtime");
 const network_attempt_impl = @import("account_network_attempt");
 const runtime_impl = @import("account_runtime");
 const summary_impl = @import("account_summary");
+const avatar_impl = @import("account_avatar");
 
 pub const Runtime = runtime_impl.Runtime;
 pub const Prepared = runtime_impl.Prepared;
@@ -35,4 +36,5 @@ test {
     _ = network_attempt_impl;
     _ = runtime_impl;
     _ = summary_impl;
+    _ = avatar_impl;
 }

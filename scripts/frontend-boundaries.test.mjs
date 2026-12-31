@@ -12,6 +12,7 @@ import {
   layerOf,
   layers,
   nativeSdkImportExceptions,
+  officeComponentModule,
   registeredDirectories,
 } from "./test-support/frontend-boundaries.mjs";
 
@@ -69,6 +70,8 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   // An R12 exception names a file that exists.
   for (const path of nativeSdkImportExceptions)
     assert.equal(tree.has(path), true, path);
+  // So does the one module R13 lets name the Office component.
+  assert.equal(tree.has(officeComponentModule), true);
   // An R7 exception is still needed: without it, its file breaks R7.
   assert.deepEqual(
     checkBoundaries(tree, { hostAccessExceptions: {} })
@@ -82,9 +85,9 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   for (const directory of registeredDirectories)
     assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
 
-  // The ratchet only goes down: a PR that moves client calls out of an app/
-  // file lowers its cap in the same change, and drops the cap of a file it
-  // removes.
+  // Each cap is what its file names now: a change that moves client calls
+  // out of an app/ file lowers its cap with them, and drops the cap of a
+  // file it removes.
   const counts = clientMemberCounts(tree);
   for (const [path, cap] of Object.entries(clientMemberCaps))
     assert.equal(
@@ -458,7 +461,7 @@ const violationSamples = [
         'import { useHostConnection } from "./services/react/host.tsx";',
     },
   ],
-  // HostProvider makes a connection and takes the command bar port: only
+  // HostProvider makes a connection and takes the feedback port: only
   // app/ renders it.
   [
     "R7",
@@ -662,6 +665,22 @@ const violationSamples = [
     },
   ],
   ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
+  // R13: one module names the Office component, types included.
+  [
+    "R13",
+    {
+      "features/task-panel/a.ts":
+        'export const load = () => import("@silurus/ooxml/xlsx");',
+    },
+  ],
+  [
+    "R13",
+    {
+      "features/x/a.ts":
+        'import type { XlsxWorkbook } from "@silurus/ooxml/xlsx";',
+    },
+  ],
+  ["R13", { "app/App.tsx": 'import "@silurus/ooxml";' }],
 ];
 
 test("each boundary rule rejects its synthetic violation", () => {
@@ -749,7 +768,7 @@ test("the boundary check reads real imports, not text", () => {
         'import { HostProvider } from "../services/react/host.tsx";',
         'import { snapshotWriter } from "../stores/snapshot-writer.ts";',
       ].join("\n"),
-      // Capped by R10 while it migrates.
+      // A registered access point, capped by R10.
       "app/App.tsx":
         'import { useHostClient } from "../services/react/host.tsx";',
       // The command timeout has a module of its own.
@@ -837,8 +856,64 @@ test("R10 caps the distinct client members each app/ file names", () => {
   );
   // An app/ file without a cap may name none.
   assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
-  // Features are not ratcheted: R7 decides which of their files get the client.
+  // Features are not capped: R7 decides which of their files get the client.
   assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
+});
+
+test("R10 keeps the Run's requests out of App once the Run has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 13 took these to features/tasks: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.tasks.compact(taskId, bindingEpoch);",
+    "client.readRunProcess(taskId, runId, afterOrder);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
+test("R10 keeps the Composer's requests out of App once the Composer has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 14 took these to features/composer: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.attachments.add(recover);",
+    "client.media.thumbnail(target);",
+    "client.tasks.selectModel(taskId, intent);",
+    "client.workspaces.refreshSkillCatalog(workspaceId);",
+    "client.onFileDrop(drop);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
+test("R10 keeps the submission's requests out of App once it has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 15 took these to features/composer: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.tasks.create(workspace, intent);",
+    "client.tasks.stop(taskId);",
+    "client.fetchSnapshot(scope);",
+    "client.readInboxTask(binding, taskId);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
 });
 
 test("AI UI stays above Foundation UI and below product features", async () => {
@@ -856,6 +931,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
       "Message.tsx",
       "index.ts",
       "markdown-file-links.ts",
+      "markdown-syntax.ts",
     ],
     "AI UI keeps one minimal public rendering vocabulary",
   );
@@ -919,6 +995,11 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
 
 test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
+  // The Composer's admission is in features/composer.
+  const composer = await readFile(
+    resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
+    "utf8",
+  );
   const newTask = await readFile(
     resolve(sourceRoot, "features", "tasks", "NewTaskView.tsx"),
     "utf8",
@@ -937,14 +1018,14 @@ test("Account states never replace or reinterpret the App", async () => {
   // New object admission still uses its actual model/Workspace authority.
   // Once identity acquisition began, continuous delivery uses that same Task.
   assert.match(
-    app,
+    composer,
     /const canCreateTask =\s*snapshot\.newTaskAdmission\.available &&\s*newTaskWorkspaceReady &&\s*newTaskModelState\.valid &&\s*!metaskAdmission\(/,
   );
   assert.match(
-    app,
+    composer,
     /!newTaskDraftActive \|\| taskIdentityPending \|\| canCreateTask/,
   );
-  assert.match(app, /activeTask\?\.inputAcceptance\.available/);
+  assert.match(composer, /activeTask\?\.inputAcceptance\.available/);
   assert.doesNotMatch(app, /setStatus\(\s*\{/);
   assert.doesNotMatch(app, /AccountPrerequisite|prerequisite=\{/);
   assert.doesNotMatch(
@@ -970,6 +1051,10 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
     resolve(sourceRoot, "components", "ConfirmationNotice.tsx"),
     "utf8",
   );
+  const historyRecovery = await readFile(
+    resolve(sourceRoot, "features", "tasks", "TaskHistoryRecovery.tsx"),
+    "utf8",
+  );
   assert.match(app, /const appMutationDisabled =\s*bridgeUnavailable;/);
   assert.doesNotMatch(app, /taskHistoryMutationBlocked/);
   assert.doesNotMatch(store, /taskHistoryMutationBlocked/);
@@ -977,41 +1062,51 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
   assert.match(app, /<TaskList[\s\S]*tasks=\{navigableTaskItems\}/);
   assert.match(taskList, /className="task-list-item focus-ring"/);
   assert.match(taskList, /disabled=\{\s*taskMutationDisabled/);
+  // The Task list's history notice, which the App mounts in the sidebar.
+  assert.match(app, /<TaskHistoryRecovery[\s\S]*?<TaskList/);
   assert.match(
-    app,
+    historyRecovery,
     /<ConfirmationNotice[\s\S]*?className="task-persistence-error"[\s\S]*?actionAvailable=\{/,
   );
   assert.match(confirmationNotice, /className=\{className\} role="alert"/);
 });
 
-test("degraded Task history does not create a permanent sidebar alert", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
-  assert.match(
-    app,
-    /taskHistoryPersistenceHealth !==\s*"degraded"[\s\S]*?task-persistence-error/,
-  );
-});
+// "degraded Task history does not create a permanent sidebar alert" read
+// App.tsx's source; task-list-host tests it as behavior: "a damaged Task
+// history offers recovery … a degraded one offers nothing".
 
 test("draft Workspace selection stays local until Task creation", async () => {
-  const [app, search] = await Promise.all([
+  const [app, composer, search] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
+      "utf8",
+    ),
     readFile(
       resolve(sourceRoot, "features", "search", "useGlobalSearch.ts"),
       "utf8",
     ),
   ]);
   assert.match(
-    app,
+    composer,
     /function setDraftWorkspaceById\(workspaceId: string\) \{[\s\S]*?newTaskDrafts\.setDirectory\(\{[\s\S]*?kind: "explicit"/,
   );
-  assert.doesNotMatch(app, /client\.selectWorkspace|WorkspaceSelectionIntents/);
+  for (const source of [app, composer])
+    assert.doesNotMatch(
+      source,
+      /client\.selectWorkspace|WorkspaceSelectionIntents/,
+    );
   assert.match(app, /onSelectTask=\{\(id\) => \{\s*navigation\.openTask\(id\)/);
   assert.match(search, /openTask\(result\.taskId\)/);
 });
 
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
-  const [app, store, selectors] = await Promise.all([
+  const [app, drafts, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "composer", "hooks", "drafts.ts"),
+      "utf8",
+    ),
     readFile(resolve(sourceRoot, "stores", "store.ts"), "utf8"),
     readFile(resolve(sourceRoot, "stores", "selectors.ts"), "utf8"),
   ]);
@@ -1019,8 +1114,9 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   assert.doesNotMatch(store, /activeWorkspaceId/);
   assert.doesNotMatch(selectors, /selectCurrentWorkspace/);
   assert.doesNotMatch(app, /snapshot\.selectedWorkspaceId/);
+  assert.doesNotMatch(drafts, /navigationWorkspaceId|activeWorkspaceId/);
   assert.match(
-    app,
+    drafts,
     /const composerWorkspaceId = newTaskDraftActive\s*\? draftDirectoryId\s*: (activeTask\?\.workspaceId \?\? selectedTaskSummary\?\.workspaceId|\(activeTask\?\.workspaceId \?\? selectedTaskSummary\?\.workspaceId\))/,
   );
   assert.match(
@@ -1048,37 +1144,33 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);
   assert.match(
     shell,
-    /className="commandbar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-context"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-context"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-alert-slot"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /if \(overlay && attentionDetails\.current\)[\s\S]*?attentionDetails\.current\.open = false/,
-  );
-  assert.match(
-    shell,
-    /className="commandbar-alert-slot"[\s\S]*?<\/div>\s*<WindowControls/,
+    /className="titlebar-actions"[\s\S]*?<\/div>\s*<WindowControls/,
   );
   for (const group of [
-    "commandbar-leading-actions",
-    "commandbar-context",
-    "commandbar-alert-slot",
+    "titlebar-leading-actions",
+    "titlebar-context",
+    "titlebar-actions",
   ]) {
     assert.match(
       shell,
       new RegExp(
-        `className="${group}"[^>]*data-native-window-drag-exclude[\\s\\S]*?className="commandbar-inert-content"[\\s\\S]*?inert=\\{overlay \\? true : undefined\\}`,
+        `className="${group}"[^>]*data-native-window-drag-exclude[\\s\\S]*?className="titlebar-inert-content"[\\s\\S]*?inert=\\{overlay \\? true : undefined\\}`,
       ),
     );
   }
-  assert.match(css, /\.commandbar-inert-content\s*\{\s*display: contents;/);
+  assert.match(css, /\.titlebar-inert-content\s*\{\s*display: contents;/);
 
   assert.match(
     shell,
@@ -1219,10 +1311,14 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
 
-  assert.match(shell, /app-commandbar/);
-  assert.match(shell, /attentionNotice/);
-  assert.match(shell, /commandbar-alert-slot/);
-  assert.match(shell, /aria-live="polite"/);
+  assert.match(shell, /window-titlebar/);
+  assert.match(shell, /titlebar-actions/);
+  // The live region is the shell root's first child, outside the title bar
+  // and the overlay's inert content, so it reads out with Settings open.
+  assert.match(
+    shell,
+    /className="app-window"[\s\S]*?>\s*<span\s+className="sr-only"\s+role="status"\s+aria-live="polite"\s+aria-atomic="true"\s*>[\s\S]*?<\/span>\s*<\/span>\s*<WindowTitlebar/,
+  );
   assert.match(shell, /WindowTitlebar/);
   assert.match(rootFailure, /connection-failure-toolbar/);
   assert.match(rootFailure, /WindowTitlebar/);
@@ -1255,12 +1351,12 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   assert.match(css, /--window-bar-height: 52px/);
   assert.doesNotMatch(
     css,
-    /\.app-commandbar::before\s*\{[^}]*border-right:/,
+    /\.window-titlebar::before\s*\{[^}]*border-right:/,
     "the resting sidebar divider starts below the titlebar",
   );
   assert.match(
     css,
-    /\.commandbar-leading-actions\s*\{[^}]*justify-self: start;/,
+    /\.titlebar-leading-actions\s*\{[^}]*justify-self: start;/,
     "the leading controls leave the rest of their titlebar column draggable",
   );
   assert.match(
@@ -1323,7 +1419,6 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
 });
 
 test("timed-out mutations resync from Host state without automatic replay", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const client = await readFile(
     resolve(sourceRoot, "services", "client.ts"),
     "utf8",
@@ -1332,10 +1427,10 @@ test("timed-out mutations resync from Host state without automatic replay", asyn
   assert.match(client, /Promise\.race\(\[pending, timeout\]\)/);
   assert.match(client, /BridgeCommandTimeoutError/);
   assert.doesNotMatch(client, /catch[^{]*\{[^}]*this\.invoke/s);
-  assert.match(
-    app,
-    /instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/,
-  );
+  // The Task commands' answers lost to a timeout read the Host's view and
+  // are not sent again: behavior tests in task-list-host (a deletion, a
+  // restore) and task-archive-visibility (rename, archive, a project move,
+  // a pin) replace the App source match that stood here.
   // A cancellation keeps a slot of its own: account-host.test.mjs, "a
   // cancellation is sent while an operation is in flight, one at a time".
 });
@@ -1352,6 +1447,23 @@ test("product CSS never overrides foundation popup geometry", async () => {
   );
   assert.doesNotMatch(css, /translate: none/);
   assert.doesNotMatch(css, /(?<!text-)transform: none/);
+});
+
+test("feedback has no way back into the title bar", async () => {
+  const [shell, feedback] = await Promise.all([
+    readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "feedback-state.ts"), "utf8"),
+  ]);
+  // Feedback is said where it belongs: by the input, by the control that
+  // asked, or where a result lands. The store selects nothing for the bar.
+  assert.doesNotMatch(
+    feedback,
+    /export function (selectCommandBarFeedback|statusVisibleInCommandBar)\b/,
+  );
+  assert.doesNotMatch(feedback, /\blocal\?: boolean/);
+  // The shell takes no feedback to show and draws no popover for it.
+  assert.doesNotMatch(shell, /attention(Notice|Content|Busy|Announcement)/);
+  assert.doesNotMatch(shell, /<details\b|(?:commandbar|titlebar)-alert/);
 });
 
 test("overlay popups stay mounted while their root can animate closed", async () => {
@@ -1604,10 +1716,7 @@ test("the handoff drafts import keeps the old draft keys and its call in one mod
     `${legacyHandoffModule} is registered but missing`,
   );
   for (const [path, source] of [
-    [
-      "features/inbox/handoff-drafts.ts",
-      'const prefix = "metawork.handoff.v1.";',
-    ],
+    ["stores/handoff-drafts.ts", 'const prefix = "metawork.handoff.v1.";'],
     [
       "features/composer/drafts.ts",
       'const newTaskPrefix = "metawork.new-task-project-draft.v1.";',

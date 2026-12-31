@@ -7,6 +7,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, createRef, useState } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -95,11 +96,21 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
+);
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
 );
 
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
@@ -231,6 +242,8 @@ async function renderSubmissionApp(
   let revision;
   let rejectRevision;
   let connectionGeneration = 0;
+  // A generation whose reads fail: a lost sync that only a new one ends.
+  let failingGeneration = null;
   let resolveRun;
   const createResolvers = [];
   const createRejectors = [];
@@ -239,14 +252,19 @@ async function renderSubmissionApp(
     resolveRun = resolve;
   });
   const inputs = [],
+    deliveries = [],
     targets = [],
     operationIds = [],
     cancellations = [];
   let creations = 0;
+  let shortcut = () => {};
   for (const [name, fn] of Object.entries({
     ...fakeDraftHost(drafts),
     available: () => true,
-    onShortcut: () => () => {},
+    onShortcut: (consume) => {
+      shortcut = consume;
+      return () => {};
+    },
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
     onAppRevision: (callback, reject) => {
@@ -258,6 +276,8 @@ async function renderSubmissionApp(
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => {
+      if (failingGeneration === connectionGeneration)
+        throw new Error("read unavailable");
       const { personalSkills, ...view } = snapshot;
       return productStateFixture(view, scope);
     },
@@ -273,7 +293,7 @@ async function renderSubmissionApp(
             management: null,
           }
         : null,
-    createTask: (...args) => {
+    "tasks.create": (...args) => {
       creations += 1;
       createRequests.push(args);
       return new Promise((resolve, reject) => {
@@ -285,11 +305,12 @@ async function renderSubmissionApp(
       cancellations.push([taskId, runId]);
       return { taskId, runId, cancelRequested: true };
     },
-    stopTask: async (taskId) => {
+    "tasks.stop": async (taskId) => {
       cancellations.push([taskId]);
     },
-    sendInput: (operationId, taskId, input) => {
+    "tasks.sendInput": (operationId, taskId, input, delivery) => {
       inputs.push([taskId, null, input]);
+      deliveries.push(delivery);
       targets.push({ taskId });
       operationIds.push(operationId);
       return running.then((result) => {
@@ -310,6 +331,8 @@ async function renderSubmissionApp(
         name.slice("skills.".length),
         fn,
       );
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
@@ -344,18 +367,26 @@ async function renderSubmissionApp(
   const textarea = document.querySelector(".composer-bar textarea");
   return {
     textarea,
+    /** The Host sends a native shortcut (`app.zon`). */
+    shortcut: (id) => act(async () => shortcut({ id })),
     drafts,
     snapshot,
     task,
     inputs,
+    deliveries,
     targets,
     operationIds,
     cancellations,
     creations: () => creations,
     createRequests,
     connectionGeneration: () => connectionGeneration,
-    failRevision: async () =>
-      act(async () => rejectRevision(new Error("malformed revision"))),
+    loseSync: async () => {
+      failingGeneration = connectionGeneration;
+      snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+      await act(async () =>
+        revision(snapshot.revision, snapshot.securityEpoch ?? "1"),
+      );
+    },
     publish: async () => {
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       await act(async () =>
@@ -402,6 +433,645 @@ async function renderSubmissionApp(
       act(async () => resolveRun(result)),
   };
 }
+
+test("isolated Task hides its controls, keeps the draft and allows other Tasks, new Tasks and retry", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskDetailContractError } = await vite.ssrLoadModule(
+    "/src/contracts/contract-error.ts",
+  );
+  const other = {
+    ...structuredClone(fixture.task),
+    id: "98",
+    title: "Another task",
+  };
+  fixture.snapshot.tasks.push(other);
+  fireEvent.change(fixture.textarea, {
+    target: { value: "retain this draft" },
+  });
+  let broken = true;
+  const reads = [];
+  ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) => {
+    reads.push(scope.taskId);
+    const view = productStateFixture(fixture.snapshot, scope);
+    if (scope.taskId === fixture.task.id && broken)
+      throw new TaskDetailContractError(
+        scope.taskId,
+        view.securityEpoch,
+        view.revision,
+        "private diagnostic",
+      );
+    return view;
+  });
+  await fixture.publish();
+  const reload = () => screen.getByRole("button", { name: "Reload task" });
+  await waitFor(() => assert.equal(reload().disabled, false));
+  assert.equal(document.querySelector(".composer-bar textarea"), null);
+  assert.equal(
+    screen.queryByRole("button", { name: "Task information" }),
+    null,
+  );
+  assert.equal(screen.queryByText(/private diagnostic/), null);
+  assert.deepEqual(reads, [fixture.task.id, null]);
+  await fixture.publish();
+  await waitFor(() => assert.equal(reads.length, 3));
+  assert.equal(reads.at(-1), null);
+  fireEvent.click(screen.getAllByRole("button", { name: /Another task/ })[0]);
+  await screen.findByRole("button", { name: "Task information" });
+  assert.equal(reads.at(-1), other.id);
+  assert.equal(document.querySelector(".composer-bar textarea").value, "");
+  fireEvent.click(
+    screen.getByRole("button", { name: "New task", exact: true }),
+  );
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".composer-bar textarea").disabled,
+      false,
+    ),
+  );
+  fireEvent.click(
+    screen.getAllByRole("button", { name: /Submission task/ })[0],
+  );
+  await waitFor(() => assert.equal(reload().disabled, false));
+  broken = false;
+  fireEvent.click(reload());
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".composer-bar textarea")?.value,
+      "retain this draft",
+    ),
+  );
+  assert.equal(fixture.connectionGeneration(), 1);
+  assert.equal(fixture.inputs.length, 0);
+});
+
+test("an isolated Task's receipt cannot trigger history reads or Stop in another Task or draft", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskDetailContractError } = await vite.ssrLoadModule(
+    "/src/contracts/contract-error.ts",
+  );
+  const other = {
+    ...structuredClone(fixture.task),
+    id: "98",
+    title: "Idle task",
+  };
+  fixture.snapshot.tasks.push(other);
+  await sendOne(fixture, "A is waiting");
+  const operationId = fixture.operationIds[0];
+  fixture.task.inputSubmissions = [
+    {
+      submission: {
+        operationId,
+        receivedAtUnixMs: null,
+        presentationOrder: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "A is waiting", redacted: false },
+      state: "waiting",
+      reason: null,
+    },
+  ];
+  fixture.snapshot.revision = "2";
+  let broken = true;
+  const reads = [];
+  ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) => {
+    const view = productStateFixture(fixture.snapshot, scope);
+    reads.push(view);
+    if (scope.taskId === fixture.task.id && broken)
+      throw new TaskDetailContractError(
+        scope.taskId,
+        view.securityEpoch,
+        view.revision,
+        "bad detail",
+      );
+    return view;
+  });
+  await fixture.settle();
+  await screen.findByRole("button", { name: "Reload task" });
+  fireEvent.click(screen.getAllByRole("button", { name: /Idle task/ })[0]);
+  await screen.findByRole("button", { name: "Task information" });
+  for (const revision of ["3", "4"]) {
+    await fixture.publish();
+    await waitFor(() => assert.equal(reads.at(-1).revision, revision));
+    assert.equal(reads.at(-1).scope.taskId, other.id);
+    assert.deepEqual(reads.at(-1).receipts, [
+      { taskId: fixture.task.id, operationId, observed: true },
+    ]);
+    assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
+    assert.ok(screen.getByRole("button", { name: "Send" }));
+  }
+  const editor = document.querySelector(".composer-bar textarea");
+  fireEvent.keyDown(editor, { key: "Escape" });
+  fireEvent.keyDown(editor, { key: "Escape" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "New task", exact: true }),
+  );
+  await waitFor(() => assert.equal(reads.at(-1).scope.taskId, null));
+  assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
+  assert.deepEqual(fixture.cancellations, []);
+  assert.equal(
+    reads.filter((v) => v.scope.taskId === fixture.task.id).length,
+    1,
+  );
+  broken = false;
+  fireEvent.click(
+    screen.getAllByRole("button", { name: /Submission task/ })[0],
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Stop task" }));
+  await waitFor(() =>
+    assert.deepEqual(fixture.cancellations, [[fixture.task.id]]),
+  );
+  assert.equal(fixture.inputs.length, 1);
+});
+
+test("Stop names only its Task: the queued messages stay in the conversation as stopped and none goes to the draft", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const message = (operationId, text, state = "waiting") => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text, redacted: false },
+    state,
+    reason: null,
+    queue:
+      state === "waiting"
+        ? { phase: "queued", insertBlocker: null, insertNotice: null }
+        : null,
+    ...(state === "cancelled" ? { retryAvailable: true } : {}),
+  });
+  fixture.task.inputSubmissions = [
+    message("queued-a", "first"),
+    message("queued-b", "second"),
+  ];
+  await fixture.publish();
+  await screen.findByText("second");
+  const stops = [];
+  ctx.mock.method(TaskRequests.prototype, "stop", async (...args) => {
+    stops.push(args);
+    // Every queued message stays in the record as stopped, each with the
+    // copy it may be sent again from.
+    fixture.task.inputSubmissions = [
+      message("queued-a", "first", "cancelled"),
+      message("queued-b", "second", "cancelled"),
+    ];
+    return { taskId: args[0], stopRequested: true };
+  });
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Stop task" })),
+  );
+  assert.deepEqual(stops, [[fixture.task.id]]);
+  await fixture.publish();
+  await waitFor(() =>
+    assert.equal(screen.getAllByRole("button", { name: "Resend" }).length, 2),
+  );
+  assert.equal(screen.getAllByRole("button", { name: "Delete" }).length, 2);
+  assert.ok(screen.getByText("first"));
+  assert.ok(screen.getByText("second"));
+  assert.equal(document.querySelector(".composer-bar textarea").value, "");
+});
+
+test("a queued message taken back to edit stops on the Host, fills only an empty composer, and otherwise stays stopped", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const queued = (operationId, text) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text, redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  });
+  // What the Host keeps of a message an edit stopped.
+  const stopped = (operationId, text) => ({
+    ...queued(operationId, text),
+    state: "cancelled",
+    queue: null,
+    retryAvailable: true,
+  });
+  fixture.task.inputSubmissions = [
+    queued("queued-a", "first"),
+    queued("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await fixture.publish();
+  await screen.findByText("second");
+  const stops = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "stopInput",
+    (taskId, operationId) =>
+      new Promise((resolve, reject) =>
+        stops.push({ taskId, operationId, resolve, reject }),
+      ),
+  );
+  const deletions = [];
+  // What the Host had of the Task's draft when the stopped copy went.
+  const draftAtDeletion = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "deleteInput",
+    async (taskId, operationId) => {
+      deletions.push([taskId, operationId]);
+      draftAtDeletion.push(fixture.drafts.get(`task:${taskId}`)?.draft.text);
+      return { taskId, operationId, deleted: true, reason: null };
+    },
+  );
+  const withdrawals = [];
+  ctx.mock.method(TaskRequests.prototype, "withdrawInput", async (...args) => {
+    withdrawals.push(args);
+    throw new Error("an edit removes nothing outright");
+  });
+  const queue = () =>
+    within(screen.getByRole("list", { name: "Queued messages" }));
+  const editButtons = () => queue().getAllByRole("button", { name: "Edit" });
+  const answer = (operationId) => ({
+    taskId: fixture.task.id,
+    operationId,
+    stopped: true,
+    reason: null,
+  });
+
+  // A composer with content takes nothing back: nothing is merged into it.
+  fireEvent.change(fixture.textarea, { target: { value: "typing" } });
+  assert.equal(editButtons()[0].disabled, true);
+  assert.equal(editButtons()[0].title, "The composer has unsent content");
+  // Into an empty composer the message comes back as it was, and its
+  // stopped copy leaves the conversation.
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.deepEqual(
+    stops.map(({ taskId, operationId }) => [taskId, operationId]),
+    [[fixture.task.id, "queued-a"]],
+  );
+  fixture.task.inputSubmissions = [
+    stopped("queued-a", "first"),
+    queued("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await act(async () => stops[0].resolve(answer("queued-a")));
+  await waitFor(() => assert.equal(fixture.textarea.value, "first"));
+  await waitFor(() =>
+    assert.deepEqual(deletions, [[fixture.task.id, "queued-a"]]),
+  );
+  // The copy went only once the Host had the draft.
+  assert.deepEqual(draftAtDeletion, ["first"]);
+  assert.equal(fixture.inputs.length, 0);
+
+  // The composer filled while the Host answered: nothing is merged and
+  // nothing is sent. The message stays in the conversation as stopped,
+  // with its own resend and delete, and the user is told once.
+  fixture.task.inputSubmissions = [
+    queued("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await fixture.publish();
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons().length, 3));
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.equal(stops.length, 2);
+  assert.equal(stops[1].operationId, "queued-b");
+  fireEvent.change(fixture.textarea, { target: { value: "new words" } });
+  fixture.task.inputSubmissions = [
+    stopped("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await act(async () => stops[1].resolve(answer("queued-b")));
+  await waitFor(() =>
+    assert.ok(
+      screen.queryAllByText(
+        "The composer had new content, so the message stays in the conversation as stopped.",
+      ).length > 0,
+    ),
+  );
+  assert.equal(fixture.textarea.value, "new words");
+  assert.equal(fixture.inputs.length, 0);
+  assert.equal(deletions.length, 1);
+
+  // An answer that is lost is read back by the message's own operation id:
+  // the record says it stopped, so it comes into the empty composer.
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.equal(stops[2].operationId, "queued-c");
+  fixture.task.inputSubmissions = [
+    stopped("queued-b", "second"),
+    stopped("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await act(async () => stops[2].reject(new Error("answer lost")));
+  await waitFor(() => assert.equal(fixture.textarea.value, "third"));
+  await waitFor(() =>
+    assert.deepEqual(deletions[1], [fixture.task.id, "queued-c"]),
+  );
+  assert.equal(draftAtDeletion[1], "third");
+  // A record still waiting proves it did not stop: the composer stays
+  // empty and the result is only unconfirmed. Nothing is read from a
+  // record that cannot be found.
+  fixture.task.inputSubmissions = [
+    stopped("queued-b", "second"),
+    queued("queued-d", "fourth"),
+  ];
+  await fixture.publish();
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons().length, 1));
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.equal(stops[3].operationId, "queued-d");
+  await act(async () => stops[3].reject(new Error("answer lost")));
+  await waitFor(() =>
+    assert.ok(screen.queryAllByText(/result not yet confirmed/).length > 0),
+  );
+  assert.equal(fixture.textarea.value, "");
+  assert.equal(deletions.length, 2);
+  assert.equal(fixture.inputs.length, 0);
+  assert.equal(withdrawals.length, 0);
+});
+
+test("a queued message taken back to edit keeps its stopped copy until the Host has recorded the draft", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const queued = {
+    submission: {
+      operationId: "queued-a",
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text: "first", redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  };
+  fixture.task.inputSubmissions = [queued];
+  await fixture.publish();
+  await screen.findByText("first");
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "stopInput",
+    async (taskId, operationId) => {
+      fixture.task.inputSubmissions = [
+        { ...queued, state: "cancelled", queue: null, retryAvailable: true },
+      ];
+      return { taskId, operationId, stopped: true, reason: null };
+    },
+  );
+  const deletions = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "deleteInput",
+    async (taskId, operationId) => {
+      deletions.push([taskId, operationId]);
+      return { taskId, operationId, deleted: true, reason: null };
+    },
+  );
+  // The Host cannot record drafts now.
+  ctx.mock.method(BridgeClient.prototype, "writeDraft", async () => {
+    throw new Error("draft store unavailable");
+  });
+  const edit = within(
+    screen.getByRole("list", { name: "Queued messages" }),
+  ).getByRole("button", { name: "Edit" });
+  fireEvent.click(edit);
+  await waitFor(() => assert.equal(fixture.textarea.value, "first"));
+  // The draft lives in this window only, so the stopped copy stays the
+  // message's durable form, and the user is told.
+  await waitFor(() =>
+    assert.ok(
+      screen.queryAllByText(
+        "The message is in the composer. Its draft is not saved yet, so its stopped copy stays in the conversation.",
+      ).length > 0,
+    ),
+  );
+  assert.equal(deletions.length, 0);
+  assert.equal(fixture.inputs.length, 0);
+});
+
+const reloadNote =
+  "Unsent attachments are not kept after reload. Add them again before sending.";
+const noteDraft = {
+  kind: "text",
+  quotes: [],
+  text: "",
+  attachmentsReloadRequired: true,
+};
+/** How many times the Composer asks for its files again. */
+const reloadNotes = () => screen.queryAllByText(reloadNote).length;
+
+/** The queue's message that is only `attachment`, then one of plain text. */
+function queuedFileThenText(fixture, attachment) {
+  const queued = (operationId, input) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input,
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  });
+  return [
+    queued("queued-file", {
+      kind: "multimodal",
+      text: null,
+      attachments: [{ sizeBytes: "12", redacted: false, ...attachment }],
+      skill: null,
+      redacted: false,
+    }),
+    queued("queued-text", { kind: "text", text: "second", redacted: false }),
+  ];
+}
+const queueEditButtons = () =>
+  within(screen.getByRole("list", { name: "Queued messages" })).getAllByRole(
+    "button",
+    { name: "Edit" },
+  );
+
+for (const { name, attachment, ending } of [
+  {
+    name: "TXT",
+    attachment: { kind: "file", displayName: "notes.txt" },
+    ending: "removed",
+  },
+  {
+    name: "PNG",
+    attachment: {
+      kind: "image",
+      format: "png",
+      displayName: "chart.png",
+      media: true,
+    },
+    ending: "sent",
+  },
+])
+  test(`a queued message that is only a ${name} leaves its note with the Host before its copy goes, over a reload and until files are chosen`, async (ctx) => {
+    const fixture = await renderSubmissionApp(ctx, { active: true });
+    const slot = `task:${fixture.task.id}`;
+    const [file, text] = queuedFileThenText(fixture, attachment);
+    fixture.task.inputSubmissions = [file, text];
+    await fixture.publish();
+    await screen.findByText("second");
+    ctx.mock.method(
+      TaskRequests.prototype,
+      "stopInput",
+      async (taskId, operationId) => {
+        fixture.task.inputSubmissions = [
+          { ...file, state: "cancelled", queue: null, retryAvailable: true },
+          text,
+        ];
+        return { taskId, operationId, stopped: true, reason: null };
+      },
+    );
+    // What the Host had of the Task's draft when the stopped copy went.
+    const deletions = [];
+    ctx.mock.method(
+      TaskRequests.prototype,
+      "deleteInput",
+      async (taskId, operationId) => {
+        deletions.push([
+          operationId,
+          structuredClone(fixture.drafts.get(`task:${taskId}`)?.draft ?? null),
+        ]);
+        fixture.task.inputSubmissions = [text];
+        return { taskId, operationId, deleted: true, reason: null };
+      },
+    );
+    fireEvent.click(queueEditButtons()[0]);
+    await waitFor(() =>
+      assert.deepEqual(deletions, [["queued-file", noteDraft]]),
+    );
+    assert.equal(reloadNotes(), 1);
+    await waitFor(() => assert.equal(queueEditButtons().length, 1));
+    assert.equal(queueEditButtons()[0].disabled, true);
+    // Text typed and taken out again is saved like any other, note and all.
+    fireEvent.change(fixture.textarea, { target: { value: "later" } });
+    await waitFor(() =>
+      assert.equal(fixture.drafts.get(slot)?.draft.text, "later"),
+    );
+    fireEvent.change(fixture.textarea, { target: { value: "" } });
+    await waitFor(() =>
+      assert.notEqual(fixture.drafts.get(slot)?.draft.text, "later"),
+    );
+    assert.deepEqual(fixture.drafts.get(slot)?.draft, noteDraft);
+
+    // The page is loaded again: only what the Host kept is left.
+    cleanup();
+    const again = await renderPendingPasteApp(ctx, {
+      active: true,
+      drafts: fixture.drafts,
+    });
+    again.task.inputSubmissions = [text];
+    await again.publish();
+    await screen.findByText("second");
+    assert.equal(reloadNotes(), 1);
+    assert.equal(queueEditButtons()[0].disabled, true);
+    assert.deepEqual(again.drafts.get(slot)?.draft, noteDraft);
+
+    // Files chosen again take the note's place; without them nothing is left.
+    await again.begin();
+    await again.finish();
+    await screen.findByText(again.attachment.displayName);
+    assert.equal(reloadNotes(), 0);
+    if (ending === "removed") {
+      ctx.mock.method(AttachmentRequests.prototype, "release", async () => ({
+        released: true,
+      }));
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: `Remove ${again.attachment.displayName}`,
+        }),
+      );
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => assert.equal(again.inputs.length, 1));
+      assert.deepEqual(again.inputs[0][2].attachmentTokens, [
+        again.attachment.token,
+      ]);
+      await again.settle({ accepted: true });
+    }
+    await waitFor(() => assert.equal(again.drafts.has(slot), false));
+    assert.equal(reloadNotes(), 0);
+    await waitFor(() => assert.equal(queueEditButtons()[0].disabled, false));
+  });
+
+test("a queued message that is only a file keeps its stopped copy when the Host does not record its note", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  for (const attachment of [
+    { kind: "file", displayName: "notes.txt" },
+    {
+      kind: "image",
+      format: "png",
+      displayName: "chart.png",
+      media: true,
+    },
+  ]) {
+    const [file] = queuedFileThenText(fixture, attachment);
+    fixture.task.inputSubmissions = [file];
+    await fixture.publish();
+    await waitFor(() => assert.equal(queueEditButtons()[0].disabled, false));
+    ctx.mock.method(
+      TaskRequests.prototype,
+      "stopInput",
+      async (taskId, operationId) => {
+        fixture.task.inputSubmissions = [
+          { ...file, state: "cancelled", queue: null, retryAvailable: true },
+        ];
+        return { taskId, operationId, stopped: true, reason: null };
+      },
+    );
+    const deletions = [];
+    ctx.mock.method(TaskRequests.prototype, "deleteInput", async (...args) => {
+      deletions.push(args);
+    });
+    // Full: the Host answers, and keeps what it had.
+    const written = [];
+    const refused = ctx.mock.method(
+      BridgeClient.prototype,
+      "writeDraft",
+      async (_slot, value) => {
+        written.push(structuredClone(value));
+        return "quota_exceeded";
+      },
+    );
+    fireEvent.click(queueEditButtons()[0]);
+    await waitFor(() =>
+      assert.ok(
+        screen.queryAllByText(
+          "The message is in the composer. Its draft is not saved yet, so its stopped copy stays in the conversation.",
+        ).length > 0,
+      ),
+    );
+    assert.deepEqual(written, [{ draft: noteDraft }]);
+    assert.equal(deletions.length, 0);
+    assert.equal(reloadNotes(), 1);
+    refused.mock.restore();
+    // Sending text is one way the note goes; here the next case starts over.
+    fireEvent.change(fixture.textarea, { target: { value: "sent" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await fixture.settle({ accepted: true });
+    await waitFor(() => assert.equal(reloadNotes(), 0));
+  }
+});
 
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
@@ -515,7 +1185,7 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   const second = new Promise((resolve) => {
     finishSecond = resolve;
   });
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () => {
+  ctx.mock.method(AttachmentRequests.prototype, "add", () => {
     const index = operations.length;
     const op = new AttachmentAddOperation(
       {
@@ -588,6 +1258,139 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   await fixture.settle();
 });
 
+// The Composer takes files dropped on the window only while the workbench
+// shows it; a draft's image opens in the App's viewer.
+
+test("App takes files dropped on the window only while the workbench shows the Composer, and opens a draft image in the viewer", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  fixture.snapshot.capabilities.attachments.enabled = true;
+  await fixture.publish();
+  const { AttachmentAddOperation } = await vite.ssrLoadModule(
+    "/src/services/attachment-receive.ts",
+  );
+  ctx.mock.getter(
+    AttachmentRequests.prototype,
+    "inputMode",
+    () => "file_bytes",
+  );
+  const file = new File(["image bytes"], "dropped.png", { type: "image/png" });
+  const sources = [];
+  ctx.mock.method(
+    AttachmentRequests.prototype,
+    "add",
+    () =>
+      new AttachmentAddOperation(
+        {
+          begin: async (source) => {
+            sources.push(source);
+            return { status: "accepted" };
+          },
+          append: async () => ({ status: "accepted" }),
+          finish: async () => ({
+            status: "ready",
+            attachments: [
+              {
+                token: "d".repeat(48),
+                kind: "image",
+                format: "png",
+                displayName: "dropped.png",
+                sizeBytes: String(file.size),
+              },
+            ],
+          }),
+          cancel: async () => ({ status: "cleaned", released: true }),
+          recover: async () => assert.fail("No recovery expected"),
+        },
+        3,
+      ),
+  );
+  const drop = () =>
+    act(() => {
+      const event = new window.Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [file], types: ["Files"] },
+      });
+      document.dispatchEvent(event);
+    });
+
+  const user = userEvent.setup({ document });
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Settings", exact: true }),
+  );
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  await drop();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(sources.length, 0, "a drop over Settings adds nothing");
+  fireEvent.keyDown(settings, { key: "Escape" });
+  await waitFor(() =>
+    assert.equal(screen.queryByRole("dialog", { name: "Settings" }), null),
+  );
+
+  await drop();
+  await waitFor(() => assert.equal(sources.length, 1));
+  assert.equal(sources[0].kind, "file_bytes");
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Preview dropped.png" }),
+  );
+  await screen.findByRole("dialog", { name: /dropped\.png/ });
+});
+
+test("App releases a Task draft's attachments once the Task leaves the list", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  fixture.snapshot.capabilities.attachments.enabled = true;
+  await fixture.publish();
+  const { AttachmentAddOperation } = await vite.ssrLoadModule(
+    "/src/services/attachment-receive.ts",
+  );
+  const file = new File(["image bytes"], "kept.png", { type: "image/png" });
+  ctx.mock.method(
+    AttachmentRequests.prototype,
+    "add",
+    () =>
+      new AttachmentAddOperation(
+        {
+          begin: async () => ({ status: "accepted" }),
+          append: async () => ({ status: "accepted" }),
+          finish: async () => ({
+            status: "ready",
+            attachments: [
+              {
+                token: "k".repeat(48),
+                kind: "image",
+                format: "png",
+                displayName: "kept.png",
+                sizeBytes: String(file.size),
+              },
+            ],
+          }),
+          cancel: async () => ({ status: "cleaned", released: true }),
+          recover: async () => assert.fail("No recovery expected"),
+        },
+        3,
+      ),
+  );
+  const released = [];
+  ctx.mock.method(AttachmentRequests.prototype, "release", async (token) => {
+    released.push(token);
+    return { released: true };
+  });
+  fireEvent.change(fixture.textarea, { target: { value: "with a picture" } });
+  pasteItems(fixture.textarea, [imageItem(file)]);
+  await screen.findByText("kept.png");
+  await fixture.publish();
+  assert.deepEqual(released, []);
+
+  fixture.snapshot.tasks = [];
+  await fixture.publish();
+  await waitFor(() => assert.deepEqual(released, ["k".repeat(48)]));
+});
+
 async function renderPendingPasteApp(ctx, options) {
   const fixture = await renderSubmissionApp(ctx, options);
   fixture.snapshot.capabilities.attachments.enabled = true;
@@ -603,7 +1406,7 @@ async function renderPendingPasteApp(ctx, options) {
   const finished = new Promise((resolve) => {
     resolveFinish = resolve;
   });
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () => {
+  ctx.mock.method(AttachmentRequests.prototype, "add", () => {
     additions++;
     return new AttachmentAddOperation(
       {
@@ -743,14 +1546,14 @@ test("App image paste reports unavailable attachments without starting a writer"
   assert.equal(screen.queryByRole("menuitem", { name: "Add files" }), null);
   await user.keyboard("{Escape}");
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () =>
+  ctx.mock.method(AttachmentRequests.prototype, "add", () =>
     assert.fail("Unavailable attachments must not reserve resources"),
   );
   const file = new File(["png"], "a.png", { type: "image/png" });
   const event = pasteItems(fixture.textarea, [imageItem(file)]);
   assert.equal(event.defaultPrevented, true);
   assert.match(screen.getByRole("alert").textContent, /cannot be added/);
-  assert.equal(BridgeClient.prototype.createAttachmentAdd.mock.callCount(), 0);
+  assert.equal(AttachmentRequests.prototype.add.mock.callCount(), 0);
   assert.equal(fixture.inputs.length, 0);
 });
 
@@ -1009,8 +1812,11 @@ for (const catalogFirst of [true, false]) {
     await user.click(
       await screen.findByRole("option", { name: "Replacement model" }),
     );
-    await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-    assert.equal(fixture.textarea.value, "Original instruction");
+    // The refused message keeps its own record and resend; what the user
+    // writes now goes with the model just chosen.
+    assert.ok(screen.getByRole("button", { name: "Resend" }));
+    assert.equal(fixture.textarea.value, "");
+    await user.type(fixture.textarea, "Original instruction");
     await user.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => assert.equal(fixture.creations(), 2));
     assert.deepEqual(fixture.createRequests[1], [
@@ -1032,7 +1838,7 @@ for (const catalogFirst of [true, false]) {
   });
 }
 
-test("App shared creation rejection preserves later edits and permits one explicit retry", async (ctx) => {
+test("App shared creation rejection preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -1051,17 +1857,48 @@ test("App shared creation rejection preserves later edits and permits one explic
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  // Their Task is not made yet, so nobody else can have its conversation.
+  assert.deepEqual(
+    resend.map((button) => button.disabled),
+    [false, false],
   );
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
+});
+
+test("App sends the first message of a Task of whose MCP servers the Host knows nothing yet", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const { decodeTaskCreateResult } = await vite.ssrLoadModule(
+    "/src/contracts/decode-contracts.ts",
+  );
+  ctx.mock.method(TaskRequests.prototype, "create", async () =>
+    decodeTaskCreateResult({
+      accepted: true,
+      taskId: fixture.task.id,
+      projectId: null,
+      bindingEpoch: fixture.task.binding.epoch,
+      mcpAuthority: null,
+      reason: null,
+    }),
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "first message" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.deepEqual(fixture.targets, [{ taskId: fixture.task.id }]);
+  assert.equal(fixture.inputs[0][2].text, "first message");
+  await fixture.settle();
+  assert.equal(screen.queryByText(translate("en-US", "input.unknown")), null);
 });
 
 test("App creation retry captures another source and the newly selected Workspace", async (ctx) => {
@@ -1497,7 +2334,7 @@ test("App send rejection keeps the created Task identity for a later send", asyn
   );
 });
 
-test("App rejected creation restores the attachment grant with its draft", async (ctx) => {
+test("App rejected creation resends its own record with the attachment grant it still holds", async (ctx) => {
   const fixture = await renderPendingPasteApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   await user.type(fixture.textarea, "Instruction with attachment");
@@ -1508,11 +2345,12 @@ test("App rejected creation restores the attachment grant with its draft", async
   await waitFor(() => assert.equal(fixture.creations(), 1));
   await fixture.rejectCreation("execution_unavailable");
   await screen.findByRole("combobox", { name: "Model" });
-  await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-  assert.equal(fixture.textarea.value, "Instruction with attachment");
+  // The refused message still holds its file: it is sent again from its
+  // own record, and the composer stays as it is.
   assert.ok(screen.getByText(fixture.attachment.displayName));
+  await user.click(screen.getByRole("button", { name: "Resend" }));
+  assert.equal(fixture.textarea.value, "");
   assert.equal(fixture.additions(), 1);
-  await user.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
@@ -1529,14 +2367,10 @@ test("App releases rejected draft grants before staging new files", async (ctx) 
   const fixture = await renderPendingPasteApp(ctx);
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const released = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "releaseAttachment",
-    async (token) => {
-      released.push(token);
-      return true;
-    },
-  );
+  ctx.mock.method(AttachmentRequests.prototype, "release", async (token) => {
+    released.push(token);
+    return true;
+  });
   fireEvent.change(fixture.textarea, {
     target: { value: "rejected with a file" },
   });
@@ -1620,9 +2454,12 @@ test("App empty catalog after creation rejection keeps input and exposes catalog
     exact: true,
   });
   assert.equal(recovery.disabled, false);
-  assert.equal(screen.queryByRole("combobox", { name: "Model" }), null);
-  await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-  assert.equal(fixture.textarea.value, "No replacement available");
+  assert.ok(screen.queryByRole("combobox", { name: "Model" }) === null);
+  // The refused message keeps its text in the conversation, to resend or
+  // delete; the composer is left as it was.
+  assert.ok(screen.getByText("No replacement available"));
+  assert.ok(screen.getByRole("button", { name: "Delete" }));
+  assert.equal(fixture.textarea.value, "");
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
   assert.equal(fixture.creations(), 1);
   assert.equal(fixture.inputs.length, 0);
@@ -1692,11 +2529,45 @@ test("An existing Task offers model catalog retry while preserving its draft", a
   assert.equal(fixture.inputs.length, 0);
 });
 
+test("Retry model refresh waits for the model configuration command in flight", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
+  let answer;
+  const refresh = ctx.mock.method(
+    ModelRequests.prototype,
+    "refreshCatalog",
+    () => new Promise((resolve) => (answer = resolve)),
+  );
+  fixture.task.modelInputBlocker = "models_catalog_failed";
+  await fixture.publish();
+  const retry = await screen.findByRole("button", {
+    name: "Retry model refresh",
+  });
+  assert.equal(retry.disabled, false);
+  fireEvent.click(retry);
+  await waitFor(() => assert.equal(refresh.mock.callCount(), 1));
+  // Another click would send nothing and say that the refresh failed.
+  assert.equal(retry.disabled, true);
+  fireEvent.click(retry);
+  assert.ok(
+    screen.queryByText(translate("en-US", "model_setup.catalog_failed")) ===
+      null,
+    "a refresh that was not sent is said to have failed",
+  );
+  await act(async () => answer({ accepted: true, errorCode: "none" }));
+  await waitFor(() => assert.equal(retry.disabled, false));
+  assert.equal(refresh.mock.callCount(), 1);
+});
+
 test("A retryable Session close offers an epoch-bound action without sending input", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/tasks.ts",
+  );
   const close = ctx.mock.method(
-    BridgeClient.prototype,
+    TaskRequests.prototype,
     "retrySessionClose",
     async () => true,
   );
@@ -1719,11 +2590,18 @@ test("App previous-generation rejection cannot disturb a new connection's creati
   const user = userEvent.setup({ document });
   await user.type(fixture.textarea, "Old connection creation{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 1));
-  await fixture.failRevision();
+  await fixture.loseSync();
   await user.click(
-    await screen.findByRole("button", { name: "Retry syncing", exact: true }),
+    await screen.findByRole(
+      "button",
+      { name: "Retry syncing", exact: true },
+      { timeout: 3500 },
+    ),
   );
-  await waitFor(() => assert.equal(fixture.connectionGeneration(), 2));
+  // The old generation still cannot read, so the retry builds a new one.
+  await waitFor(() => assert.equal(fixture.connectionGeneration(), 2), {
+    timeout: 3500,
+  });
   await screen.findByRole("combobox", { name: "Model" });
   await user.type(fixture.textarea, "New connection creation{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 2));
@@ -1747,11 +2625,9 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
     if (previous === null) window.localStorage.removeItem(sidebarPreference);
     else window.localStorage.setItem(sidebarPreference, previous);
   });
-  await renderSubmissionApp(ctx);
+  const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
-  const titlebar = within(
-    document.querySelector(".commandbar-leading-actions"),
-  );
+  const titlebar = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = within(document.getElementById("workspace-sidebar"));
   const toggle = titlebar.getByRole("button", { name: "Toggle task sidebar" });
   const shortcut = { name: "New task", exact: true };
@@ -1773,7 +2649,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
     true,
   );
   assert.equal(titlebar.queryByRole("button", shortcut), null);
-  fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+  await fixture.shortcut("task.new");
   await screen.findByRole("heading", draftHeading);
   assert.equal(titlebar.queryByRole("button", shortcut), null);
 });
@@ -1868,7 +2744,117 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   assert.equal(screen.queryByRole("radiogroup"), null);
 });
 
-test("App new Task lists all Providers while existing Tasks preserve their source and actual Run model", async (ctx) => {
+test("a reasoning effort chosen in a Task is that Task's, shows Host's value, and says why it was refused", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const provider = fixture.snapshot.models.providers[0];
+  const modelRef = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  provider.models = [
+    {
+      ...provider.models[0],
+      id: modelRef.modelId,
+      displayName: "kimi-k3.1-pro",
+      reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    },
+  ];
+  fixture.task.modelIntent = {
+    modelRef,
+    selectionRevision: "1",
+    state: "committed",
+  };
+  fixture.task.reasoningEffort = "high";
+  await fixture.publish();
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
+  const { TaskRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/tasks.ts",
+  );
+  const forNewTasks = ctx.mock.method(
+    ModelRequests.prototype,
+    "setReasoningEffort",
+    async () => assert.fail("a Task's choice is not for new Tasks"),
+  );
+  let answer = async () => {
+    fixture.task.reasoningEffort = "low";
+    return { accepted: true, taskId: fixture.task.id, reason: null };
+  };
+  const setEffort = ctx.mock.method(
+    TaskRequests.prototype,
+    "setReasoningEffort",
+    () => answer(),
+  );
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
+  const group = await screen.findByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  const checked = () =>
+    within(group)
+      .getAllByRole("radio")
+      .filter((radio) => radio.getAttribute("aria-checked") === "true")
+      .map((radio) => radio.textContent)
+      .join();
+  // The Task's own, not the one last chosen for the model.
+  assert.equal(checked(), "High");
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(setEffort.mock.calls[0].arguments, [
+    fixture.task.id,
+    modelRef,
+    "low",
+  ]);
+  await waitFor(() => assert.equal(checked(), "Low"));
+
+  answer = async () => ({
+    accepted: false,
+    taskId: fixture.task.id,
+    reason: "persistence_failed",
+  });
+  await waitFor(() =>
+    assert.equal(
+      within(group).getByRole("radio", { name: "Max" }).disabled,
+      false,
+    ),
+  );
+  await user.click(within(group).getByRole("radio", { name: "Max" }));
+  // Shown once, beside what is read aloud.
+  await screen.findByText(
+    "The reasoning effort wasn't saved; the previous one still applies.",
+    { selector: "strong" },
+  );
+  assert.equal(checked(), "Low");
+  assert.equal(forNewTasks.mock.callCount(), 0);
+});
+
+test("the task model menu omits routine help but still explains a VIP lock", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const user = userEvent.setup({ document });
+  const model = fixture.snapshot.models.providers[0].models[0];
+  fixture.task.modelIntent = {
+    modelRef: { sourceId: "metask", modelId: model.id },
+    selectionRevision: "1",
+    state: "committed",
+  };
+  await fixture.publish();
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  await screen.findByRole("option", { name: model.displayName });
+  assert.equal(document.querySelectorAll(".model-picker-context").length, 0);
+  await user.keyboard("{Escape}");
+
+  model.vipLock = { minLevel: 3 };
+  await fixture.publish();
+  const warning = "The current model needs a higher VIP level.";
+  await waitFor(() => assert.equal(trigger.title, warning));
+  await user.click(trigger);
+  assert.ok(
+    (await screen.findByText(warning)).matches(".model-picker-context"),
+  );
+});
+
+test("App new Task and existing Tasks list every source while existing Tasks keep their actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];
   const model = provider.models[0];
@@ -1923,8 +2909,8 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   });
   assert.equal(customOption.textContent, "gpt-5.6-sol");
   const customGroup = screen.getByRole("group", { name: "Custom models" });
-  assert.equal(customOption.closest('[role="group"]'), customGroup);
-  assert.equal(customGroup.querySelector("small"), null);
+  assert.equal(customOption.closest('[role="group"]') === customGroup, true);
+  assert.equal(customGroup.querySelector("small") === null, true);
   // Rows carry only the Host name, in Host catalog order.
   assert.deepEqual(
     screen.getAllByRole("option").map((option) => option.textContent),
@@ -1959,14 +2945,11 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   await user.type(fixture.textarea, "How can we forecast the weather?{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 1));
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
-  assert.deepEqual(
-    BridgeClient.prototype.createTask.mock.calls[0].arguments[1],
-    {
-      targetModelRef: { sourceId: "metask", modelId: "glm-5.3-flash" },
-      expectedSourceGeneration: provider.sourceGeneration,
-      expectedCatalogGeneration: provider.catalogGeneration,
-    },
-  );
+  assert.deepEqual(TaskRequests.prototype.create.mock.calls[0].arguments[1], {
+    targetModelRef: { sourceId: "metask", modelId: "glm-5.3-flash" },
+    expectedSourceGeneration: provider.sourceGeneration,
+    expectedCatalogGeneration: provider.catalogGeneration,
+  });
   fixture.task.binding.model = "glm-5.3-flash";
   fixture.task.modelIntent = {
     modelRef: { sourceId: "metask", modelId: "glm-5.3-flash" },
@@ -1996,8 +2979,8 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
     assert.doesNotMatch(label, /Next run/);
   });
   ctx.mock.method(
-    BridgeClient.prototype,
-    "selectTaskModel",
+    TaskRequests.prototype,
+    "selectModel",
     async (_taskId, _revision, modelRef) => {
       fixture.task.modelIntent = {
         modelRef,
@@ -2019,7 +3002,25 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   fixture.snapshot.models.defaultSelectionDisplayName = null;
   await fixture.publish();
   await user.click(screen.getByRole("combobox", { name: "Model" }));
-  assert.equal(screen.queryByRole("option", { name: /gpt-5.6-sol/ }), null);
+  // An existing Task offers the same catalog as a new Task, Custom included.
+  const existingCustomOption = await screen.findByRole("option", {
+    name: /gpt-5.6-sol/,
+  });
+  assert.equal(
+    existingCustomOption.closest('[role="group"]') ===
+      screen.getByRole("group", { name: "Custom models" }),
+    true,
+  );
+  assert.deepEqual(
+    screen.getAllByRole("option").map((option) => option.textContent),
+    [
+      "minimax-m3",
+      "glm-5.3-flash",
+      "DeepSeek-V4.1-Flash-1017",
+      "kimi-k3.1-pro",
+      "gpt-5.6-sol",
+    ],
+  );
   await user.click(await screen.findByRole("option", { name: /minimax-m3/ }));
   await waitFor(() => {
     const label = document.querySelector(".composer-model-trigger").textContent;
@@ -2069,14 +3070,11 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   );
   await user.type(fixture.textarea, "Use my custom Provider{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 2));
-  assert.deepEqual(
-    BridgeClient.prototype.createTask.mock.calls[1].arguments[1],
-    {
-      targetModelRef: { sourceId: "cc", modelId: "gpt-5.6-sol" },
-      expectedSourceGeneration: "23",
-      expectedCatalogGeneration: "29",
-    },
-  );
+  assert.deepEqual(TaskRequests.prototype.create.mock.calls[1].arguments[1], {
+    targetModelRef: { sourceId: "cc", modelId: "gpt-5.6-sol" },
+    expectedSourceGeneration: "23",
+    expectedCatalogGeneration: "29",
+  });
   assert.deepEqual(fixture.snapshot.models.defaultSelection, {
     sourceId: "cc",
     modelId: "gpt-5.6-sol",
@@ -2147,8 +3145,8 @@ test("App composes MCP installation cards only into their owning Task and Run", 
     phase: "connecting",
     failure: null,
     authorizationFailure: null,
-    sourceOrigin: "https://source.example",
     targetOrigin: null,
+    command: "node",
     canCancel: true,
     missingCredentials: [],
   };
@@ -2168,7 +3166,7 @@ test("App composes MCP installation cards only into their owning Task and Run", 
         displayName: "Another Run installation",
       },
     ],
-    notice: { taskId: operation.taskId, runId: operation.runId },
+    notice: { taskId: operation.taskId, runId: operation.runId, action: "add" },
   };
   await fixture.publish();
   await screen.findByText("Current installation");
@@ -2181,12 +3179,23 @@ test("App composes MCP installation cards only into their owning Task and Run", 
   fixture.snapshot.mcpInstallation.notice = {
     taskId: operation.taskId,
     runId: "999",
+    action: "add",
   };
   await fixture.publish();
   await waitFor(() =>
     assert.ok(screen.queryByText(/Could not create the connector/) === null),
   );
   assert.ok(screen.getByText("Current installation"));
+
+  // A removal the Run asked for and MetaWork did not carry out.
+  fixture.snapshot.mcpInstallation.notice = {
+    taskId: operation.taskId,
+    runId: operation.runId,
+    action: "remove",
+  };
+  await fixture.publish();
+  await screen.findByText(/The connector was not removed/);
+  assert.equal(screen.queryByText(/Could not create the connector/), null);
 });
 
 test("Task information shows the directory name and opens the bound Workspace by identity", async (ctx) => {
@@ -2493,10 +3502,10 @@ function finishWithPendingContinuation(fixture) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     additionalInputs: [
       {
@@ -2647,10 +3656,10 @@ test("App uncertain submission is retained as a message and never replays on com
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   });
   await fixture.publish();
@@ -2718,10 +3727,10 @@ test("App idle follow-up addresses only Task when currentRunId is zero", async (
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   });
   await fixture.publish();
@@ -2757,10 +3766,8 @@ test("late creation does not select a newly opened draft", async (ctx) => {
   await fixture.created();
   fixture.snapshot.tasks = [fixture.task];
   await fixture.publish();
-  assert.equal(
-    document.querySelector(".workbench-view").dataset.view,
-    "new-task",
-  );
+  // The sent message reads on, and the new draft stays in the composer.
+  assert.ok(screen.getByText("old submitted intent"));
   assert.equal(fixture.textarea.value, "new unsent draft");
   assert.equal(fixture.inputs.length, 1);
   await fixture.settle();
@@ -3023,21 +4030,20 @@ test("App retains accepted messages across Tasks at local capacity and preserves
   assert.equal(fixture.textarea.disabled, false);
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
   assert.ok(screen.getByText(/Local submission storage is full/));
-  assert.equal(
+  // Messages the Host does not show yet read in the Task's queue while it
+  // has work, and at the end of its conversation otherwise.
+  const localMessages = () =>
+    document.querySelectorAll('.composer-queue-item[data-phase="sending"]')
+      .length +
     document.querySelectorAll(".local-input-submissions .task-input-copy")
-      .length,
-    32,
-  );
+      .length;
+  assert.equal(localMessages(), 32);
 
   fireEvent.click(
     screen.getAllByRole("button", { name: /Submission task/ })[0],
   );
   assert.ok(screen.getByText("first-accepted-0"));
-  assert.equal(
-    document.querySelectorAll(".local-input-submissions .task-input-copy")
-      .length,
-    32,
-  );
+  assert.equal(localMessages(), 32);
   fireEvent.click(screen.getAllByRole("button", { name: /Second task/ })[0]);
   assert.equal(fixture.textarea.value, "draft kept at capacity");
 
@@ -3084,12 +4090,24 @@ test("a lost submission reply resolves to Not executed once the Host answers its
   await fixture.settle(new Error("response lost"));
   await waitFor(() => assert.ok(screen.getByText("Not executed")));
   // The same count owns the Stop control and the local submission capacity.
-  assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
+  assert.ok(screen.queryByRole("button", { name: "Stop task" }) === null);
   assert.ok(screen.getByRole("button", { name: "Send" }));
-  assert.equal(screen.queryByText(/Submission is unconfirmed/), null);
-  assert.equal(screen.queryByText(/Local submission storage is full/), null);
+  assert.ok(screen.queryByText(/Submission is unconfirmed/) === null);
+  assert.ok(screen.queryByText(/Local submission storage is full/) === null);
   assert.ok(screen.getByText("lost reply"));
-  assert.ok(screen.getByRole("button", { name: "Copy to input box" }));
+  // The receipt proves it did not run: its text goes again to the same
+  // Task as a new operation, and the composer stays as it is.
+  assert.ok(screen.getByRole("button", { name: "Delete" }));
+  fireEvent.change(fixture.textarea, { target: { value: "newer draft" } });
+  fireEvent.click(screen.getByRole("button", { name: "Resend" }));
+  await waitFor(() => assert.equal(fixture.inputs.length, 2));
+  assert.equal(fixture.inputs[1][0], fixture.task.id);
+  assert.deepEqual(fixture.inputs[1][2], {
+    kind: "text",
+    text: "lost reply",
+  });
+  assert.notEqual(fixture.operationIds[1], fixture.operationIds[0]);
+  assert.equal(fixture.textarea.value, "newer draft");
 });
 
 test("a lost reply whose submission the Host received is never marked Not executed", async (ctx) => {
@@ -3170,6 +4188,7 @@ test("a receipt answer in flight when the reply is lost cannot deny the submissi
   assert.ok(screen.getByRole("button", { name: "Stop task" }));
   const answer = receiptRead();
   assert.ok(answer);
+  assert.equal(answer.scope.taskId, null);
   await act(async () => answer.release());
   await waitFor(() => assert.ok(screen.getByText("Not executed")));
   assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
@@ -3295,8 +4314,8 @@ for (const missingSource of [false, true]) {
       "/src/services/client.ts",
     );
     const selection = ctx.mock.method(
-      BridgeClient.prototype,
-      "selectTaskModel",
+      TaskRequests.prototype,
+      "selectModel",
       async (taskId, revision, modelRef) => {
         fixture.task.modelIntent = {
           modelRef,
@@ -3332,7 +4351,7 @@ for (const missingSource of [false, true]) {
   });
 }
 
-test("App schedule_persistence_failed preserves later edits and permits one explicit retry", async (ctx) => {
+test("App schedule_persistence_failed preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -3351,20 +4370,22 @@ test("App schedule_persistence_failed preserves later edits and permits one expl
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
-test("App schedule_persistence_unavailable preserves later edits and permits one explicit retry", async (ctx) => {
+test("App schedule_persistence_unavailable preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -3383,20 +4404,22 @@ test("App schedule_persistence_unavailable preserves later edits and permits one
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
-test("App schedule_persistence_outcome_unknown preserves later edits and permits one explicit retry", async (ctx) => {
+test("App schedule_persistence_outcome_unknown preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -3415,16 +4438,18 @@ test("App schedule_persistence_outcome_unknown preserves later edits and permits
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
@@ -3552,8 +4577,12 @@ test("a working directory opened outside the project list becomes a project only
     "This workspace changed. Review its latest state and try again.",
   );
   assert.equal(document.querySelector('[data-workspace-id="2"]'), null);
-  await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-  await user.type(fixture.textarea, "{Enter}");
+  // A resend would carry the workspace state the Host turned down: the
+  // message is deleted and written again from the composer.
+  assert.ok(screen.queryByRole("button", { name: "Resend" }) === null);
+  await user.click(screen.getByRole("button", { name: "Delete" }));
+  assert.ok(screen.queryByText("Work for P in C") === null);
+  await user.type(fixture.textarea, "Work for P in C{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 2));
   const created = { ...structuredClone(fixture.task), id: "9" };
   fixture.snapshot.tasks.push(created);
@@ -3665,7 +4694,12 @@ test("opening a project preserves the unscoped draft when the project draft alre
       "new:2",
       {
         directory: { kind: "explicit", workspaceId: null },
-        draft: { kind: "text", text: "", attachmentsReloadRequired: false },
+        draft: {
+          kind: "text",
+          quotes: [],
+          text: "",
+          attachmentsReloadRequired: false,
+        },
         originalMessage: null,
       },
     ],
@@ -3691,6 +4725,43 @@ test("opening a project preserves the unscoped draft when the project draft alre
     screen.getByRole("button", { name: "New task", exact: true }),
   );
   assert.equal(fixture.textarea.value, "Keep the unscoped draft");
+});
+
+test("opening a project takes along a draft that only asks for its files again", async (ctx) => {
+  const project = { kind: "project_default" };
+  const drafts = new Map([
+    [
+      "new:unscoped",
+      { directory: project, draft: noteDraft, originalMessage: null },
+    ],
+  ]);
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
+  const user = userEvent.setup({ document });
+  fixture.snapshot.workspaces.push({
+    ...structuredClone(fixture.snapshot.workspaces[0]),
+    id: "2",
+    displayName: "Project Q",
+    canonicalRoot: "/project-q",
+  });
+  await fixture.publish();
+  await waitFor(() => assert.equal(reloadNotes(), 1));
+  await user.click(
+    await screen.findByRole("button", {
+      name: "New conversation in “Project Q”",
+    }),
+  );
+  assert.equal(reloadNotes(), 1);
+  await waitFor(() =>
+    assert.deepEqual(
+      [...drafts],
+      [
+        [
+          "new:2",
+          { directory: project, draft: noteDraft, originalMessage: null },
+        ],
+      ],
+    ),
+  );
 });
 
 for (const path of ["fresh", "lost", "not-created"]) {
@@ -3776,18 +4847,24 @@ for (const path of ["fresh", "lost", "not-created"]) {
           file: null,
           project: null,
         }),
-        handoffSessions: async () => ({
+        "tasks.handoffSessions": async () => ({
           storeId,
           sessions: fixture.creations()
             ? [{ taskId: fixture.task.id, preferred: true }]
             : [],
         }),
-        reconcileHandoff: async (draft) => {
+        "tasks.reconcileHandoff": async (draft) => {
           calls.push(draft);
           return path === "not-created" ? null : fixture.task.id;
         },
       }))
-        ctx.mock.method(BridgeClient.prototype, name, fn);
+        if (name.startsWith("tasks."))
+          ctx.mock.method(
+            TaskRequests.prototype,
+            name.slice("tasks.".length),
+            fn,
+          );
+        else ctx.mock.method(BridgeClient.prototype, name, fn);
       Object.assign(fixture.snapshot.inbox, {
         state: "ready",
         binding: "1",
@@ -3836,6 +4913,10 @@ for (const path of ["fresh", "lost", "not-created"]) {
       );
       const quoteCheckbox = () =>
         screen.getByRole("checkbox", { name: "Quote original message" });
+      const quoteCards = () =>
+        [...document.querySelectorAll(".composer-quote .quote-card-text")].map(
+          (card) => card.textContent,
+        );
       function assertSessionComposer() {
         assert.equal(screen.queryByText("Source task"), null);
         assert.equal(
@@ -3851,13 +4932,16 @@ for (const path of ["fresh", "lost", "not-created"]) {
         await user.click(quoteCheckbox());
         const edited = "Review the examples I selected.";
         fireEvent.change(area, { target: { value: edited } });
-        assert.match(
-          screen.getByRole("blockquote").textContent,
-          /> Ann · Agent Writer · .*#new\n> First\n> \n> Second$/,
-        );
+        assert.deepEqual(quoteCards(), ["First\n\nSecond"]);
         await user.click(quoteCheckbox());
-        assert.equal(screen.queryByRole("blockquote"), null);
+        assert.deepEqual(quoteCards(), []);
         assert.equal(area.value, edited);
+        // The card's own button takes the choice back too.
+        await user.click(quoteCheckbox());
+        await user.click(screen.getByRole("button", { name: "Remove quote" }));
+        assert.deepEqual(quoteCards(), []);
+        assert.equal(quoteCheckbox().checked, false);
+        assert.ok(document.activeElement === area);
         await user.click(quoteCheckbox());
         assert.equal(fixture.creations(), 0);
         // Reopening the same draft through another card keeps the original reference.
@@ -3868,7 +4952,7 @@ for (const path of ["fresh", "lost", "not-created"]) {
         );
         area = document.querySelector(".composer-bar textarea");
         assert.equal(quoteCheckbox().checked, true);
-        assert.match(screen.getByRole("blockquote").textContent, /> Second$/);
+        assert.deepEqual(quoteCards(), ["First\n\nSecond"]);
         assert.equal(area.value, edited);
         await user.click(screen.getByRole("button", { name: /^Messages/ }));
         await user.click(await screen.findByRole("button", { name: /^Ann/ }));
@@ -3891,22 +4975,26 @@ for (const path of ["fresh", "lost", "not-created"]) {
         assert.equal(area.value, prompt);
         assert.equal(quoteCheckbox().checked, false);
         await user.click(quoteCheckbox());
-        assert.match(
-          screen.getByRole("blockquote").textContent,
-          /\n> A different handover message$/,
-        );
-        assert.doesNotMatch(
-          screen.getByRole("blockquote").textContent,
-          /> First/,
-        );
+        assert.deepEqual(quoteCards(), ["A different handover message"]);
       } else if (path === "lost") {
         await user.click(quoteCheckbox());
       }
-      const submitted =
-        area.value +
-        (quoteCheckbox().checked
-          ? "\n\n" + screen.getByRole("blockquote").textContent
-          : "");
+      // The quote says who wrote the message and when, before its words.
+      const sentAt = path === "fresh" ? 1700000001000 : 1700000000000;
+      const submitted = {
+        kind: "text",
+        text: area.value,
+        ...(quoteCheckbox().checked
+          ? {
+              quotes: [
+                {
+                  source: "inbox",
+                  text: `Ann · Agent Writer · ${new Date(sentAt).toISOString()} · #new\n${quoteCards()[0]}`,
+                },
+              ],
+            }
+          : {}),
+      };
       assert.equal(fixture.creations(), 0);
       await selectManualSubmissionWorkspace(user);
       fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
@@ -3923,10 +5011,19 @@ for (const path of ["fresh", "lost", "not-created"]) {
       if (path === "fresh") {
         await fixture.created();
         await waitFor(() => assert.equal(fixture.inputs.length, 1));
-        assert.equal(fixture.inputs[0][2].text, submitted);
+        assert.deepEqual(fixture.inputs[0][2], submitted);
         fixture.snapshot.tasks = [fixture.task];
         await fixture.publish();
         assertSessionComposer();
+        // The view now asked for has the Task's page, and in it the message
+        // with its card.
+        await fixture.publish();
+        await until(
+          () =>
+            document.querySelector(".message-quote .quote-card-text")
+              ?.textContent === submitted.quotes[0].text,
+          "the sent message's card",
+        );
         await fixture.settle();
         await user.click(screen.getByRole("button", { name: /^Messages/ }));
         await user.click(await screen.findByRole("button", { name: /^Ann/ }));
@@ -4006,12 +5103,16 @@ for (const path of ["fresh", "lost", "not-created"]) {
         await waitFor(() =>
           assert.equal(
             document.querySelector(".composer-bar textarea").value,
-            submitted,
+            submitted.text,
           ),
         );
         assertSessionComposer();
         const recovered = document.querySelector(".composer-bar textarea");
-        assert.match(recovered.value, /> First\n> \n> Second$/);
+        assert.deepEqual(
+          quoteCards(),
+          submitted.quotes.map((quote) => quote.text),
+        );
+        assert.match(quoteCards()[0], /\nFirst\n\nSecond$/);
         assert.equal(fixture.inputs.length, 0);
         fireEvent.keyDown(recovered, { key: "Enter", code: "Enter" });
         await waitFor(() => assert.equal(fixture.inputs.length, 1));
@@ -4021,6 +5122,421 @@ for (const path of ["fresh", "lost", "not-created"]) {
     },
   );
 }
+
+/**
+ * Waits until `ready()` holds, then returns. The check is a plain boolean:
+ * a failed assert on a jsdom element inspects the whole document.
+ */
+async function until(ready, what) {
+  await waitFor(() => {
+    if (!ready()) throw new Error(`still waiting: ${what}`);
+  });
+}
+
+/**
+ * Shows the inbox card of MetaTeam task #new, as the person reaches it:
+ * Messages, then Ann's conversation. The inbox reads `remote` each time,
+ * so a change to it is what the next read sees.
+ */
+async function showInboxTask(ctx, fixture, remote = inboxTask()) {
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const account = "a".repeat(64);
+  const message = {
+    id: "9",
+    kind: "message",
+    unavailableReason: null,
+    direction: "in",
+    fromPeerId: "ann",
+    fromName: "Ann",
+    fromAgent: "Writer",
+    text: "First",
+    unread: false,
+    recipients: [],
+    truncated: false,
+    sentAtMs: "1700000000000",
+    taskIds: ["old"],
+  };
+  let reads = 0;
+  for (const [name, fn] of Object.entries({
+    listInboxPeople: async () => ({
+      state: "ready",
+      people: [{ peerId: "ann", name: "Ann", username: "ann" }],
+    }),
+    retryInbox: async () => ({ outcome: "accepted" }),
+    readInboxConversation: async () => ({
+      state: "ready",
+      peerId: "ann",
+      revision: "1",
+      complete: true,
+      messages: [message],
+      hasEarlier: false,
+    }),
+    readInboxTask: async () => ({
+      state: "ready",
+      requestId: String(++reads),
+      task: structuredClone(remote),
+      file: null,
+      project: null,
+    }),
+    "tasks.handoffSessions": async () => ({
+      storeId: "c".repeat(32),
+      sessions: [],
+    }),
+  }))
+    if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
+  Object.assign(fixture.snapshot.inbox, {
+    state: "ready",
+    binding: "1",
+    accountScope: account,
+    unreadTotal: "0",
+    conversationsLoaded: true,
+    conversations: [
+      {
+        peerId: "ann",
+        name: "Ann",
+        username: "ann",
+        unread: "0",
+        lastAtMs: null,
+        latest: {
+          id: "9",
+          direction: "in",
+          preview: "First",
+          sentAtMs: message.sentAtMs,
+          unavailable: null,
+        },
+        revision: "1",
+      },
+    ],
+  });
+  await fixture.publish();
+  const user = userEvent.setup({ document });
+  await openInboxCard(user);
+  return user;
+}
+
+/** MetaTeam task #new, as the inbox reads it. */
+function inboxTask() {
+  return {
+    id: "new",
+    canLink: true,
+    name: "Review fixtures",
+    progress: "doing",
+    state: null,
+    path: "Metawork / Review fixtures",
+    description: "Check fixture coverage.",
+    assignees: ["Ann"],
+    createdBy: null,
+    updatedAtMs: null,
+    lastNote: null,
+    notes: [],
+    children: [],
+  };
+}
+
+/**
+ * Messages, Ann's conversation, then the card of MetaTeam task #new, which
+ * reads the task again: the card keeps the name it was first listed with.
+ */
+async function openInboxCard(user) {
+  await user.click(await screen.findByRole("button", { name: /^Messages/ }));
+  await user.click(await screen.findByRole("button", { name: /^Ann/ }));
+  await user.click(
+    (
+      await screen.findAllByRole("button", {
+        name: "Review fixtures Task #new",
+      })
+    )[0],
+  );
+}
+
+/**
+ * Opens a new task's draft from an inbox Task card, as the person does:
+ * the card of MetaTeam task #new, then "Start a work session".
+ */
+async function openInboxHandoff(ctx, fixture) {
+  const user = await showInboxTask(ctx, fixture);
+  await user.click(
+    await screen.findByRole("button", { name: "Start a work session" }),
+  );
+  await screen.findByText("Source task");
+  return user;
+}
+
+/** Makes the Host draft store fail to keep any inbox handoff's record. */
+async function failHandoffRecords(ctx) {
+  const { HostDraftStore } = await vite.ssrLoadModule(
+    "/src/features/composer/host-drafts.ts",
+  );
+  const set = HostDraftStore.prototype.set;
+  ctx.mock.method(HostDraftStore.prototype, "set", function (slot, value) {
+    if (slot.kind === "handoff") throw new Error("handoff record not written");
+    return set.call(this, slot, value);
+  });
+}
+
+test("a handoff whose record cannot take a new model keeps its model and says the draft was not saved", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const provider = fixture.snapshot.models.providers[0];
+  const model = provider.models[0];
+  provider.models = [
+    { ...model, id: "minimax-m3", displayName: "minimax-m3" },
+    { ...model, id: "glm-5.3-flash", displayName: "glm-5.3-flash" },
+  ];
+  fixture.snapshot.models.defaultSelection = {
+    sourceId: "metask",
+    modelId: "minimax-m3",
+  };
+  fixture.snapshot.models.defaultSelectionDisplayName = "minimax-m3";
+  const user = await openInboxHandoff(ctx, fixture);
+  const label = () =>
+    document.querySelector(".composer-model-trigger").textContent;
+  await until(() => label() === "minimax-m3", "the default model shows");
+  // The handoff's record is where its model is kept; it cannot be written.
+  await failHandoffRecords(ctx);
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.click(
+    await screen.findByRole("option", { name: /glm-5.3-flash/ }),
+  );
+  await screen.findByText(
+    translate("en-US", "handoff.store_failed"),
+    {},
+    { timeout: 5000 },
+  );
+  assert.equal(label(), "minimax-m3");
+  assert.equal(fixture.creations(), 0);
+});
+
+test("an inbox handoff's draft shows no starter cards", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const starters = () => document.querySelector(".capability-starters-slot");
+  await until(
+    () => starters()?.dataset.hidden === "false",
+    "the new task's draft shows its starter cards",
+  );
+  await openInboxHandoff(ctx, fixture);
+  assert.equal(starters()?.dataset.hidden, "true");
+});
+
+test("a handoff whose record cannot be kept says so in the inbox, and the notice goes once a Task opens", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  await failHandoffRecords(ctx);
+  const user = await showInboxTask(ctx, fixture);
+  await user.click(
+    await screen.findByRole("button", { name: "Start a work session" }),
+  );
+  const notice = translate("en-US", "handoff.store_failed");
+  await screen.findByText(notice);
+  // Back in the workbench, it stays over the Composer until a Task opens.
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("button", { name: /^Workbench/ }));
+  await screen.findByText(notice);
+  await user.click(
+    (await screen.findAllByRole("button", { name: /Submission task/ }))[0],
+  );
+  await screen.findByRole("button", { name: "Task information", exact: true });
+  assert.ok(screen.queryByText(notice) === null, "the notice is still shown");
+});
+
+test("an inbox task renamed since its handoff was drafted gives the draft its new name", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const remote = inboxTask();
+  const user = await showInboxTask(ctx, fixture, remote);
+  await user.click(
+    await screen.findByRole("button", { name: "Start a work session" }),
+  );
+  const title = () =>
+    document.querySelector(".composer-task-source-title")?.textContent;
+  await until(() => title() === "Review fixtures", "the source shows");
+  remote.name = "Review the fixtures again";
+  await openInboxCard(user);
+  await user.click(
+    (await screen.findAllByRole("button", { name: "Resume draft" }))[0],
+  );
+  await screen.findByText("Source task");
+  assert.equal(title(), "Review the fixtures again");
+});
+
+test("a lost handoff creation the Host made moves its draft to the Task, even when the Task is listed later", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  let checked = 0;
+  ctx.mock.method(TaskRequests.prototype, "reconcileHandoff", async () => {
+    checked += 1;
+    return fixture.task.id;
+  });
+  const user = await openInboxHandoff(ctx, fixture);
+  const area = document.querySelector(".composer-bar textarea");
+  const prompt = area.value;
+  await selectManualSubmissionWorkspace(user);
+  fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is created");
+  await fixture.loseCreationReply();
+  // The Host made the Task, but no view lists it yet when it says so.
+  await user.click(
+    await screen.findByRole("button", { name: "Check creation result" }),
+  );
+  await until(() => checked === 1, "the creation is checked");
+  await fixture.publish();
+  fixture.snapshot.tasks = [fixture.task];
+  await fixture.publish();
+  await screen.findByRole("button", { name: "Task information", exact: true });
+  await until(
+    () => document.querySelector(".composer-bar textarea")?.value === prompt,
+    "the Task's Composer holds the handoff's message",
+  );
+  assert.equal(fixture.inputs.length, 0);
+});
+
+test("a recovered handoff keeps its own draft until the Task's is on disk", async (ctx) => {
+  const drafts = new Map();
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "reconcileHandoff",
+    async () => fixture.task.id,
+  );
+  const user = await openInboxHandoff(ctx, fixture);
+  await user.click(
+    screen.getByRole("checkbox", { name: "Quote original message" }),
+  );
+  const area = document.querySelector(".composer-bar textarea");
+  const prompt = area.value;
+  await selectManualSubmissionWorkspace(user);
+  fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is created");
+  await fixture.loseCreationReply();
+  fixture.snapshot.tasks = [fixture.task];
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const write = BridgeClient.prototype.writeDraft;
+  const written = [];
+  ctx.mock.method(BridgeClient.prototype, "writeDraft", (slot, value) => {
+    written.push([slot.kind, value === null]);
+    // Full: the Host keeps what it had.
+    return slot.kind === "task" ? "quota_exceeded" : write(slot, value);
+  });
+  await user.click(
+    await screen.findByRole("button", { name: "Check creation result" }),
+  );
+  await fixture.publish();
+  await screen.findByText("The draft could not be saved. Check local storage.");
+  assert.equal(document.querySelector(".composer-bar textarea").value, prompt);
+  assert.equal(document.querySelectorAll(".composer-quote").length, 1);
+  const kept = (kind) =>
+    [...drafts.keys()].filter((key) => key.startsWith(kind + ":")).length;
+  assert.equal(kept("task"), 0);
+  assert.equal(kept("new_handoff"), 1);
+  assert.equal(kept("handoff"), 1);
+  assert.equal(
+    written.some(([kind, removed]) => kind !== "task" && removed),
+    false,
+  );
+});
+
+test("a handoff quotes its message beside a Skill or files, and not past the limit", async () => {
+  const { handoffInput } = await vite.ssrLoadModule(
+    "/src/features/composer/hooks/handoff.ts",
+  );
+  const message = { text: "Ann\nFirst", included: true };
+  const draft = { kind: "text", quotes: [], text: "reply" };
+  assert.equal(handoffInput(draft, { ...message, included: false }), draft);
+  assert.equal(handoffInput(draft, undefined), draft);
+  assert.deepEqual(handoffInput(draft, message), {
+    ...draft,
+    quotes: [{ source: "inbox", text: "Ann\nFirst" }],
+  });
+  const files = { ...draft, kind: "multimodal", attachments: [], skill: null };
+  assert.equal(handoffInput(files, message).quotes.length, 1);
+  assert.equal(
+    handoffInput({ ...draft, text: "x".repeat(256 * 1024) }, message),
+    null,
+  );
+});
+
+test("a lost handoff creation leaves a Task's draft that asks for its files again, and says both are kept", async (ctx) => {
+  const drafts = new Map([["task:3", { draft: noteDraft }]]);
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
+  assert.equal(fixture.task.id, "3");
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "reconcileHandoff",
+    async () => fixture.task.id,
+  );
+  const user = await openInboxHandoff(ctx, fixture);
+  const area = document.querySelector(".composer-bar textarea");
+  await selectManualSubmissionWorkspace(user);
+  fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is created");
+  await fixture.loseCreationReply();
+  fixture.snapshot.tasks = [fixture.task];
+  await user.click(
+    await screen.findByRole("button", { name: "Check creation result" }),
+  );
+  await fixture.publish();
+  await screen.findByRole("button", { name: "Task information", exact: true });
+  await until(() => reloadNotes() === 1, "the Task's own draft shows");
+  assert.equal(document.querySelector(".composer-bar textarea").value, "");
+  assert.deepEqual(drafts.get("task:3"), { draft: noteDraft });
+  assert.equal(
+    [...drafts.keys()].filter((key) => key.startsWith("new_handoff:")).length,
+    1,
+  );
+  assert.equal(fixture.inputs.length, 0);
+});
+
+test("a message sent to a Task reads after its latest Run until the Host shows it", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { tasks } = JSON.parse(
+    await readFile(
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+      "utf8",
+    ),
+  );
+  const run = (id, response) =>
+    Object.assign(structuredClone(tasks[0].runs[0]), {
+      id,
+      phase: "completed",
+      activity: null,
+      terminal: {
+        outcome: "completed",
+        cause: null,
+        diagnosticDisposition: "absent",
+        recordingIncomplete: false,
+        feedback: {
+          guidance: "none",
+          reason: null,
+        },
+        environmentFault: null,
+        modelError: null,
+        executionLoss: null,
+      },
+      additionalInputs: [],
+      output: {
+        commentary: [],
+        response,
+        responseKind: "final",
+        provisional: "",
+        redacted: false,
+        provisionalRedacted: false,
+      },
+    });
+  Object.assign(fixture.task, {
+    currentRunId: "7",
+    runs: [run("6", "The first answer"), run("7", "The second answer")],
+  });
+  await fixture.publish();
+  const second = await screen.findByText("The second answer");
+  fireEvent.change(fixture.textarea, { target: { value: "One more thing" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  await until(() => fixture.inputs.length === 1, "the message is sent");
+  const sent = await screen.findByText("One more thing", {
+    selector: ".local-input-submissions *",
+  });
+  assert.ok(
+    second.compareDocumentPosition(sent) & Node.DOCUMENT_POSITION_FOLLOWING,
+    "the sent message reads before the latest Run's answer",
+  );
+});
 
 /// A finished Task that delivered one file, with the Host's reference staging
 /// and file checks recorded.
@@ -4041,17 +5557,20 @@ async function renderReferenceApp(ctx) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     additionalInputs: [],
   });
   const output = {
     id: "0a".repeat(16),
     displayPath: "results/report.txt",
+    kind: "file",
+    anchor: null,
     sizeBytes: "12",
+    contentVersion: "0a0a0a0a0a0a0a0a",
     redacted: false,
   };
   run.outputs = [output];
@@ -4059,7 +5578,16 @@ async function renderReferenceApp(ctx) {
     activeOperation: null,
     currentRunPhase: null,
     inputReady: true,
-    conversationOutputs: [{ ...output, runId: run.id }],
+    // An earlier turn's is what the reply's link leads to.
+    conversationOutputs: [
+      {
+        ...output,
+        id: "0e".repeat(16),
+        runId: "1",
+        displayPath: "earlier.txt",
+      },
+      { ...output, runId: run.id },
+    ],
   });
   await fixture.publish();
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
@@ -4069,8 +5597,8 @@ async function renderReferenceApp(ctx) {
   const sources = [];
   let rejection = null;
   ctx.mock.method(
-    BridgeClient.prototype,
-    "createAttachmentAdd",
+    AttachmentRequests.prototype,
+    "add",
     () =>
       new AttachmentAddOperation(
         {
@@ -4099,14 +5627,10 @@ async function renderReferenceApp(ctx) {
   );
   const checks = [];
   let check = "ready";
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "fileAction",
-    async (target, action) => {
-      checks.push([target, action]);
-      return check;
-    },
-  );
+  ctx.mock.method(FileRequests.prototype, "action", async (target, action) => {
+    checks.push([target, action]);
+    return check;
+  });
   const user = userEvent.setup({ document });
   return {
     fixture,
@@ -4206,7 +5730,7 @@ test("App explains a file menu reference that cannot be added in one place, with
   const app = await renderReferenceApp(ctx);
   app.rejectAddsWith("file_too_large");
   fireEvent.click(
-    await screen.findByRole("button", { name: "View all outputs (1)" }),
+    await screen.findByRole("button", { name: "View all outputs (2)" }),
   );
   const row = await screen
     .findByRole("button", { name: "report.txt" })
@@ -4409,21 +5933,21 @@ test("App capability starter card applies its preset prompt after the morph anim
 test("the reply links to all outputs beneath its files while the header remains an icon", async (ctx) => {
   const app = await renderReferenceApp(ctx);
   const opener = await screen.findByRole("button", {
-    name: "View all outputs (1)",
+    name: "View all outputs (2)",
   });
   assert.ok(opener.classList.contains("run-outputs-link"));
   assert.ok(opener.closest(".ai-exchange"));
   assert.ok(
     opener.previousElementSibling?.classList.contains("run-deliverables"),
   );
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   assert.equal(toggle.textContent.trim(), "");
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   fireEvent.click(toggle);
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      1,
+      2,
     ),
   );
   fireEvent.click(toggle);
@@ -4431,7 +5955,7 @@ test("the reply links to all outputs beneath its files while the header remains 
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      1,
+      2,
     ),
   );
   fireEvent.click(toggle);
@@ -4444,18 +5968,792 @@ test("the reply links to all outputs beneath its files while the header remains 
   });
   await app.fixture.publish();
   const updated = await screen.findByRole("button", {
-    name: "View all outputs (2)",
+    name: "View all outputs (3)",
   });
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   fireEvent.click(updated);
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      2,
+      3,
     ),
   );
   app.fixture.task.conversationOutputs = [];
   await app.fixture.publish();
   await screen.findByText("No outputs yet. Generated files will appear here.");
   assert.equal(document.querySelector(".run-outputs-link"), null);
+});
+
+function withNavigatorPlatform(platform, fn) {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+  Object.defineProperty(navigator, "platform", {
+    configurable: true,
+    value: platform,
+  });
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (previous) Object.defineProperty(navigator, "platform", previous);
+      else delete navigator.platform;
+    });
+}
+
+test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter / Cmd+Enter inserts when the draft is empty", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  await fixture.settle({ accepted: true });
+
+  const queuedRecord = (
+    operationId,
+    text,
+    queueOverrides = {
+      phase: "queued",
+      insertBlocker: null,
+      insertNotice: null,
+    },
+  ) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text, redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: queueOverrides,
+  });
+
+  // Plain Enter during an active run queues the message for the next run.
+  fireEvent.change(fixture.textarea, { target: { value: "first queued" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.equal(fixture.deliveries[0], "next_run");
+  assert.equal(fixture.textarea.value, "");
+
+  const firstId = fixture.operationIds[0];
+  fixture.task.inputSubmissions = [
+    queuedRecord("blocked-msg", "cannot insert", {
+      phase: "queued",
+      insertBlocker: "unsupported_input",
+      insertNotice: null,
+    }),
+    queuedRecord(firstId, "first queued"),
+    queuedRecord("second-queued", "second queued"),
+    queuedRecord("third-queued", "third queued"),
+  ];
+  await fixture.publish();
+  await screen.findByText("third queued");
+
+  // Only the shortcut target advertises it, in the tooltip alone.
+  assert.equal(screen.queryAllByText(/Ctrl\+Enter/).length, 0);
+  const insertButtons = screen.getAllByRole("button", { name: "Insert now" });
+  assert.equal(insertButtons.length, 4);
+  assert.equal(insertButtons[0].disabled, true);
+  assert.equal(insertButtons[1].disabled, false);
+  assert.ok(insertButtons[1].querySelector(".lucide-arrow-up"));
+  assert.ok(screen.getByTitle("Insert now (Ctrl+Enter)") === insertButtons[1]);
+  assert.equal(insertButtons[2].title, "Insert now");
+
+  // Typing a draft removes the shortcut from the tooltip until cleared.
+  fireEvent.change(fixture.textarea, { target: { value: "typing draft" } });
+  assert.equal(
+    screen.getAllByRole("button", { name: "Insert now" })[1].title,
+    "Insert now",
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  assert.equal(
+    screen.getAllByRole("button", { name: "Insert now" })[1].title,
+    "Insert now (Ctrl+Enter)",
+  );
+
+  const inserts = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "insertInput",
+    async (taskId, opId) => {
+      inserts.push([taskId, opId]);
+      return { taskId, operationId: opId, accepted: true, reason: null };
+    },
+  );
+
+  // Focusing a queue row action button does NOT intercept Ctrl+Enter to insert row 1.
+  await withNavigatorPlatform("Win32", async () => {
+    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    await act(async () => {
+      fireEvent.keyDown(deleteButtons[3], { key: "Enter", ctrlKey: true });
+    });
+    assert.equal(inserts.length, 0);
+
+    // Windows/Linux: Ctrl+Enter with an empty draft inserts the first insertable queued message.
+    await act(async () => {
+      fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => assert.equal(inserts.length, 1));
+    assert.deepEqual(inserts[0], [fixture.task.id, firstId]);
+    assert.equal(fixture.inputs.length, 1);
+  });
+
+  // Once the first message is inserting, the shortcut target and hint advance FIFO.
+  fixture.task.inputSubmissions[1] = queuedRecord(firstId, "first queued", {
+    phase: "inserting",
+    insertBlocker: null,
+    insertNotice: null,
+  });
+  await fixture.publish();
+  await waitFor(() => {
+    const nextHint = screen.getByTitle("Insert now (Ctrl+Enter)");
+    assert.ok(
+      nextHint
+        .closest(".composer-queue-item")
+        .textContent.includes("second queued"),
+    );
+  });
+
+  // macOS: both Ctrl+Enter and Cmd+Enter insert the next insertable queued message.
+  await withNavigatorPlatform("MacIntel", async () => {
+    await act(async () => {
+      fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => assert.equal(inserts.length, 2));
+    assert.deepEqual(inserts[1], [fixture.task.id, "second-queued"]);
+
+    fixture.task.inputSubmissions[2] = queuedRecord(
+      "second-queued",
+      "second queued",
+      { phase: "inserting", insertBlocker: null, insertNotice: null },
+    );
+    await fixture.publish();
+    await waitFor(() => {
+      const nextHint = screen.getByTitle("Insert now (Ctrl+Enter)");
+      assert.ok(
+        nextHint
+          .closest(".composer-queue-item")
+          .textContent.includes("third queued"),
+      );
+    });
+
+    // Also works with Meta+Enter and when focus is inside the composer footer outside textarea.
+    const stopButton = screen.getByRole("button", { name: "Stop task" });
+    await act(async () => {
+      fireEvent.keyDown(stopButton, { key: "Enter", metaKey: true });
+    });
+    await waitFor(() => assert.equal(inserts.length, 3));
+    assert.deepEqual(inserts[2], [fixture.task.id, "third-queued"]);
+  });
+
+  assert.equal(fixture.inputs.length, 1);
+});
+
+test("Queue shortcut hint hides and Ctrl+Enter does not insert when the composer is disabled", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  await fixture.settle({ accepted: true });
+  fixture.task.inputSubmissions = [
+    {
+      submission: {
+        operationId: "queued-while-closing",
+        receivedAtUnixMs: "1792390000000",
+        presentationOrder: null,
+        anchorRunId: fixture.task.runs[0].id,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "waiting item", redacted: false },
+      state: "waiting",
+      reason: null,
+      queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+    },
+  ];
+  await fixture.publish();
+  await screen.findByText("waiting item");
+  assert.ok(screen.getByTitle("Insert now (Ctrl+Enter)"));
+
+  const inserts = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "insertInput",
+    async (taskId, opId) => {
+      inserts.push([taskId, opId]);
+      return { taskId, operationId: opId, accepted: true, reason: null };
+    },
+  );
+
+  // Closing the task disables the composer, hiding the shortcut hint and blocking Ctrl+Enter.
+  fixture.task.lifecycle = "closing";
+  await fixture.publish();
+  await waitFor(() =>
+    assert.equal(screen.queryAllByTitle("Insert now (Ctrl+Enter)").length, 0),
+  );
+  assert.equal(
+    screen.getByRole("button", { name: "Insert now" }).title,
+    "Insert now",
+  );
+  await act(async () => {
+    fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(document.querySelector(".composer-bar"), {
+      key: "Enter",
+      ctrlKey: true,
+    });
+  });
+  assert.equal(inserts.length, 0);
+});
+
+test("Ctrl+Enter with draft content submits the draft to current_run without inserting queued messages", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  await fixture.settle({ accepted: true });
+  fixture.task.inputSubmissions = [
+    {
+      submission: {
+        operationId: "already-queued",
+        receivedAtUnixMs: "1792390000000",
+        presentationOrder: null,
+        anchorRunId: fixture.task.runs[0].id,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "queued message", redacted: false },
+      state: "waiting",
+      reason: null,
+      queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+    },
+  ];
+  await fixture.publish();
+  await screen.findByText("queued message");
+
+  const inserts = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "insertInput",
+    async (taskId, opId) => {
+      inserts.push([taskId, opId]);
+      return { taskId, operationId: opId, accepted: true, reason: null };
+    },
+  );
+
+  await withNavigatorPlatform("MacIntel", async () => {
+    fireEvent.change(fixture.textarea, {
+      target: { value: "direct mid-run draft" },
+    });
+    await act(async () => {
+      fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => assert.equal(fixture.inputs.length, 1));
+    assert.equal(fixture.inputs[0][2].text, "direct mid-run draft");
+    assert.equal(fixture.deliveries[0], "current_run");
+    assert.equal(inserts.length, 0);
+  });
+});
+
+/** The Host's record of a message that waits for its Run. */
+const waitingRecord = (operationId, text, anchorRunId = null) => ({
+  submission: {
+    operationId,
+    receivedAtUnixMs: "1792390000000",
+    presentationOrder: null,
+    anchorRunId,
+    afterOutputCount: 0,
+  },
+  input: { kind: "text", text, redacted: false },
+  state: "waiting",
+  reason: null,
+  queue: { phase: "queued", insertBlocker: "no_run", insertNotice: null },
+});
+
+/** Every place `text` reads in from now on, each time it moves. */
+function followPlaces(ctx, text) {
+  const places = [];
+  const look = () => {
+    const place = [
+      ["queue", ".composer-queue"],
+      ["conversation", ".ai-conversation-content"],
+      ["new task", ".new-task-content"],
+    ]
+      .filter(([, where]) =>
+        [...document.querySelectorAll(where)].some((node) =>
+          node.textContent.includes(text),
+        ),
+      )
+      .map(([name]) => name)
+      .join(" and ");
+    if (place !== places.at(-1)) places.push(place);
+  };
+  const observer = new window.MutationObserver(look);
+  observer.observe(document.body, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  ctx.after(() => observer.disconnect());
+  return places;
+}
+
+/** Publishes the Task as it is now and waits until the page shows that: its
+ * title says so. */
+async function publishAs(fixture, title) {
+  fixture.task.title = title;
+  await fixture.publish();
+  await until(() => document.body.textContent.includes(title), title);
+}
+
+/** The Run of `record`, under way. */
+async function runningRun(id, record) {
+  const { tasks } = JSON.parse(
+    await readFile(
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+      "utf8",
+    ),
+  );
+  return Object.assign(structuredClone(tasks[0].runs[0]), {
+    id,
+    phase: "running",
+    terminal: null,
+    activity: { kind: "waiting_model" },
+    additionalInputs: [],
+    input: record.input,
+    submission: record.submission,
+  });
+}
+
+test("the first message of a new Task reads in the conversation from Send until its Run, in no other place, and says that it is starting", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const greeting = translate("en-US", "task.empty_title");
+  const starting = translate("en-US", "queue.starting");
+  assert.ok(screen.getByText(greeting));
+  fireEvent.change(fixture.textarea, { target: { value: "Plan the week" } });
+  const places = followPlaces(ctx, "Plan the week");
+  const reads = (what) => {
+    assert.deepEqual(places.at(-1), "conversation", what);
+    assert.ok(!screen.queryByText(greeting), what);
+    assert.equal(
+      document.querySelector(".workbench-view").dataset.view,
+      "task",
+      what,
+    );
+    assert.equal(screen.getAllByText("Plan the week").length, 1, what);
+    assert.ok(
+      document.querySelector(".composer-bar textarea") === fixture.textarea,
+      what,
+    );
+    assert.ok(document.activeElement === fixture.textarea, what);
+  };
+  fixture.textarea.focus();
+  fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is made");
+  reads("while the Task is made");
+  assert.ok(screen.getByText(starting));
+
+  await fixture.created();
+  await until(() => fixture.inputs.length === 1, "the message is sent");
+  const record = waitingRecord(fixture.operationIds[0], "Plan the week");
+  fixture.snapshot.tasks = [fixture.task];
+  await publishAs(fixture, "The Task is open");
+  reads("before the Host has it");
+
+  // The Host has it, and opens the conversation for it.
+  await fixture.settle();
+  fixture.task.inputSubmissions = [record];
+  await fixture.publish();
+  await until(
+    () => document.querySelector(".local-input-submissions") === null,
+    "the Host shows it",
+  );
+  reads("while it waits");
+  assert.ok(screen.getByText(starting));
+  fixture.task.activeOperation = { kind: "restore", id: "1" };
+  record.queue.phase = "starting";
+  await publishAs(fixture, "Its conversation opens");
+  reads("while its conversation opens");
+  fixture.task.activeOperation = null;
+  record.queue.phase = "queued";
+  await publishAs(fixture, "Its Run is prepared");
+  reads("while its Run is prepared");
+
+  const run = await runningRun("1", record);
+  Object.assign(fixture.task, {
+    inputSubmissions: [],
+    activeOperation: { kind: "run", id: "1" },
+    currentRunId: "1",
+    currentRunPhase: "running",
+    runs: [run],
+  });
+  await fixture.publish();
+  await until(() => screen.queryByText(starting) === null, "its Run began");
+  reads("once its Run began");
+  assert.deepEqual(
+    places,
+    ["", "conversation"].slice(places[0] === "" ? 0 : 1),
+  );
+});
+
+/** What a Task that shares its conversation tells of it. */
+const sharing = (state, more = {}) => ({
+  state,
+  product: "metacodes",
+  pid: 4821,
+  reason: null,
+  sinceMs: null,
+  wakeups: 0,
+  previousExecution: false,
+  checking: false,
+  loading: false,
+  loadFailed: false,
+  newerFormat: false,
+  root: null,
+  takeover: "none",
+  refusal: null,
+  notice: "none",
+  fromCopy: false,
+  wakeupsEnded: 0,
+  messageReturned: false,
+  editReturned: false,
+  loaded: 0,
+  content: null,
+  folder: null,
+  ...more,
+  controls: {
+    send: true,
+    takeOver: null,
+    rename: false,
+    archive: false,
+    delete: false,
+    change: false,
+    copy: false,
+  },
+});
+
+const quotes = [{ source: "assistant", text: "the part that is quoted" }];
+const skill = {
+  skillId: "a".repeat(64),
+  catalogRevision: "b".repeat(64),
+  invocationName: "plan",
+  displayName: "Plan",
+};
+
+// The Host does not say what a message waits for, only whether a turn is ahead
+// of it. So these are all that a page can show of a wait, each held as long as
+// it takes to look.
+for (const [what, input] of [
+  ["a message", { kind: "text", text: "Not sure yet" }],
+  ["a message that quotes", { kind: "text", text: "Not sure yet", quotes }],
+  ["a Skill", { kind: "skill", ...skill, argumentValues: ["Not sure yet"] }],
+  [
+    "a message with files and a Skill",
+    {
+      kind: "multimodal",
+      text: "Not sure yet",
+      attachments: [
+        {
+          kind: "file",
+          displayName: "notes.txt",
+          sizeBytes: "12",
+          redacted: false,
+        },
+      ],
+      skill: { ...skill, arguments: "Not sure yet" },
+      quotes,
+    },
+  ],
+  ["a retry", { kind: "retry" }],
+])
+  test(`${what} stays where it is in the conversation whatever it waits for, and is queued only behind a turn or a compaction`, async (ctx) => {
+    const fixture = await renderSubmissionApp(ctx, { active: true });
+    const { task, snapshot } = fixture;
+    // The Task has a turn that is over.
+    const ended = task.runs[0];
+    Object.assign(ended, {
+      phase: "completed",
+      activity: null,
+      terminal: {
+        outcome: "completed",
+        cause: null,
+        diagnosticDisposition: "absent",
+        recordingIncomplete: false,
+        feedback: { guidance: "none", reason: null },
+        environmentFault: null,
+        modelError: null,
+        executionLoss: null,
+      },
+    });
+    const idle = {
+      activeOperation: null,
+      currentRunId: null,
+      currentRunPhase: null,
+    };
+    const record = waitingRecord("waiting-a", "", ended.id);
+    record.input = { ...input, redacted: false };
+    Object.assign(task, idle, { inputSubmissions: [record] });
+    await fixture.publish();
+    const own = () => {
+      const found = [
+        ...document.querySelectorAll(
+          input.kind === "retry"
+            ? ".starting-line"
+            : '[data-operation-id="waiting-a"]',
+        ),
+      ].filter((node) => node.closest(".ai-conversation-content"));
+      assert.ok(found.length <= 1, "it reads once");
+      return found[0] ?? null;
+    };
+    await until(own, "it reads in the conversation");
+    const node = own();
+    /** What it comes after. */
+    const before = () => {
+      const all = [
+        ...document
+          .querySelector(".ai-conversation-content")
+          .querySelectorAll("*"),
+      ];
+      return all.indexOf(own());
+    };
+    const place = before();
+    const usual = structuredClone({
+      task,
+      capabilities: snapshot.capabilities,
+    });
+    const waits = {
+      "nothing it says": {},
+      "its conversation is opened": {
+        activeOperation: { kind: "restore", id: "1" },
+      },
+      "the app has just started": {
+        continuationAvailable: false,
+        continuationUnavailableReason: "session_recovery_required",
+        continuationRecoveryAvailable: true,
+        binding: {
+          ...task.binding,
+          availability: "unavailable",
+          unavailableReason: "runtime_detached",
+        },
+      },
+      "its Workspace cannot be read": {
+        continuationAvailable: false,
+        continuationUnavailableReason: "workspace_unavailable",
+      },
+      "its Skills are read": {
+        skillCatalog: { ...task.skillCatalog, availability: "loading" },
+      },
+      "the models are listed": {
+        modelSelectionAvailability: "catalog_loading",
+      },
+      "MetaCodes has the conversation": {
+        sharing: sharing("held_busy", { reason: "run" }),
+      },
+      "MetaCodes hands the conversation over": {
+        sharing: sharing("handing_over"),
+      },
+      "the shared copy is saved": { sharing: sharing("syncing") },
+      "the last save is not confirmed": { history: "outcome_unknown" },
+      "the history cannot be written": { history: "write_failed" },
+    };
+    for (const [wait, { history, ...facts }] of Object.entries(waits)) {
+      Object.assign(task, structuredClone(usual.task), facts);
+      if (!facts.sharing) delete task.sharing;
+      snapshot.capabilities.taskHistoryPersistenceHealth =
+        history ?? usual.capabilities.taskHistoryPersistenceHealth;
+      await publishAs(fixture, wait);
+      assert.ok(!document.querySelector(".composer-queue"), wait);
+      assert.ok(own() === node, `${wait}: it is still the same`);
+      assert.equal(before(), place, `${wait}: it is where it was`);
+    }
+    snapshot.capabilities.taskHistoryPersistenceHealth =
+      usual.capabilities.taskHistoryPersistenceHealth;
+    delete task.sharing;
+
+    // Behind other work it is queued, and once that is over it is not.
+    const compact = {
+      activeOperation: { kind: "compact", id: "2" },
+    };
+    Object.assign(task, structuredClone(usual.task), compact);
+    await fixture.publish();
+    await until(
+      () => document.querySelector(".composer-queue"),
+      "it is queued behind a compaction",
+    );
+    assert.ok(!own());
+    Object.assign(task, structuredClone(usual.task));
+    await fixture.publish();
+    await until(own, "it is prepared");
+    assert.ok(!document.querySelector(".composer-queue"));
+  });
+
+test("of two messages sent at once the first begins in the conversation and the second waits in the queue from the start", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const send = (text) => {
+    fireEvent.change(fixture.textarea, { target: { value: text } });
+    fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  };
+  const first = followPlaces(ctx, "First of all");
+  const second = followPlaces(ctx, "And then this");
+  send("First of all");
+  await until(() => fixture.creations() === 1, "the Task is made");
+  send("And then this");
+  await until(() => second.at(-1) === "queue", "the second one is queued");
+  await fixture.created();
+  await until(() => fixture.inputs.length === 2, "both are sent");
+  fixture.snapshot.tasks = [fixture.task];
+  await fixture.publish();
+  await fixture.settle();
+  const [a, b] = ["First of all", "And then this"].map((text, index) =>
+    waitingRecord(fixture.operationIds[index], text),
+  );
+  fixture.task.inputSubmissions = [a, b];
+  await fixture.publish();
+  const run = await runningRun("1", a);
+  Object.assign(fixture.task, {
+    inputSubmissions: [b],
+    activeOperation: { kind: "run", id: "1" },
+    currentRunId: "1",
+    currentRunPhase: "running",
+    runs: [run],
+  });
+  await fixture.publish();
+  const moved = (places) => places.filter((place) => place !== "");
+  assert.deepEqual(moved(first), ["conversation"]);
+  assert.deepEqual(moved(second), ["queue"]);
+
+  // The first turn ends: nothing is ahead of the second one any more.
+  Object.assign(run, {
+    phase: "completed",
+    activity: null,
+    terminal: {
+      outcome: "completed",
+      cause: null,
+      diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      feedback: { guidance: "none", reason: null },
+      environmentFault: null,
+      modelError: null,
+      executionLoss: null,
+    },
+  });
+  Object.assign(fixture.task, { activeOperation: null, currentRunPhase: null });
+  await fixture.publish();
+  await until(() => second.at(-1) === "conversation", "the second one begins");
+  assert.deepEqual(moved(second), ["queue", "conversation"]);
+  assert.ok(!document.querySelector(".composer-queue"));
+});
+
+test("a message that waits for the history says so, and can be taken back or deleted where it reads", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const record = waitingRecord("waiting-a", "Not sure yet");
+  fixture.task.inputSubmissions = [record];
+  fixture.snapshot.capabilities.taskHistoryPersistenceHealth =
+    "outcome_unknown";
+  await fixture.publish();
+  const text = await screen.findByText("Not sure yet");
+  const message = within(text.closest('[data-operation-id="waiting-a"]'));
+  assert.ok(!document.querySelector(".composer-queue"));
+  assert.ok(message.getByText(translate("en-US", "input.waiting_for_history")));
+
+  const asked = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "withdrawInput",
+    async (taskId, operationId) => {
+      asked.push(["withdraw", taskId, operationId]);
+      return { taskId, operationId, withdrawn: true, reason: null };
+    },
+  );
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "stopInput",
+    async (taskId, operationId) => {
+      asked.push(["stop", taskId, operationId]);
+      fixture.task.inputSubmissions = [
+        { ...record, state: "cancelled", queue: null, retryAvailable: true },
+      ];
+      return { taskId, operationId, stopped: true, reason: null };
+    },
+  );
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "deleteInput",
+    async (taskId, operationId) => ({
+      taskId,
+      operationId,
+      deleted: true,
+      reason: null,
+    }),
+  );
+  await act(async () =>
+    fireEvent.click(message.getByRole("button", { name: "Delete" })),
+  );
+  assert.deepEqual(asked, [["withdraw", fixture.task.id, "waiting-a"]]);
+  // What is being written is not replaced.
+  fireEvent.change(fixture.textarea, { target: { value: "typing" } });
+  await until(
+    () => message.getByRole("button", { name: "Edit" }).disabled,
+    "nothing is taken back into a draft",
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await until(
+    () => !message.getByRole("button", { name: "Edit" }).disabled,
+    "it can be taken back",
+  );
+  await act(async () =>
+    fireEvent.click(message.getByRole("button", { name: "Edit" })),
+  );
+  assert.deepEqual(asked.at(-1), ["stop", fixture.task.id, "waiting-a"]);
+  await waitFor(() => assert.equal(fixture.textarea.value, "Not sure yet"));
+  assert.ok(document.activeElement === fixture.textarea);
+});
+
+test("a message that is starting has no buttons of its own, and Stop leaves it where it reads, to be sent again or deleted", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const record = waitingRecord("waiting-a", "Not sure yet");
+  fixture.task.inputSubmissions = [record];
+  await fixture.publish();
+  const places = followPlaces(ctx, "Not sure yet");
+  const message = () =>
+    within(document.querySelector('[data-operation-id="waiting-a"]'));
+  await until(
+    () => document.querySelector('[data-operation-id="waiting-a"]'),
+    "the message is there",
+  );
+  ctx.mock.method(TaskRequests.prototype, "stop", async (taskId) => {
+    fixture.task.activeOperation = null;
+    fixture.task.inputSubmissions = [
+      { ...record, state: "cancelled", queue: null, retryAvailable: true },
+    ];
+    return { taskId, stopRequested: true };
+  });
+  // Also while its conversation is opened.
+  for (const opening of [false, true]) {
+    fixture.task.activeOperation = opening
+      ? { kind: "restore", id: "1" }
+      : null;
+    record.queue.phase = opening ? "starting" : "queued";
+    await publishAs(fixture, opening ? "It is opened" : "It waits");
+    assert.ok(message().getByText(translate("en-US", "queue.starting")));
+    for (const name of ["Edit", "Delete"])
+      assert.ok(!message().queryByRole("button", { name }), name);
+    assert.equal(
+      screen.getByRole("button", { name: "Stop task" }).disabled,
+      false,
+    );
+  }
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Stop task" })),
+  );
+  await fixture.publish();
+  await message().findByText(translate("en-US", "input.cancelled"));
+  for (const name of ["Resend", "Delete"])
+    assert.ok(message().getByRole("button", { name }), name);
+  assert.ok(places.every((place) => place === "conversation" || place === ""));
+  assert.ok(!document.querySelector(".composer-queue"));
+});
+
+test("a refused first message stays where it was sent, with its reason", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  fireEvent.change(fixture.textarea, { target: { value: "Try this" } });
+  const places = followPlaces(ctx, "Try this");
+  fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is made");
+  await fixture.rejectCreation("catalog_unavailable");
+  await screen.findByText(translate("en-US", "input.unexecuted"));
+  assert.deepEqual(
+    places.filter((place) => place !== ""),
+    ["conversation"],
+  );
+  // Without it the page for a new Task is back.
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  assert.ok(await screen.findByText(translate("en-US", "task.empty_title")));
 });

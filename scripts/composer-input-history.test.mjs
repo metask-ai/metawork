@@ -192,6 +192,20 @@ test("input history suppresses a continuation root even when its source arrives 
   assert.deepEqual(history, ["A", "X", "Y", "B", "C", "D", "Z"]);
 });
 
+test("input history holds the message a retry was for once, and nothing for the retry", async () => {
+  const state = fixture(3);
+  state.tasks[0].runs[1].input = { kind: "retry" };
+  state.tasks[0].runs[1].additionalInputs = [];
+  const read = () =>
+    loadTaskInputHistory(
+      productStateFixture(state, scope),
+      "3",
+      async (requested) => productStateFixture(state, requested),
+      () => true,
+    );
+  assert.deepEqual(await read(), ["input-1", "input-3"]);
+});
+
 test("input history excludes attachments, Skills, whitespace, redacted text and other Tasks", async () => {
   const state = fixture(7);
   const task = state.tasks[0];

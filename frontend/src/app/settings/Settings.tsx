@@ -4,15 +4,14 @@ import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
 import { AboutSettingsContent } from "../../features/account/AboutSettingsContent.tsx";
 import { AccountSettings } from "../../features/account/AccountSettings.tsx";
 import type { AccountCommands } from "../../features/account/hooks.ts";
-import type { UpdateControls } from "../../features/account/update-actions.ts";
+import type { Updates } from "../../features/account/update-model.ts";
 import { AutomaticErrorReportsSettings } from "../../features/feedback/AutomaticErrorReportsSettings.tsx";
 import { GlobalInstructions } from "../../features/instructions/GlobalInstructions.tsx";
+import { Memory } from "../../features/memory/Memory.tsx";
 import type { ModelConfiguration } from "../../features/models/hooks.ts";
 import { ModelSettings } from "../../features/models/ModelSettings.tsx";
-import {
-  ArchivedTaskSettings,
-  type ArchivedTaskSettingsProps,
-} from "../../features/tasks/ArchivedTaskSettings.tsx";
+import { ArchivedTaskSettings } from "../../features/tasks/ArchivedTaskSettings.tsx";
+import { SharedFolderSetting } from "../../features/tasks/SharedFolderSetting.tsx";
 import {
   AutomaticWorkspaceRootSetting,
   useAutomaticWorkspaceRootSetting,
@@ -25,41 +24,49 @@ import { SettingsPage } from "./SettingsPage.tsx";
 
 /**
  * The Settings page as the App opens it: each feature's section in its
- * place on the page (plan D8). What comes in is what only the App holds:
+ * place on the page. What comes in is what only the App holds:
  * the snapshot it renders, the one instance of the account's and the
- * models' commands, the update controls, the task list's archive state and
- * commands, the T4 import row, the automatic error reports setting, and
- * where the page was opened for and how it closes.
+ * models' commands, the updater, the T4 import row, the automatic
+ * error reports setting, what records whether new Tasks are shared, and where the page was opened for and how it
+ * closes. The archived tasks section takes the Task list's state from the
+ * TaskListProvider the App puts above the page.
  */
 export function Settings({
   snapshot,
   focusTarget,
+  onSectionChange,
   onBack,
+  settingsReadFailed,
   legacyImport,
   automaticErrorReports,
+  onShareNewTasks,
   account,
   modelConfiguration,
-  updateControls,
+  updates,
   webLink,
   onOpenExternalLink,
-  archive,
 }: {
   snapshot: AppSnapshot;
   focusTarget: SettingsFocusTarget;
+  /** The section shown, as it changes. */
+  onSectionChange?: (section: string) => void;
   onBack: () => void;
+  /** The Host could not read the settings it keeps, and changes none. */
+  settingsReadFailed: boolean;
   /** Transition T4: the row offering to import old credentials, if any. */
   legacyImport: ReactNode;
   automaticErrorReports: {
     enabled: boolean;
     set: (enabled: boolean) => void;
   };
+  /** Records whether new Tasks are shared; false when that failed. */
+  onShareNewTasks: (share: boolean) => Promise<boolean>;
   account: AccountCommands;
   modelConfiguration: ModelConfiguration;
-  updateControls: UpdateControls;
+  updates: Updates;
   /** Opens a provider's web pages in the system browser. */
   webLink: MarkdownWebLink;
   onOpenExternalLink: (url: string) => Promise<boolean>;
-  archive: Omit<ArchivedTaskSettingsProps, "tasks">;
 }) {
   const { unavailable, generation } = useHostSession();
   const automaticWorkspaceRootCommands = useAutomaticWorkspaceRootCommands();
@@ -73,15 +80,25 @@ export function Settings({
   return (
     <SettingsPage
       focusTarget={focusTarget}
+      onSectionChange={onSectionChange}
       onBack={onBack}
       general={
         <GeneralSettings
+          readFailed={settingsReadFailed}
           legacyImport={legacyImport}
           automaticWorkspaceRoot={
             <AutomaticWorkspaceRootSetting
               root={snapshot.automaticWorkspaceRoot}
               setting={automaticWorkspaceRoot}
               disabled={unavailable}
+            />
+          }
+          sharedFolder={
+            <SharedFolderSetting
+              shared={snapshot.newTasksShared}
+              notShared={snapshot.newTasksNotShared}
+              disabled={unavailable || settingsReadFailed}
+              onShareNewTasks={onShareNewTasks}
             />
           }
           privacy={
@@ -101,7 +118,6 @@ export function Settings({
       models={
         <ModelSettings
           models={snapshot.models}
-          revision={snapshot.revision}
           customProviderCapabilities={{
             management: snapshot.capabilities.customProviderManagement,
             secretCapture: snapshot.capabilities.customProviderSecretCapture,
@@ -114,13 +130,11 @@ export function Settings({
       instructions={(headingRef) => (
         <GlobalInstructions headingRef={headingRef} />
       )}
-      archived={
-        <ArchivedTaskSettings tasks={snapshot.taskIndex} {...archive} />
-      }
+      memory={(headingRef) => <Memory headingRef={headingRef} />}
+      archived={<ArchivedTaskSettings tasks={snapshot.taskIndex} />}
       about={
         <AboutSettingsContent
-          updates={snapshot.updates}
-          updateControls={updateControls}
+          updates={updates}
           onOpenExternalLink={onOpenExternalLink}
         />
       }

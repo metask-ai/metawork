@@ -2,7 +2,6 @@
 const std = @import("std");
 const snapshot = @import("snapshot_contract");
 const task_view = @import("task_view_contract");
-const update = @import("product_update");
 const inbox = @import("product_inbox");
 const renderer_errors = @import("renderer_errors");
 pub fn main(init: std.process.Init) !void {
@@ -21,7 +20,6 @@ pub fn main(init: std.process.Init) !void {
     try emit(snapshot.SnapshotPreparing, "SnapshotPreparing", writer);
     try emit(snapshot.SnapshotDescriptor, "SnapshotDescriptor", writer);
     try emit(task_view.ApprovalResult, "TaskApprovalResultWire", writer);
-    try emit(update.View, "UpdateViewWire", writer);
     try emit(inbox.View, "InboxViewWire", writer);
     try emit(inbox.ConversationPage, "InboxConversationPageWire", writer);
     try emit(inbox.TaskDetail, "InboxTaskDetailWire", writer);

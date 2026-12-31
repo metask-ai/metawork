@@ -60,21 +60,29 @@ const selected_skill_text = .{
     "For this message the user explicitly selected the Skill \"",
     "\" (skill_id ",
     ") in the composer. Invoke the Skill \"",
-    "\" first, then apply it to the user's request and the attached files.",
+    "\" first, then apply it to the user's request",
 };
+/// A message that quotes earlier text may name a Skill and attach nothing.
+const selected_skill_files = " and the attached files";
+const selected_skill_end = ".";
+
+fn attachesFiles(parts: []const InputPart) bool {
+    for (parts) |part| if (part != .text) return true;
+    return false;
+}
 
 /// The block holds only these two catalog facts, never the Skill's author
 /// text or the user's words. Both follow Core's own catalog grammar, so the
 /// text can never carry the `<system-reminder>` tag Core refuses.
-pub fn selectedSkillTextSize(skill: SelectedSkill) Error!usize {
+pub fn selectedSkillTextSize(skill: SelectedSkill, parts: []const InputPart) Error!usize {
     if (!validSkillId(skill.skill_id) or !validInvocationName(skill.invocation_name))
         return error.InvalidRunInput;
-    var size: usize = 0;
+    var size: usize = selected_skill_end.len + if (attachesFiles(parts)) selected_skill_files.len else 0;
     inline for (selected_skill_text) |piece| size += piece.len;
     return size + skill.skill_id.len + 2 * skill.invocation_name.len;
 }
 
-fn writeSelectedSkillText(output: []u8, skill: SelectedSkill) void {
+fn writeSelectedSkillText(output: []u8, skill: SelectedSkill, parts: []const InputPart) void {
     var offset: usize = 0;
     copyInto(output, &offset, selected_skill_text[0]);
     copyInto(output, &offset, skill.invocation_name);
@@ -83,6 +91,8 @@ fn writeSelectedSkillText(output: []u8, skill: SelectedSkill) void {
     copyInto(output, &offset, selected_skill_text[2]);
     copyInto(output, &offset, skill.invocation_name);
     copyInto(output, &offset, selected_skill_text[3]);
+    if (attachesFiles(parts)) copyInto(output, &offset, selected_skill_files);
+    copyInto(output, &offset, selected_skill_end);
     std.debug.assert(offset == output.len);
 }
 
@@ -145,7 +155,7 @@ pub const OwnedInput = struct {
     ) (Error || std.mem.Allocator.Error)!OwnedInput {
         if (input.len == 0) return error.InvalidRunInput;
         if (input.len > sdk.types.MAX_RUN_INPUT_PARTS_V1) return error.RunInputTooLarge;
-        const skill_text_bytes = if (selected_skill) |skill| try selectedSkillTextSize(skill) else 0;
+        const skill_text_bytes = if (selected_skill) |skill| try selectedSkillTextSize(skill, input) else 0;
         var text_bytes: usize = 0;
         var storage_bytes: usize = skill_text_bytes;
         var prompt_bytes: usize = 0;
@@ -189,7 +199,7 @@ pub const OwnedInput = struct {
         var selected_skill_block: ?sdk.types.ContextBlockV1 = null;
         if (selected_skill) |skill| {
             const text = storage[0..skill_text_bytes];
-            writeSelectedSkillText(text, skill);
+            writeSelectedSkillText(text, skill, input);
             offset = text.len;
             var block = std.mem.zeroes(sdk.types.ContextBlockV1);
             block.struct_size = @sizeOf(sdk.types.ContextBlockV1);

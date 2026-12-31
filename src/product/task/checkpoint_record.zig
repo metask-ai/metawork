@@ -5,11 +5,56 @@
 const std = @import("std");
 const checkpoint_store = @import("product_task_checkpoint_store");
 
+/// AgentCore's id of a Session, which names the directory it keeps the
+/// Session's long tool results in: always 24 lowercase hexadecimal digits.
+pub const SessionId = [24]u8;
+
+/// `text` as a Session id; null when it is not one, and so names no
+/// directory that may be deleted.
+pub fn parseSessionId(text: []const u8) ?SessionId {
+    if (text.len != @typeInfo(SessionId).array.len) return null;
+    for (text) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return null,
+    };
+    return text[0..@typeInfo(SessionId).array.len].*;
+}
+
 pub const SessionBinding = struct {
     logical_session_id: []u8,
     last_run_id: u64,
     last_compact_id: u64,
     model: []u8,
+    /// How many messages the Conversation had at the export, in the numbering
+    /// Run positions are recorded in. The restored Session counts fewer when
+    /// a compaction preceded the export, and the difference is what its own
+    /// numbers are short of. Null for a checkpoint written before this was
+    /// recorded.
+    message_count: ?u64,
+    /// The last Run and compaction as AgentCore itself named them at the
+    /// export. It names none from before a Session was opened from the shared
+    /// copy, and the checkpoint says so for as long as it is kept, whether or
+    /// not the Task is still shared. Null when they are the two above.
+    told: ?Told = null,
+};
+
+pub const Told = struct {
+    last_run_id: u64,
+    last_compact_id: u64,
+
+    /// What is worth recording of what AgentCore named for `record`.
+    pub fn of(last_run_id: u64, last_compact_id: u64, record_run_id: u64, record_compact_id: u64) ?Told {
+        if (last_run_id == record_run_id and last_compact_id == record_compact_id) return null;
+        return .{ .last_run_id = last_run_id, .last_compact_id = last_compact_id };
+    }
+};
+
+/// How much of its model's window the Conversation took up, as Core last
+/// measured it. The model is the record's `session.model`, of this source.
+pub const Context = struct {
+    source_id: []u8,
+    used_tokens: u64,
+    window_tokens: u64,
 };
 
 pub const Terminal = union(enum) {
@@ -33,11 +78,23 @@ pub const Record = struct {
     blob: checkpoint_store.Identity,
     session: SessionBinding,
     anchor: CommitAnchor,
+    /// Null when nothing measured this Conversation under this model, and for
+    /// a checkpoint written before this was recorded. An export never fills
+    /// it in: Core measures a Conversation when its model answers, and only
+    /// estimates one it has just restored. The Task does, as it takes the
+    /// record (`keepContext`).
+    context: ?Context = null,
 
     pub fn clone(self: Record, allocator: std.mem.Allocator) !Record {
         const logical_session_id = try allocator.dupe(u8, self.session.logical_session_id);
         errdefer allocator.free(logical_session_id);
         const model = try allocator.dupe(u8, self.session.model);
+        errdefer allocator.free(model);
+        const context: ?Context = if (self.context) |value| .{
+            .source_id = try allocator.dupe(u8, value.source_id),
+            .used_tokens = value.used_tokens,
+            .window_tokens = value.window_tokens,
+        } else null;
         return .{
             .blob = self.blob,
             .session = .{
@@ -45,12 +102,16 @@ pub const Record = struct {
                 .last_run_id = self.session.last_run_id,
                 .last_compact_id = self.session.last_compact_id,
                 .model = model,
+                .message_count = self.session.message_count,
+                .told = self.session.told,
             },
             .anchor = self.anchor,
+            .context = context,
         };
     }
 
     pub fn deinit(self: *Record, allocator: std.mem.Allocator) void {
+        if (self.context) |context| allocator.free(context.source_id);
         allocator.free(self.session.logical_session_id);
         allocator.free(self.session.model);
         self.* = undefined;
@@ -121,7 +182,17 @@ pub fn installedBindingEpoch(
     return current + 1;
 }
 
-test "record owns exactly blob, session binding, and commit anchor facts" {
+test "only 24 lowercase hexadecimal digits are a Session id" {
+    try std.testing.expectEqualStrings("0123456789abcdef01234567", &parseSessionId("0123456789abcdef01234567").?);
+    for ([_][]const u8{
+        "",                          "0123456789abcdef0123456",
+        "0123456789abcdef012345678", "0123456789ABCDEF01234567",
+        "0123456789abcdef0123456g",  "../0123456789abcdef01234",
+        "0123456789abcdef/1234567",
+    }) |text| try std.testing.expectEqual(null, parseSessionId(text));
+}
+
+test "record owns exactly blob, session binding, commit anchor, and context facts" {
     const allocator = std.testing.allocator;
     var record = Record{
         .blob = .{
@@ -135,6 +206,7 @@ test "record owns exactly blob, session binding, and commit anchor facts" {
             .last_run_id = 7,
             .last_compact_id = 2,
             .model = try allocator.dupe(u8, "model-id"),
+            .message_count = 14,
         },
         .anchor = .{ .terminal = .{ .run = 7 }, .binding_epoch = 3 },
     };
@@ -143,6 +215,17 @@ test "record owns exactly blob, session binding, and commit anchor facts" {
     try record.adoptBindingEpoch(3, 4);
     try record.validateBinding(9, 4);
     try std.testing.expectError(error.InvalidRecord, record.adoptBindingEpoch(3, 4));
+
+    record.context = .{ .source_id = try allocator.dupe(u8, "metask"), .used_tokens = 90, .window_tokens = 200 };
+    const Checks = struct {
+        fn clone(checked: std.mem.Allocator, source: Record) !void {
+            var copy = try source.clone(checked);
+            defer copy.deinit(checked);
+            try std.testing.expectEqualDeep(source, copy);
+            try std.testing.expect(copy.context.?.source_id.ptr != source.context.?.source_id.ptr);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Checks.clone, .{record});
 }
 
 test "the epoch a Session is opened under is the one the adoption installs" {
@@ -171,6 +254,7 @@ test "the epoch a Session is opened under is the one the adoption installs" {
             .last_run_id = 7,
             .last_compact_id = 2,
             .model = try allocator.dupe(u8, "model-id"),
+            .message_count = 14,
         },
         .anchor = .{ .terminal = .{ .run = 7 }, .binding_epoch = 3 },
     };

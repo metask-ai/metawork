@@ -2,6 +2,19 @@ import type { ReactNode } from "react";
 import { Message } from "../../components/ai/index.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 
+/** The user's own words, as typed; a selection of them can be quoted. */
+export function MessageText({ children }: { children: string }) {
+  return (
+    <p
+      className="task-input-copy"
+      data-quote-source="user"
+      data-quote-verbatim=""
+    >
+      {children}
+    </p>
+  );
+}
+
 export function SkillMessageBody({
   skill,
 }: {
@@ -18,7 +31,7 @@ export function SkillMessageBody({
         {skill.displayName || skill.invocationName}
       </span>
       {skill.argumentValues.length > 0 && (
-        <p className="task-input-copy">{skill.argumentValues.join("\n")}</p>
+        <MessageText>{skill.argumentValues.join("\n")}</MessageText>
       )}
     </div>
   );
@@ -38,7 +51,8 @@ export function UserInputMessage({
   inputId?: string;
   readingId?: string;
   className?: string;
-  children: ReactNode;
+  /** Absent for a retry, which has no message: only its notice reads. */
+  children?: ReactNode;
   footer?: ReactNode;
   notice?: ReactNode;
 }) {
@@ -51,9 +65,11 @@ export function UserInputMessage({
         readingId ?? (operationId ? `submission:${operationId}` : undefined)
       }
     >
-      <Message role="user" tabIndex={-1} className="focus-ring">
-        {children}
-      </Message>
+      {children && (
+        <Message role="user" tabIndex={-1} className="focus-ring">
+          {children}
+        </Message>
+      )}
       {footer}
       {notice}
     </div>

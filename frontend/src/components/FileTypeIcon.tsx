@@ -53,10 +53,25 @@ const byExtension = new Map(
   ),
 );
 
-export function FileTypeIcon({ name }: { name: string }) {
+function fileType(name: string) {
   const dot = name.lastIndexOf(".");
-  const type =
-    (dot > 0 && byExtension.get(name.slice(dot + 1).toLowerCase())) || other;
+  return (
+    (dot > 0 && byExtension.get(name.slice(dot + 1).toLowerCase())) || other
+  );
+}
+
+// A browsing filter only. File capabilities still come from the Host.
+export function fileCategory(name: string) {
+  const { kind, icon } = fileType(name);
+  if (kind === "pdf") return "document";
+  if (kind !== "media") return kind;
+  if (icon === FileImage) return "image";
+  if (icon === FileVideo) return "video";
+  return "other";
+}
+
+export function FileTypeIcon({ name }: { name: string }) {
+  const type = fileType(name);
   const Glyph = type.icon;
   return (
     <Glyph

@@ -129,8 +129,14 @@ const github = {
   runtimeStatus: "ready",
   connectionRecovery: null,
   newTaskAccess: "available",
-  safeDiagnostic: "",
-  connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+  diagnostic: null,
+  connectionTest: {
+    status: "untested",
+    toolCount: 0,
+    issueCount: 0,
+    diagnostic: null,
+    httpStatus: null,
+  },
   authorizationFailure: null,
   tools: [
     {
@@ -164,8 +170,8 @@ const operation = {
   phase: "connecting",
   failure: null,
   authorizationFailure: null,
-  sourceOrigin: "https://source.example",
   targetOrigin: null,
+  command: "node",
   canCancel: true,
   missingCredentials: [],
 };
@@ -194,6 +200,7 @@ function mcpSnapshot(change = () => undefined) {
     applyFailureCount: 0,
     runtimeUncertain: false,
     runtimeTimeoutLimitMs: 120000,
+    closeWarning: null,
   };
   change(state);
   return productStateFixture(state, {
@@ -402,7 +409,7 @@ test("cancelling an authorization reads no committed view", async (ctx) => {
   assert.equal(refreshes.length, 0);
 });
 
-// Plan §5.2, D9: these results reached the page before the migration.
+// A result of an older generation never reaches the page.
 
 test("a result that arrives in a newer generation is dropped: no refresh, nothing in flight", async (ctx) => {
   const reply = deferred();
@@ -450,19 +457,22 @@ test("a new generation shows a page of its own: an open form and its draft close
   assert.equal(screen.getByLabelText("Display name").value, "");
 });
 
-test("a retry asked after the session became unavailable is not sent", async (ctx) => {
+test("a retry is not offered while the session is unavailable", async (ctx) => {
   const snapshot = mcpSnapshot((state) => {
     state.mcp.runtimeAlignment = "restart_required";
   });
   const { raise, sent } = await renderMcp(ctx, snapshot, {
     applyConfiguration: async () => ({ outcome: "started" }),
   });
+  const retry = screen.getByRole("button", { name: "Retry connection" });
+  assert.equal(retry.disabled, false);
   await raise("onReady", false);
-  fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
-  await waitFor(() =>
-    assert.equal(shown("Connectors are currently unavailable."), true),
-  );
+  assert.equal(retry.disabled, true);
+  fireEvent.click(retry);
+  assert.equal(shown("Connectors are currently unavailable."), false);
   assert.deepEqual(sent, []);
+  await raise("onReady", true);
+  assert.equal(retry.disabled, false);
 });
 
 /** A Run's installation cards as App composes them into the Task view. */
@@ -515,7 +525,7 @@ test("an installation card in a newer generation has nothing in flight, and the 
 
 // Without the generation key: the page or card that sent a command stays
 // mounted in the new generation, and its own cleanup must end what it holds
-// in flight once the old result arrives (plan §10.10, the stale rejection).
+// in flight once the old result arrives (the stale rejection).
 
 /** The MCP page with the feature's commands, as one generation's page. */
 function UnkeyedMcpPage({ snapshot }) {

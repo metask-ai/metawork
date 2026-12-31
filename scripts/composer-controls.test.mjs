@@ -486,7 +486,9 @@ const readySettingsAccount = {
       errorCode: "none",
       safeDiagnostic: "",
     },
+    vipLevel: null,
   },
+  avatarRevision: null,
 };
 
 const readySettingsModels = {
@@ -561,9 +563,6 @@ function settingsElement(account, overrides = {}) {
       cancelDisabled: false,
       onBack() {},
       onRefresh() {},
-      onResetModels() {
-        return Promise.resolve(false);
-      },
       onChooseAutomaticWorkspaceRoot() {
         return Promise.resolve(false);
       },
@@ -907,6 +906,26 @@ test("Models exposes a model list and Add model action instead of a Provider dir
   assert.ok(screen.getByRole("button", { name: "Add model" }));
 });
 
+test("switching vendors replaces the suggested IDs and preserves MiniMax casing", async () => {
+  const user = userEvent.setup({ document });
+  renderModelSettings();
+  await user.click(screen.getByRole("button", { name: "Add model" }));
+  const dialog = await chooseModelSource(user, "MiniMax");
+  const suggestions = () =>
+    presetSuggestions(
+      within(dialog).getByRole("combobox", { name: "Model ID" }),
+    );
+  assert.deepEqual(suggestions().slice(0, 3), [
+    "MiniMax-M4",
+    "MiniMax-M4-Highspeed",
+    "MiniMax-Internal-Model",
+  ]);
+  await chooseModelSource(user, "智谱 GLM");
+  assert.equal(suggestions()[0], "glm-5.4");
+  assert.ok(suggestions().includes("glm-5.3-flashx-legal"));
+  assert.ok(!suggestions().includes("MiniMax-M4"));
+});
+
 test("Add model uses the Host recipe and saves the first model with its official connection", async () => {
   const user = userEvent.setup({ document });
   const submitted = [];
@@ -996,8 +1015,8 @@ test("Add model uses the Host recipe and saves the first model with its official
 
   await user.type(within(dialog).getByLabelText("API key"), "official-secret");
   const modelId = within(dialog).getByRole("combobox", { name: "Model ID" });
-  assert.deepEqual(presetSuggestions(modelId), ["hy4", "hy4-preview", "hy3"]);
-  await user.type(modelId, "hy4");
+  assert.deepEqual(presetSuggestions(modelId), ["hy4", "hy4-flash", "hy3"]);
+  await user.type(modelId, "hy4-flash");
   await user.click(
     within(dialog).getByRole("button", { name: "Save", exact: true }),
   );
@@ -1006,7 +1025,7 @@ test("Add model uses the Host recipe and saves the first model with its official
       providerId: "hunyuan",
       baseUrl: "https://tokenhub.tencentmaas.com/v1",
       apiKey: "official-secret",
-      model: { id: "hy4", metadata: emptyModelMetadata() },
+      model: { id: "hy4-flash", metadata: emptyModelMetadata() },
     },
   ]);
   assert.equal(within(dialog).getByLabelText("API key").value, "");
@@ -2448,6 +2467,7 @@ function renderComposer(overrides = {}, afterDraftCommit) {
   let setDraftFromTest = null;
   const initialDraft = overrides.draft ?? {
     kind: "text",
+    quotes: [],
     text: "请检查当前实现",
   };
   const externalOnDraftChange = overrides.onDraftChange;
@@ -2634,6 +2654,7 @@ test("a staged image asks for its thumbnail again in place under a newer securit
   const composer = renderComposer({
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -2663,6 +2684,7 @@ test("a staged image whose thumbnail failed still opens the viewer", async () =>
   renderComposer({
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -2770,9 +2792,146 @@ test("the attachment viewer names the dialog and offers only image controls", as
   assert.equal(dialog.getByRole("status").textContent, "100%");
 });
 
+test("the attachment viewer closes on a click around its failure message, not on the message", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  let closed = 0;
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: {
+          media: { kind: "draftAttachment", token: "d".repeat(48) },
+          name: "shot.png",
+        },
+        load: async () => ({ state: "error" }),
+        onClose() {
+          closed += 1;
+        },
+      }),
+    ),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "shot.png" });
+  await user.click(
+    await within(dialog).findByText(
+      translate("en-US", "file_preview.state.error"),
+    ),
+  );
+  assert.equal(closed, 0);
+  await user.click(dialog.querySelector(".media-lightbox-stage"));
+  assert.equal(closed, 1);
+  // The narrow margin around the stage is empty too.
+  await user.click(dialog);
+  assert.equal(closed, 2);
+});
+
+test("the viewer shows no loading text while it reads and decodes the original, and still says why it cannot show it", async () => {
+  const loading = translate("en-US", "file_preview.loading");
+  const image = {
+    id: "attachment",
+    src: "data:image/png;base64,AA==",
+    width: 120,
+    height: 80,
+    valid: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  };
+  const reads = [];
+  const viewer = (token) =>
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: { media: { kind: "draftAttachment", token }, name: "shot.png" },
+        load: () => new Promise((resolve) => reads.push(resolve)),
+        onClose() {},
+      }),
+    );
+  const view = render(viewer("e".repeat(48)));
+  const dialog = await screen.findByRole("dialog", { name: "shot.png" });
+  await waitFor(() => assert.equal(reads.length, 1));
+
+  // While the original is read, only screen readers hear that it is loading.
+  const reading = within(dialog).getByText(loading);
+  assert.ok(
+    reading.classList.contains("sr-only"),
+    "the loading text shows while the original is read",
+  );
+  assert.equal(reading.getAttribute("aria-live"), "polite");
+  assert.ok(
+    dialog.querySelector(".media-lightbox-state") === null,
+    "a visible state message shows while the original is read",
+  );
+
+  // While it decodes, the image's own loading text is for screen readers too.
+  await act(async () => reads[0]({ state: "ready", image }));
+  assert.ok(
+    !reading.isConnected,
+    "the reading status stays after the original arrived",
+  );
+  const decoding = dialog.querySelector(
+    '.media-lightbox-image .file-preview-decoded[data-ready="false"]',
+  );
+  assert.ok(decoding, "the original is not decoding");
+  assert.equal(decoding.getAttribute("aria-busy"), "true");
+  assert.equal(decoding.querySelector(".sr-only")?.textContent, loading);
+  assert.ok(
+    !dialog.querySelector(".file-preview-image-feedback"),
+    "loading text shows while the original decodes",
+  );
+  const img = within(dialog).getByRole("img", { name: "shot.png" });
+  await waitFor(() => assert.equal(img.getAttribute("src"), image.src));
+  img.decode = async () => {};
+  Object.defineProperties(img, {
+    naturalWidth: { value: 120 },
+    naturalHeight: { value: 80 },
+  });
+  await act(async () => fireEvent.load(img));
+  assert.ok(
+    !dialog.textContent.includes(loading),
+    "loading text stays after the original decoded",
+  );
+
+  // A failure still says why, visibly and in the same live region.
+  for (const [token, failure, message] of [
+    ["f", { state: "error" }, "file_preview.state.error"],
+    [
+      "g",
+      { state: "error", reason: "capacity" },
+      "file_preview.state.capacity",
+    ],
+  ]) {
+    const asked = reads.length;
+    view.rerender(viewer(token.repeat(48)));
+    await waitFor(() => assert.equal(reads.length, asked + 1));
+    const region = within(dialog).getByText(loading);
+    await act(async () => reads.at(-1)(failure));
+    const shown = within(dialog).getByText(translate("en-US", message));
+    assert.ok(shown === region, "the reason left the live region");
+    assert.ok(
+      shown.classList.contains("media-lightbox-state") &&
+        !shown.classList.contains("sr-only"),
+      "the reason is not shown",
+    );
+    assert.equal(shown.getAttribute("aria-live"), "polite");
+  }
+});
+
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {
   const entries = ["A", "B\nsecond line", "C"];
-  const empty = { kind: "text", text: "" };
+  const empty = { kind: "text", quotes: [], text: "" };
   const composer = renderComposer({
     draft: empty,
     inputHistory: { load: async () => entries },
@@ -2799,7 +2958,7 @@ test("Composer browses a frozen multiline input history and restores the empty d
 test("Composer keeps browsing when another arrow arrives before draft effects run", async () => {
   const composer = renderComposer(
     {
-      draft: { kind: "text", text: "" },
+      draft: { kind: "text", quotes: [], text: "" },
       inputHistory: { load: async () => ["first", "second", "third"] },
     },
     (draft, editor) => {
@@ -2820,13 +2979,15 @@ test("Composer keeps browsing when another arrow arrives before draft effects ru
 
 test("Composer history requires a completely empty text draft", async () => {
   for (const draft of [
-    { kind: "text", text: "edited" },
-    { kind: "text", text: " " },
-    { kind: "text", text: "\n" },
-    { kind: "text", text: "", attachmentsReloadRequired: true },
-    { kind: "multimodal", text: "", attachments: [] },
+    { kind: "text", quotes: [], text: "edited" },
+    { kind: "text", quotes: [], text: " " },
+    { kind: "text", quotes: [], text: "\n" },
+    { kind: "text", quotes: [], text: "", attachmentsReloadRequired: true },
+    { kind: "text", quotes: [{ source: "user", text: "a" }], text: "" },
+    { kind: "multimodal", quotes: [], text: "", attachments: [] },
     {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -2859,10 +3020,11 @@ test("Composer history requires a completely empty text draft", async () => {
 
 test("Composer history exits on editing and external draft commits before React renders", async () => {
   for (const external of [
-    { kind: "text", text: "Reference\nB" },
-    { kind: "multimodal", text: "B", attachments: [] },
+    { kind: "text", quotes: [], text: "Reference\nB" },
+    { kind: "multimodal", quotes: [], text: "B", attachments: [] },
     {
       kind: "multimodal",
+      quotes: [],
       text: "B",
       attachments: [
         {
@@ -2874,11 +3036,11 @@ test("Composer history exits on editing and external draft commits before React 
         },
       ],
     },
-    { kind: "text", text: "B", attachmentsReloadRequired: true },
-    { kind: "text", text: "B" },
+    { kind: "text", quotes: [], text: "B", attachmentsReloadRequired: true },
+    { kind: "text", quotes: [], text: "B" },
   ]) {
     const composer = renderComposer({
-      draft: { kind: "text", text: "" },
+      draft: { kind: "text", quotes: [], text: "" },
       inputHistory: { load: async () => ["A", "B"] },
     });
     fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -2893,7 +3055,7 @@ test("Composer history exits on editing and external draft commits before React 
     cleanup();
   }
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: { load: async () => ["A", "B"] },
   });
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -2905,7 +3067,7 @@ test("Composer history exits on editing and external draft commits before React 
 
 test("Composer keeps Slash navigation ahead of history and resumes after dismissing its menu", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     inputHistory: { load: async () => ["A", "/new"] },
   });
@@ -2923,7 +3085,7 @@ test("Composer keeps Slash navigation ahead of history and resumes after dismiss
 
 test("Composer retains history while moving the caret, selecting or copying text", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: { load: async () => ["A", "B"] },
   });
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -2940,7 +3102,7 @@ test("Composer ignores a history response after unmount", async () => {
   let resolve;
   let writes = 0;
   renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: {
       load: () =>
         new Promise((done) => {
@@ -2980,7 +3142,7 @@ test("Composer can start history from an uncached empty Task draft", async () =>
 
 test("Composer leaves history when its source becomes unavailable", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: { load: async () => ["A", "B"] },
   });
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -2993,7 +3155,7 @@ test("Composer leaves history when its source becomes unavailable", async () => 
 
 test("Composer recall and clearing preserve the ordinary Send and Stop rules", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     inputHistory: { load: async () => ["previous"] },
   });
@@ -3011,7 +3173,7 @@ test("Composer protects modified arrows, IME, scope changes and pending history 
   let resolve;
   let reads = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: {
       load: () => {
         reads++;
@@ -3052,7 +3214,7 @@ test("Composer protects modified arrows, IME, scope changes and pending history 
 test("Composer reports failed history reads and permits an explicit retry", async () => {
   let reads = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: {
       load: async () => {
         if (++reads === 1) throw new Error("read failed");
@@ -3065,6 +3227,30 @@ test("Composer reports failed history reads and permits an explicit retry", asyn
   assert.equal(composer.textarea.value, "");
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
   await waitFor(() => assert.equal(composer.textarea.value, "recovered"));
+});
+
+test("model picker separates add and management without selecting a model or submitting the draft", async () => {
+  const calls = [];
+  const composer = renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [{ selectionId: "alpha", displayName: "Alpha" }],
+    modelMenuActions: {
+      add: () => calls.push("add"),
+      manage: () => calls.push("manage"),
+    },
+    onSelectModel: () => calls.push("select"),
+  });
+  const user = userEvent.setup({ document });
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  for (const name of ["Configure custom models", "Manage"]) {
+    await user.click(trigger);
+    await user.click(await screen.findByRole("button", { name, exact: true }));
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  }
+  assert.deepEqual(calls, ["add", "manage"]);
+  assert.equal(composer.submissions(), 0);
 });
 
 test("Task model trigger keeps the model name when the selection leaves the catalog", () => {
@@ -3096,12 +3282,16 @@ test("Task model trigger keeps the model name when the selection leaves the cata
 test("the narrow model menu offers the selected model's efforts inside details", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const chosen = [];
+  const model = {
+    selectionId: "kimi",
+    displayName: "kimi-k3.1-pro",
+    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+  };
   const menu = {
     modelEditable: true,
-    modelLabel: "kimi-k3.1-pro",
-    selectedModelId: "kimi",
-    modelOptions: [{ selectionId: "kimi", displayName: "kimi-k3.1-pro" }],
-    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    modelLabel: model.displayName,
+    selectedModelId: model.selectionId,
+    modelOptions: [model],
     onSelectReasoningEffort: (effort) => chosen.push(effort),
   };
   const openDetails = async () => {
@@ -3123,8 +3313,12 @@ test("the narrow model menu offers the selected model's efforts inside details",
     within(details)
       .getAllByRole("heading", { level: 4 })
       .map((h) => h.textContent),
-    ["Capabilities", "Reasoning effort"],
+    ["Reasoning effort"],
   );
+  const inputs = within(details).getByRole("group", { name: "Input types" });
+  assert.equal(inputs.textContent, "Not provided");
+  assert.equal(inputs.querySelector("[data-input]"), null);
+  assert.equal(inputs.nextElementSibling, group.parentElement);
   const radios = within(group).getAllByRole("radio");
   // Only the declared efforts, in order: no Default and no reasoning off.
   assert.deepEqual(
@@ -3139,15 +3333,6 @@ test("the narrow model menu offers the selected model's efforts inside details",
   assert.deepEqual(chosen, ["low"]);
   cleanup();
 
-  // Nothing preselected without a remembered effort or a default.
-  renderComposer({
-    ...menu,
-    reasoningEffort: { efforts: ["low", "high"], selected: null },
-  });
-  for (const radio of within(await openDetails()).getAllByRole("radio"))
-    assert.equal(radio.getAttribute("aria-checked"), "false");
-  cleanup();
-
   // Busy while the choice is being saved.
   renderComposer({ ...menu, reasoningEffortPending: true });
   for (const radio of within(await openDetails()).getAllByRole("radio"))
@@ -3155,16 +3340,36 @@ test("the narrow model menu offers the selected model's efforts inside details",
   cleanup();
 
   // A model with no choice offers none.
-  renderComposer({ ...menu, reasoningEffort: null });
+  renderComposer({
+    ...menu,
+    modelOptions: [{ ...model, reasoningEffort: null }],
+  });
   assert.equal(within(await openDetails()).queryByRole("radiogroup"), null);
 });
 
-test("the wide model menu shows effort only in the selected model's details", async (ctx) => {
-  const originalMatchMedia = dom.window.matchMedia;
-  ctx.mock.method(dom.window, "matchMedia", (query) => ({
-    ...originalMatchMedia(query),
-    matches: query === "(min-width: 1101px)",
-  }));
+test("the wide model menu previews each model's efforts and only edits the selected model", async (ctx) => {
+  // Move the same menu without remounting it. A right-side gap of exactly
+  // 260 px + 4 px + 12 px must fit even on a sub-1100 px window.
+  let left = 364;
+  let width = 960;
+  Object.defineProperty(document.documentElement, "clientWidth", {
+    configurable: true,
+    get: () => width,
+  });
+  ctx.after(() => {
+    delete document.documentElement.clientWidth;
+  });
+  const originalRect =
+    dom.window.HTMLDivElement.prototype.getBoundingClientRect;
+  ctx.mock.method(
+    dom.window.HTMLDivElement.prototype,
+    "getBoundingClientRect",
+    function () {
+      if (!this.classList.contains("model-picker-positioner"))
+        return originalRect.call(this);
+      return new dom.window.DOMRect(left, 100, 320, 240);
+    },
+  );
   const chosen = [];
   const user = userEvent.setup({ document });
   const metadata = emptyModelMetadata();
@@ -3174,10 +3379,19 @@ test("the wide model menu shows effort only in the selected model's details", as
     modelLabel: "Alpha",
     selectedModelId: "alpha",
     modelOptions: [
-      { selectionId: "alpha", displayName: "Alpha" },
-      { selectionId: "beta", displayName: "Beta", metadata },
+      {
+        selectionId: "alpha",
+        displayName: "Alpha",
+        reasoningEffort: { efforts: ["low", "high"], selected: "high" },
+      },
+      {
+        selectionId: "beta",
+        displayName: "Beta",
+        metadata,
+        reasoningEffort: { efforts: ["medium", "max"], selected: "max" },
+      },
+      { selectionId: "gamma", displayName: "Gamma", reasoningEffort: null },
     ],
-    reasoningEffort: { efforts: ["low", "high"], selected: "high" },
     onSelectReasoningEffort: (effort) => chosen.push(effort),
   });
   await user.click(screen.getByRole("combobox", { name: "Model" }));
@@ -3185,21 +3399,192 @@ test("the wide model menu shows effort only in the selected model's details", as
     name: "Model details",
   });
   assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
-  assert.ok(
-    within(details).getByRole("radiogroup", { name: "Reasoning effort" }),
+  assert.equal(
+    within(details).getByRole("radio", { name: "High", checked: true })
+      .disabled,
+    false,
   );
+
+  const popup = details.closest(".model-picker-popup");
+  assert.equal(
+    details.querySelector(".model-picker-detail-title button"),
+    null,
+  );
+  assert.equal(
+    popup.style.getPropertyValue("--model-picker-detail-gap"),
+    "4px",
+  );
+  assert.equal(popup.dataset.detailPlacement, "right");
+  left++;
+  // A sidebar can reposition the catalog without a viewport resize.
+  popup.closest(".model-picker-positioner").style.left = left + "px";
+  await waitFor(() => assert.equal(popup.dataset.detailPlacement, "left"));
 
   const beta = screen.getByRole("option", { name: "Beta" });
   await user.hover(beta);
   assert.ok(within(details).getByRole("heading", { name: "Beta" }));
-  assert.ok(within(details).getByText("PDF"));
-  assert.equal(screen.queryByRole("radiogroup"), null);
+  assert.equal(within(details).getByText("PDF").dataset.input, "pdf");
   assert.equal(beta.getAttribute("aria-selected"), "false");
+  const group = within(details).getByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  assert.equal(group.getAttribute("aria-readonly"), "true");
+  const radios = within(group).getAllByRole("radio");
+  assert.deepEqual(
+    radios.map((radio) => radio.textContent),
+    ["Medium", "Max"],
+  );
+  assert.ok(within(group).getByRole("radio", { name: "Max", checked: true }));
+  for (const radio of radios) {
+    assert.equal(radio.disabled, true);
+    fireEvent.click(radio);
+  }
+  assert.deepEqual(chosen, []);
 
-  await user.unhover(beta);
+  const gamma = screen.getByRole("option", { name: "Gamma" });
+  await user.hover(gamma);
+  assert.ok(within(details).getByRole("heading", { name: "Gamma" }));
+  assert.equal(within(details).queryByRole("radiogroup"), null);
+
+  await user.unhover(gamma);
   assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
   await user.click(within(details).getByRole("radio", { name: "Low" }));
   assert.deepEqual(chosen, ["low"]);
+  await user.hover(beta);
+  // With 275 px on either side, the details must move inside the menu.
+  left = 275;
+  width = 870;
+  fireEvent(window, new window.Event("resize"));
+  await waitFor(() => assert.equal(popup.dataset.detailPlacement, "inline"));
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  assert.ok(
+    await screen.findByRole("complementary", { name: "Model details" }),
+  );
+});
+
+test("a model above the account's VIP level can be read about but not chosen", async (ctx) => {
+  Object.defineProperty(document.documentElement, "clientWidth", {
+    configurable: true,
+    get: () => 960,
+  });
+  ctx.after(() => {
+    delete document.documentElement.clientWidth;
+  });
+  const originalRect =
+    dom.window.HTMLDivElement.prototype.getBoundingClientRect;
+  ctx.mock.method(
+    dom.window.HTMLDivElement.prototype,
+    "getBoundingClientRect",
+    function () {
+      return this.classList.contains("model-picker-positioner")
+        ? new dom.window.DOMRect(356, 100, 320, 240)
+        : originalRect.call(this);
+    },
+  );
+  const user = userEvent.setup({ document });
+  const chosen = [];
+  const opened = [];
+  const menu = {
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha", vipLock: null },
+      { selectionId: "beta", displayName: "Beta", vipLock: { minLevel: 3 } },
+      { selectionId: "gamma", displayName: "Gamma" },
+      {
+        selectionId: "delta",
+        displayName: "Delta",
+        vipLock: { minLevel: null },
+      },
+    ],
+    onSelectModel: (id) => chosen.push(id),
+    membership: { disabled: false, open: () => opened.push(true) },
+  };
+  renderComposer(menu);
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  const details = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  const heading = () =>
+    within(details).getByRole("heading", { level: 3 }).textContent;
+  // Every model keeps its place, and only the locked ones say why.
+  assert.deepEqual(
+    screen
+      .getAllByRole("option")
+      .map((option) => [
+        option.getAttribute("aria-label"),
+        option.getAttribute("aria-disabled"),
+      ]),
+    [
+      ["Alpha", null],
+      ["Beta · VIP3 or higher", "true"],
+      ["Gamma", null],
+      ["Delta · Needs a higher level", "true"],
+    ],
+  );
+  assert.ok(details.querySelector(".model-picker-lock") === null);
+  // The keyboard reaches it, and Enter leaves the choice as it was.
+  await user.keyboard("{ArrowDown}");
+  assert.equal(heading(), "Beta");
+  await user.keyboard("{Enter}");
+  const beta = screen.getByRole("option", { name: /Beta/ });
+  await user.hover(beta);
+  await user.click(beta);
+  assert.deepEqual(chosen, []);
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  assert.ok(within(details).getByText("VIP3 or higher"));
+  // Its details stay while the pointer is on them, so their button works.
+  // userEvent names no element the pointer goes to, so it moves by hand.
+  const move = (from, to) =>
+    fireEvent(
+      from,
+      new dom.window.MouseEvent("pointerout", {
+        bubbles: true,
+        relatedTarget: to,
+      }),
+    );
+  move(beta, details);
+  assert.equal(heading(), "Beta");
+  move(details, document.body);
+  assert.equal(heading(), "Alpha");
+  await user.hover(screen.getByRole("option", { name: "Gamma" }));
+  await user.hover(beta);
+  move(beta, details);
+  fireEvent.click(
+    within(details).getByRole("button", { name: "View membership benefits" }),
+  );
+  assert.deepEqual(opened, [true]);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+
+  await user.click(trigger);
+  await user.hover(await screen.findByRole("option", { name: /Delta/ }));
+  assert.ok(
+    within(
+      screen.getByRole("complementary", { name: "Model details" }),
+    ).getByText("Needs a higher level"),
+  );
+  // An unlocked model is chosen as ever.
+  await user.click(screen.getByRole("option", { name: "Gamma" }));
+  assert.deepEqual(chosen, ["gamma"]);
+  cleanup();
+
+  renderComposer({
+    ...menu,
+    membership: { ...menu.membership, disabled: true },
+  });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.hover(await screen.findByRole("option", { name: /Beta/ }));
+  assert.equal(
+    (await screen.findByRole("button", { name: "View membership benefits" }))
+      .disabled,
+    true,
+  );
 });
 
 test("detached Conversation uses the ordinary send action", async () => {
@@ -3264,7 +3649,7 @@ test("Composer Enter handling does not submit an active IME composition", () => 
 
 test("Enter keeps the running task's empty draft and Shift+Enter inserts a newline", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     canSubmit: false,
   });
@@ -3298,6 +3683,7 @@ function renderSkillComposer(overrides = {}) {
       catalogRevision: "4",
       selectionRevision: "1",
       argumentValues: ["就是这个情况"],
+      quotes: [],
     },
     skillCatalog: {
       availability: "ready",
@@ -3347,12 +3733,35 @@ for (const kind of ["text", "skill"]) {
     assert.equal(composer.submissions(), 1);
   });
 
-  test(`Composer ${kind} submits only bare or platform-primary Enter`, () => {
+  test(`Composer ${kind} submits only bare Enter, Ctrl+Enter, or macOS Cmd+Enter`, () => {
     const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
     try {
-      for (const [platform, primary, other] of [
-        ["MacIntel", "metaKey", "ctrlKey"],
-        ["Win32", "ctrlKey", "metaKey"],
+      for (const { platform, accepted, rejected } of [
+        {
+          platform: "MacIntel",
+          accepted: [{ metaKey: true }, { ctrlKey: true }],
+          rejected: [
+            { shiftKey: true },
+            { altKey: true },
+            { metaKey: true, shiftKey: true },
+            { metaKey: true, altKey: true },
+            { ctrlKey: true, shiftKey: true },
+            { ctrlKey: true, altKey: true },
+            { metaKey: true, ctrlKey: true },
+          ],
+        },
+        {
+          platform: "Win32",
+          accepted: [{ ctrlKey: true }],
+          rejected: [
+            { shiftKey: true },
+            { altKey: true },
+            { metaKey: true },
+            { ctrlKey: true, shiftKey: true },
+            { ctrlKey: true, altKey: true },
+            { metaKey: true, ctrlKey: true },
+          ],
+        },
       ]) {
         Object.defineProperty(navigator, "platform", {
           configurable: true,
@@ -3361,19 +3770,13 @@ for (const kind of ["text", "skill"]) {
         const composer =
           kind === "skill" ? renderSkillComposer() : renderComposer();
         const input = composer.input ?? composer.textarea;
-        for (const keys of [
-          { shiftKey: true },
-          { altKey: true },
-          { [other]: true },
-          { [primary]: true, shiftKey: true },
-          { [primary]: true, altKey: true },
-          { metaKey: true, ctrlKey: true },
-        ])
+        for (const keys of rejected)
           fireEvent.keyDown(input, { key: "Enter", ...keys });
         assert.equal(composer.submissions(), 0);
-        fireEvent.keyDown(input, { key: "Enter", [primary]: true });
+        for (const keys of accepted)
+          fireEvent.keyDown(input, { key: "Enter", ...keys });
         fireEvent.keyDown(input, { key: "Enter" });
-        assert.equal(composer.submissions(), 2);
+        assert.equal(composer.submissions(), accepted.length + 1);
         cleanup();
 
         const disabled =
@@ -3381,7 +3784,7 @@ for (const kind of ["text", "skill"]) {
             ? renderSkillComposer({ canSubmit: false })
             : renderComposer({ canSubmit: false });
         const original = disabled.textarea.value;
-        for (const keys of [{}, { [primary]: true }]) {
+        for (const keys of [{}, ...accepted]) {
           assert.equal(
             fireEvent.keyDown(disabled.textarea, { key: "Enter", ...keys }),
             false,
@@ -3398,9 +3801,240 @@ for (const kind of ["text", "skill"]) {
   });
 }
 
+test("a draft that only quotes is unsent content: it cannot be sent, inserts nothing from the queue and offers no command", () => {
+  let inserts = 0;
+  const composer = renderComposer({
+    draft: {
+      kind: "text",
+      quotes: [{ source: "assistant", text: "a" }],
+      text: "",
+    },
+    canSubmit: false,
+    onInsertQueued: () => inserts++,
+    slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
+  });
+  fireEvent.keyDown(composer.textarea, { key: "Enter", ctrlKey: true });
+  assert.equal(inserts, 0);
+  assert.equal(composer.submissions(), 0);
+  // A command would act on the Task and leave the quote behind.
+  fireEvent.change(composer.textarea, { target: { value: "/new" } });
+  assert.equal(composer.currentDraft().text, "/new");
+  assert.equal(composer.currentDraft().quotes.length, 1);
+  assert.equal(screen.queryAllByRole("option").length, 0);
+});
+
+test("each quote in the draft has a card, and removing one keeps the rest and the words", () => {
+  const composer = renderComposer({
+    draft: {
+      kind: "text",
+      quotes: [
+        { source: "assistant", text: "one" },
+        { source: "user", text: "two" },
+      ],
+      text: "why?",
+    },
+  });
+  const cards = () =>
+    within(screen.getByRole("list", { name: "Quoted text" }))
+      .getAllByRole("listitem")
+      .map((card) => card.querySelector(".quote-card-text").textContent);
+  assert.deepEqual(cards(), ["one", "two"]);
+  fireEvent.click(screen.getAllByRole("button", { name: "Remove quote" })[0]);
+  assert.deepEqual(cards(), ["two"]);
+  assert.deepEqual(composer.currentDraft(), {
+    kind: "text",
+    quotes: [{ source: "user", text: "two" }],
+    text: "why?",
+  });
+  assert.ok(document.activeElement === composer.textarea);
+});
+
+test("the input says why quotes were not added, and announces the ones that were", () => {
+  renderComposer({ quoteNotice: { kind: "too_many", serial: 1 } });
+  assert.equal(
+    screen.getByRole("alert").textContent,
+    "A message can hold up to 8 quotes, so none was added.",
+  );
+  cleanup();
+  renderComposer({ quoteNotice: { kind: "added", serial: 2 } });
+  assert.equal(screen.queryAllByRole("alert").length, 0);
+  assert.ok(
+    [...document.querySelectorAll('[aria-live="polite"]')].some(
+      (region) => region.textContent === "Quote added",
+    ),
+  );
+});
+
+test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly once and honors IME, repeat, popup, queue-action, draft, and disabled gates", () => {
+  const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
+  try {
+    for (const [platform, keyMods] of [
+      ["Win32", { ctrlKey: true }],
+      ["MacIntel", { ctrlKey: true }],
+      ["MacIntel", { metaKey: true }],
+    ]) {
+      Object.defineProperty(navigator, "platform", {
+        configurable: true,
+        value: platform,
+      });
+      let insertCount = 0;
+      const composer = renderComposer({
+        draft: { kind: "text", quotes: [], text: "" },
+        stopAction: "run",
+        stopDisabled: false,
+        queue: createElement(
+          "ol",
+          { className: "composer-queue" },
+          createElement(
+            "li",
+            { className: "composer-queue-item" },
+            createElement("p", { className: "composer-queue-text" }, "queued"),
+            createElement(
+              "div",
+              { className: "composer-queue-actions" },
+              createElement(
+                "button",
+                { type: "button", "aria-label": "Row delete" },
+                "Delete",
+              ),
+            ),
+          ),
+        ),
+        contextHeader: createElement(
+          "div",
+          null,
+          createElement(
+            "div",
+            { role: "dialog" },
+            createElement("button", { type: "button" }, "Dialog btn"),
+          ),
+          createElement(
+            "div",
+            { role: "menu" },
+            createElement("button", { type: "button" }, "Menu btn"),
+          ),
+          createElement(
+            "div",
+            { role: "listbox" },
+            createElement("button", { type: "button" }, "List btn"),
+          ),
+        ),
+        onInsertQueued() {
+          insertCount += 1;
+        },
+      });
+
+      // Textarea: fires exactly once (does not double-fire when bubbling to footer).
+      assert.equal(
+        fireEvent.keyDown(composer.textarea, { key: "Enter", ...keyMods }),
+        false,
+      );
+      assert.equal(insertCount, 1);
+      assert.equal(composer.submissions(), 0);
+
+      // Repeat events in textarea and on footer do not trigger again.
+      assert.equal(
+        fireEvent.keyDown(composer.textarea, {
+          key: "Enter",
+          repeat: true,
+          ...keyMods,
+        }),
+        false,
+      );
+      const stopButton = screen.getByRole("button", { name: "Stop task" });
+      assert.equal(
+        fireEvent.keyDown(stopButton, {
+          key: "Enter",
+          repeat: true,
+          ...keyMods,
+        }),
+        false,
+      );
+      assert.equal(insertCount, 1);
+
+      // Non-textarea footer control (outside popups & queue row action buttons) fires once.
+      assert.equal(
+        fireEvent.keyDown(stopButton, { key: "Enter", ...keyMods }),
+        false,
+      );
+      assert.equal(insertCount, 2);
+
+      // Focused queue row action button does NOT steal Ctrl+Enter for row 1.
+      const rowDelete = screen.getByRole("button", { name: "Row delete" });
+      assert.equal(
+        fireEvent.keyDown(rowDelete, { key: "Enter", ...keyMods }),
+        true,
+      );
+      assert.equal(insertCount, 2);
+
+      // Open dialog / menu / listbox inside footer do NOT fire onInsertQueued.
+      for (const label of ["Dialog btn", "Menu btn", "List btn"]) {
+        assert.equal(
+          fireEvent.keyDown(screen.getByRole("button", { name: label }), {
+            key: "Enter",
+            ...keyMods,
+          }),
+          true,
+        );
+      }
+      assert.equal(insertCount, 2);
+
+      // IME composition (compositionStart, isComposing, keyCode 229) blocks insertion.
+      fireEvent.compositionStart(composer.textarea);
+      fireEvent.keyDown(composer.textarea, { key: "Enter", ...keyMods });
+      fireEvent.compositionEnd(composer.textarea, { data: "" });
+      fireEvent.keyDown(composer.textarea, {
+        key: "Enter",
+        isComposing: true,
+        ...keyMods,
+      });
+      fireEvent.keyDown(composer.textarea, {
+        key: "Enter",
+        keyCode: 229,
+        ...keyMods,
+      });
+      assert.equal(insertCount, 2);
+
+      // Slash menu open: neither inserts queued message nor submits.
+      fireEvent.change(composer.textarea, { target: { value: "/new" } });
+      fireEvent.keyDown(composer.textarea, { key: "Enter", ...keyMods });
+      assert.equal(insertCount, 2);
+      assert.equal(composer.submissions(), 0);
+      cleanup();
+
+      // composeDisabled and actionDisabled gate out onInsertQueued.
+      for (const disabledProps of [
+        { composeDisabled: true },
+        { actionDisabled: true },
+      ]) {
+        let disabledInserts = 0;
+        const gated = renderComposer({
+          draft: { kind: "text", quotes: [], text: "" },
+          stopAction: "run",
+          stopDisabled: false,
+          ...disabledProps,
+          onInsertQueued() {
+            disabledInserts += 1;
+          },
+        });
+        fireEvent.keyDown(gated.textarea, { key: "Enter", ...keyMods });
+        fireEvent.keyDown(screen.getByRole("button", { name: "Stop task" }), {
+          key: "Enter",
+          ...keyMods,
+        });
+        assert.equal(disabledInserts, 0);
+        cleanup();
+      }
+    }
+  } finally {
+    if (saved) Object.defineProperty(navigator, "platform", saved);
+    else delete navigator.platform;
+  }
+});
+
 test("Slash preserves multiline editing, modified arrows and reverse focus navigation", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     onSlashCommand: () => assert.fail("editing must not select a command"),
   });
@@ -3435,7 +4069,7 @@ test("Slash Tab leaves an unknown or disabled candidate instead of trapping focu
     [{ name: "new", enabled: false, disabledReason: "already_new_task" }],
   ]) {
     const composer = renderComposer({
-      draft: { kind: "text", text: "/" },
+      draft: { kind: "text", quotes: [], text: "/" },
       slashCommands,
     });
     const after = document.createElement("button");
@@ -3461,7 +4095,7 @@ test("Slash Tab leaves an unknown or disabled candidate instead of trapping focu
 
 test("Slash Tab releases focus when its highlighted command becomes disabled", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     onSlashCommand: () => assert.fail("disabled command must not run"),
   });
@@ -3493,7 +4127,7 @@ test("Slash Tab releases focus when its highlighted command becomes disabled", a
 test("Slash ignores the confirming IME key after compositionend", () => {
   const chosen = [];
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     onSlashCommand: (name) => chosen.push(name),
   });
@@ -3519,7 +4153,11 @@ for (const kind of ["empty", "text", "skill"]) {
         ? renderSkillComposer(overrides)
         : renderComposer({
             ...overrides,
-            draft: { kind: "text", text: kind === "empty" ? "" : "keep draft" },
+            draft: {
+              kind: "text",
+              quotes: [],
+              text: kind === "empty" ? "" : "keep draft",
+            },
           });
     const input = composer.input ?? composer.textarea;
     const original = input.value;
@@ -3556,7 +4194,7 @@ test("Composer Escape cannot arm without stop eligibility or from an auto-repeat
     ["run", true],
   ]) {
     const composer = renderComposer({
-      draft: { kind: "text", text: "" },
+      draft: { kind: "text", quotes: [], text: "" },
       stopAction: action,
       stopDisabled: disabled,
       onStop: () => assert.fail("unavailable stop must not run"),
@@ -3571,7 +4209,7 @@ test("Composer Escape cannot arm without stop eligibility or from an auto-repeat
   }
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
   });
@@ -3587,7 +4225,7 @@ test("Composer Escape uses its deadline even before the timeout callback can run
   ctx.mock.method(performance, "now", () => now);
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
   });
@@ -3604,7 +4242,7 @@ test("Composer Escape uses its deadline even before the timeout callback can run
 test("Composer restores the Stop icon when confirmation times out", (ctx) => {
   ctx.mock.timers.enable({ apis: ["setTimeout"] });
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
   });
   composer.textarea.focus();
@@ -3658,7 +4296,7 @@ test("Composer Escape confirmation resets on edits, other actions, scope and sto
 test("Composer Escape retains confirmation across internal focus and clears it on leaving", () => {
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
   });
@@ -3687,7 +4325,7 @@ test("Composer leaves IME Escape and modified Escape alone and gives Slash first
   const composer = renderComposer({
     stopAction: "run",
     onStop: () => stops++,
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
   });
   for (const props of [
@@ -3713,7 +4351,7 @@ test("Composer leaves IME Escape and modified Escape alone and gives Slash first
 test("Composer menu Escape closes only the menu before stopping can be armed", async () => {
   let stops = 0;
   renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
     modelEditable: true,
@@ -3723,7 +4361,7 @@ test("Composer menu Escape closes only the menu before stopping can be armed", a
       { selectionId: "alpha", displayName: "Alpha" },
       { selectionId: "beta", displayName: "Beta" },
     ],
-    shell: composerShell({ attentionNotice: null }),
+    shell: composerShell(),
   });
   const user = userEvent.setup({ document });
   const trigger = screen.getByRole("combobox", { name: "Model" });
@@ -3740,34 +4378,22 @@ test("Composer menu Escape closes only the menu before stopping can be armed", a
   assert.equal(stops, 1);
 });
 
-for (const action of ["submit", "feedback"]) {
-  test(`changing draft kind in the same editor keeps IME protected before ${action}`, () => {
-    const composer = renderSkillComposer({ shell: composerShell() });
-    const details = document.querySelector(".commandbar-alert");
-    if (action === "feedback")
-      fireEvent.click(details.querySelector("summary"));
-    composer.input.focus();
-    fireEvent.compositionStart(composer.input);
-    act(() => composer.setDraft({ kind: "text", text: "next draft" }));
-    const input = screen.getByRole("combobox", { name: "" });
-    assert.equal(composer.input, input);
-    assert.equal(document.activeElement, input);
-    if (action === "submit") {
-      fireEvent.keyDown(input, { key: "Enter" });
-      assert.equal(composer.submissions(), 0);
-      fireEvent.compositionEnd(input);
-      fireEvent.keyDown(input, { key: "Enter" });
-      assert.equal(composer.submissions(), 1);
-    } else {
-      fireEvent.keyDown(input, { key: "Escape", isComposing: true });
-      assert.equal(details.open, true);
-      fireEvent.compositionEnd(input);
-      fireEvent.keyDown(input, { key: "Escape" });
-      assert.equal(details.open, false);
-      assert.equal(composer.submissions(), 0);
-    }
-  });
-}
+test("changing draft kind in the same editor keeps IME protected before submit", () => {
+  const composer = renderSkillComposer({ shell: composerShell() });
+  composer.input.focus();
+  fireEvent.compositionStart(composer.input);
+  act(() =>
+    composer.setDraft({ kind: "text", quotes: [], text: "next draft" }),
+  );
+  const input = screen.getByRole("combobox", { name: "" });
+  assert.equal(composer.input, input);
+  assert.equal(document.activeElement, input);
+  fireEvent.keyDown(input, { key: "Enter" });
+  assert.equal(composer.submissions(), 0);
+  fireEvent.compositionEnd(input);
+  fireEvent.keyDown(input, { key: "Enter" });
+  assert.equal(composer.submissions(), 1);
+});
 
 test("Composer buttons retain native Enter activation without a duplicate submit", async () => {
   const composer = renderComposer();
@@ -3781,8 +4407,6 @@ function composerShell(overrides = {}) {
   return {
     taskTitle: "Keyboard test",
     contextVisible: true,
-    attentionNotice: "Earlier stop failed",
-    attentionContent: createElement("button", null, "Retry stop"),
     onSearch() {},
     left: null,
     rightPanel: createElement("div", null, "Task details"),
@@ -3794,88 +4418,46 @@ function composerShell(overrides = {}) {
   };
 }
 
-test("Shell closes feedback before Composer can arm Escape and preserves right-panel handling", () => {
+test("Shell preserves IME Escape and native confirmation", () => {
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
     stopAction: "run",
     onStop: () => stops++,
     shell: composerShell(),
   });
-  const details = document.querySelector(".commandbar-alert");
-  const summary = details.querySelector("summary");
-  fireEvent.click(summary);
-  assert.equal(details.open, true);
   composer.textarea.focus();
-  let preventedAtEditor = false;
-  composer.textarea.addEventListener(
-    "keydown",
-    (event) => {
-      preventedAtEditor = event.defaultPrevented;
-    },
-    { once: true },
-  );
-  fireEvent.keyDown(composer.textarea, { key: "Escape" });
-  assert.equal(preventedAtEditor, true);
-  assert.equal(details.open, false);
-  assert.equal(document.activeElement, summary);
-  assert.ok(screen.getByRole("button", { name: "Stop task" }));
-  composer.textarea.focus();
-  fireEvent.keyDown(composer.textarea, { key: "Escape" });
-  assert.equal(stops, 0);
-  assert.ok(screen.getByRole("button", { name: "Press Esc again to stop" }));
-  fireEvent.keyDown(composer.textarea, { key: "Escape" });
-  assert.equal(stops, 1);
-});
-
-for (const feedbackOpen of [false, true]) {
-  test(`Shell preserves IME Escape and native confirmation with feedback ${feedbackOpen ? "open" : "closed"}`, () => {
-    let stops = 0;
-    const composer = renderComposer({
-      stopAction: "run",
-      onStop: () => stops++,
-      shell: composerShell(),
-    });
-    const details = document.querySelector(".commandbar-alert");
-    if (feedbackOpen) fireEvent.click(details.querySelector("summary"));
-    composer.textarea.focus();
-    const original = composer.textarea.value;
-    for (const marker of [{ isComposing: true }, { keyCode: 229 }]) {
-      for (const key of ["Escape", "Enter"]) {
-        assert.equal(
-          fireEvent.keyDown(composer.textarea, { key, ...marker }),
-          true,
-        );
-        assert.equal(details.open, feedbackOpen);
-        assert.equal(document.activeElement, composer.textarea);
-      }
-    }
-    fireEvent.compositionStart(composer.textarea);
+  const original = composer.textarea.value;
+  for (const marker of [{ isComposing: true }, { keyCode: 229 }]) {
     for (const key of ["Escape", "Enter"]) {
       assert.equal(
-        fireEvent.keyDown(composer.textarea, { key, isComposing: false }),
+        fireEvent.keyDown(composer.textarea, { key, ...marker }),
         true,
       );
-      assert.equal(details.open, feedbackOpen);
+      assert.ok(document.activeElement === composer.textarea);
     }
-    fireEvent.compositionEnd(composer.textarea);
-    assert.equal(composer.textarea.value, original);
-    assert.equal(composer.submissions(), 0);
-    assert.equal(stops, 0);
-  });
-}
+  }
+  fireEvent.compositionStart(composer.textarea);
+  for (const key of ["Escape", "Enter"])
+    assert.equal(
+      fireEvent.keyDown(composer.textarea, { key, isComposing: false }),
+      true,
+    );
+  fireEvent.compositionEnd(composer.textarea);
+  assert.equal(composer.textarea.value, original);
+  assert.equal(composer.submissions(), 0);
+  assert.equal(stops, 0);
+});
 
 test("Shell composition latch ends with focus leaving the composing field", () => {
   let closed = 0;
   const composer = renderComposer({
     shell: composerShell({
-      attentionNotice: null,
       onDismissRightPanel: () => closed++,
     }),
   });
   composer.textarea.focus();
   fireEvent.compositionStart(composer.textarea);
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   act(() => toggle.focus());
   fireEvent.keyDown(toggle, { key: "Escape" });
   assert.equal(closed, 1);
@@ -3912,7 +4494,7 @@ test("Slash menu is an IME-safe combobox and consumes Command Enter locally", ()
   const commands = [{ name: "new", enabled: true, disabledReason: null }];
   const chosen = [];
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: commands,
     canSubmit: true,
     onSlashCommand: (command) => chosen.push(command),
@@ -3945,7 +4527,7 @@ for (const [scenario, from, action, to, before, after] of [
 ]) {
   test(`Slash menu ${scenario}`, (t) => {
     const { textarea } = renderSkillComposer({
-      draft: { kind: "text", text: "/" },
+      draft: { kind: "text", quotes: [], text: "/" },
       slashCommands: [
         { name: "new", enabled: true, disabledReason: null },
         { name: "compact", enabled: true, disabledReason: null },
@@ -4006,7 +4588,7 @@ for (const [scenario, from, action, to, before, after] of [
 
 test("Slash menu keeps keyboard selection under a stationary pointer until it moves", (t) => {
   const { textarea } = renderSkillComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [
       { name: "new", enabled: true, disabledReason: null },
       { name: "compact", enabled: true, disabledReason: null },
@@ -4051,7 +4633,7 @@ test("Slash menu keeps keyboard selection under a stationary pointer until it mo
 
 test("Slash dismisses on pointer down in the Composer gutter and preserves the draft", () => {
   const { textarea, submissions } = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
   });
   const menu = screen.getByRole("listbox");
@@ -4072,7 +4654,7 @@ test("Slash dismisses on pointer down in the Composer gutter and preserves the d
 
 test("Slash menu translates command-specific disabled reasons without repeating its group label", () => {
   renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [
       {
         name: "new",
@@ -4096,16 +4678,16 @@ test("Slash menu translates command-specific disabled reasons without repeating 
 test("opening the chooser queries once per opening rather than per edit or render", () => {
   let refreshes = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     onRefreshSkillCatalog() {
       refreshes += 1;
     },
   });
   assert.equal(refreshes, 1);
-  act(() => composer.setDraft({ kind: "text", text: "/review" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "/review" }));
   assert.equal(refreshes, 1);
-  act(() => composer.setDraft({ kind: "text", text: "ordinary" }));
-  act(() => composer.setDraft({ kind: "text", text: "/" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "ordinary" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "/" }));
   assert.equal(refreshes, 2);
 });
 
@@ -4114,6 +4696,7 @@ test("a changed Skill requires review and keeps the message editable", async () 
   const { textarea } = renderComposer({
     draft: {
       kind: "skill",
+      quotes: [],
       skillId: "old",
       skillPolicyKey: "review",
       invocationName: "review",
@@ -4157,12 +4740,12 @@ test("a changed Skill requires review and keeps the message editable", async () 
   await user.click(
     screen.getByRole("button", { name: "Remove selected Skill" }),
   );
-  assert.deepEqual(latest, { kind: "text", text: "keep this" });
+  assert.deepEqual(latest, { kind: "text", quotes: [], text: "keep this" });
 });
 
 test("Slash selection and Backspace use the same editor and preserve the message", () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/review keep this" },
+    draft: { kind: "text", quotes: [], text: "/review keep this" },
     skillCatalog: {
       availability: "ready",
       redacted: false,
@@ -4212,13 +4795,14 @@ test("Slash selection and Backspace use the same editor and preserve the message
   assert.equal(textarea.value, "keep this");
   assert.deepEqual(composer.currentDraft(), {
     kind: "text",
+    quotes: [],
     text: "keep this",
   });
 });
 
 test("a Skill that cannot accept a message keeps the same editor and explains the conflict", () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/review" },
+    draft: { kind: "text", quotes: [], text: "/review" },
     skillCatalog: {
       availability: "ready",
       redacted: false,
@@ -4256,7 +4840,7 @@ test("a Skill that cannot accept a message keeps the same editor and explains th
 
 test("unknown leading Slash text cannot leak through ordinary submit", () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/not-a-command" },
+    draft: { kind: "text", quotes: [], text: "/not-a-command" },
     slashCommands: [],
     canSubmit: true,
   });
@@ -4278,6 +4862,7 @@ test("a restored Skill message remains visible as ordinary text", () => {
   const { textarea } = renderComposer({
     draft: {
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -4315,6 +4900,7 @@ test("editing a legacy Skill draft combines its contents into the message", () =
   const { textarea } = renderComposer({
     draft: {
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -4351,6 +4937,7 @@ test("editing a legacy Skill draft combines its contents into the message", () =
   assert.deepEqual(changes, [
     {
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -4371,6 +4958,7 @@ test("multimodal drafts expose ordered removable chips and preserve keyboard foc
     attachmentModelWarning: "image",
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "Compare these files",
       attachments: [
         {
@@ -4410,6 +4998,7 @@ test("multimodal drafts expose ordered removable chips and preserve keyboard foc
   act(() =>
     composer.setDraft({
       kind: "multimodal",
+      quotes: [],
       text: "Compare these files",
       attachments: [
         {
@@ -4578,6 +5167,7 @@ test("removing the last attachment returns keyboard focus to the Add menu", asyn
     attachmentsEnabled: true,
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -4596,7 +5186,7 @@ test("removing the last attachment returns keyboard focus to the Add menu", asyn
 
   fireEvent.click(screen.getByRole("button", { name: "Remove diagram.png" }));
   assert.deepEqual(removed, ["a".repeat(48)]);
-  act(() => composer.setDraft({ kind: "text", text: "" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "" }));
   await new Promise((resolve) => window.requestAnimationFrame(resolve));
   assert.equal(
     document.activeElement,
@@ -4610,6 +5200,7 @@ test("Office file drafts are sendable with an explicit instruction", () => {
     canSubmit: true,
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "Use this file",
       attachments: [
         {
@@ -4632,6 +5223,7 @@ test("file size rejection displays the Host limit and preserves ready chips", ()
     attachmentError: "file_too_large",
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "keep draft",
       attachments: [
         {
@@ -4849,6 +5441,7 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
   const oldCommit = drafts.commitDraft;
   const first = {
     kind: "multimodal",
+    quotes: [],
     text: "instruction",
     attachments: [
       {
@@ -4892,6 +5485,7 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
     drafts.invalidateAttachments();
     assert.deepEqual(drafts.currentDraft("attachment-handoff-one"), {
       kind: "text",
+      quotes: [],
       text: "instruction",
       attachmentsReloadRequired: true,
     });
@@ -5070,16 +5664,6 @@ test("Models keeps user-added model management available when the official catal
   assert.deepEqual(view.selections.model, []);
 });
 
-test("Models keeps canonical storage recovery available without official model settings", () => {
-  renderModelSettings({
-    models: settingsModels({}, { persistenceHealth: "recovery_required" }),
-  });
-  assert.ok(
-    screen.getByRole("button", { name: "Recover model configuration" }),
-  );
-  assert.equal(screen.queryByText("Model One"), null);
-});
-
 test("current Run switches between Send and Stop without disrupting IME", () => {
   let stops = 0;
   const composer = renderComposer({
@@ -5134,7 +5718,7 @@ test("unavailable content keeps disabled Send until the draft is cleared", () =>
   assert.equal(stops, 1);
 });
 
-test("all interjection states render the same ordinary message with copy only", async () => {
+test("all interjection states render the same message, marked as sent during the run, with copy only", async () => {
   const { AdditionalInput } = await vite.ssrLoadModule(
     "/src/features/tasks/AdditionalInput.tsx",
   );
@@ -5192,9 +5776,11 @@ test("all interjection states render the same ordinary message with copy only", 
       );
       ordinaryMarkup ??= message.outerHTML;
       assert.equal(message.outerHTML, ordinaryMarkup);
+      // The user inserted it into a running Run: its info bar says so,
+      // and nothing about adoption.
       assert.equal(
         view.container.textContent,
-        `safe preview${translate(locale, "copy.input")}`,
+        `safe preview${translate(locale, "input.inserted")}${translate(locale, "copy.input")}`,
       );
       view.unmount();
     }
@@ -5280,6 +5866,7 @@ test("Workspace menu separates the folder picker and mutes directory status hint
       { id: "automatic", label: "Default", authorization: "available" },
       { id: "saved", label: "/repo/saved", authorization: "available" },
       { id: "leaving", label: "/repo/leaving", authorization: "removing" },
+      { id: "asked", label: "/repo/asked", authorization: "checking" },
       {
         id: "moved",
         label: "/repo/moved",
@@ -5305,13 +5892,14 @@ test("Workspace menu separates the folder picker and mutes directory status hint
   assert.deepEqual(rows, [
     { name: "/repo/saved", picker: 0, trailing: [] },
     { name: "/repo/leaving", picker: 0, trailing: ["Removing"] },
+    { name: "/repo/asked", picker: 0, trailing: ["Loading…"] },
     { name: "/repo/moved", picker: 0, trailing: ["Directory unavailable"] },
     { name: "Open local folder", picker: 1, trailing: [] },
     { name: "Default", picker: 0, trailing: [] },
   ]);
-  const footer = options[3].closest(".composer-workspace-actions");
+  const footer = options[4].closest(".composer-workspace-actions");
   assert.ok(footer);
-  assert.equal(options[4].parentElement, footer);
+  assert.equal(options[5].parentElement, footer);
   assert.equal(
     options[0].parentElement.className,
     "composer-workspace-directories",
@@ -5416,6 +6004,7 @@ test("Composer draft kind changes do not reclaim focus from another control", as
     act(() =>
       composer.setDraft({
         kind: "skill",
+        quotes: [],
         skillId: "review",
         invocationName: "review",
         displayName: "Review",
@@ -5450,6 +6039,7 @@ test("send acknowledgement preserves newer text and unsubmitted attachments", ()
   const unsent = { ...sent, token: "b".repeat(48), displayName: "unsent.txt" };
   const submitted = {
     kind: "multimodal",
+    quotes: [],
     text: "read notes",
     attachments: [sent],
   };
@@ -5464,6 +6054,7 @@ test("send acknowledgement preserves newer text and unsubmitted attachments", ()
   });
   assert.deepEqual(drafts.draft, {
     kind: "multimodal",
+    quotes: [],
     text: "new text",
     attachments: [unsent],
   });
@@ -5471,7 +6062,11 @@ test("send acknowledgement preserves newer text and unsubmitted attachments", ()
     drafts.updateDraft({ ...submitted, text: "newer text" });
     drafts.acknowledgeDraft("send-acknowledgement", submitted);
   });
-  assert.deepEqual(drafts.draft, { kind: "text", text: "newer text" });
+  assert.deepEqual(drafts.draft, {
+    kind: "text",
+    quotes: [],
+    text: "newer text",
+  });
 });
 
 test("Global search distinguishes a pending work page and exposes bounded continuation controls", () => {
@@ -5514,6 +6109,8 @@ test("Model picker details show only the name and Host-declared inputs without s
   const metadata = emptyModelMetadata();
   metadata.capabilities.imageInput = true;
   metadata.capabilities.textInput = true;
+  metadata.capabilities.audioInput = true;
+  metadata.capabilities.output.video = true;
   metadata.maxInputTokens = "128000";
   renderComposer({
     modelEditable: true,
@@ -5548,20 +6145,119 @@ test("Model picker details show only the name and Host-declared inputs without s
   const detail = await screen.findByRole("complementary", {
     name: "Model details",
   });
-  await within(detail).findByRole("heading", { name: "Beta" });
+  const name = await within(detail).findByRole("heading", { name: "Beta" });
+  const inputs = within(detail).getByRole("group", { name: "Input types" });
+  assert.ok(name.nextElementSibling === inputs);
   assert.deepEqual(
-    [...detail.querySelectorAll(".model-picker-capabilities span")].map(
-      (chip) => chip.textContent,
-    ),
-    ["Text", "Images"],
+    [...inputs.children].map((chip) => [chip.dataset.input, chip.textContent]),
+    [
+      ["text", "Text"],
+      ["image", "Images"],
+      ["audio", "Audio"],
+    ],
   );
   assert.equal(within(detail).queryByText("128,000 tokens"), null);
   // Nothing beyond the Host name and declared inputs: no tags, blurbs or metrics.
-  assert.equal(detail.textContent, "Back to modelsBetaCapabilitiesTextImages");
+  assert.equal(detail.textContent, "Back to modelsBetaTextImagesAudio");
   assert.deepEqual(choices, []);
   await user.click(screen.getByRole("button", { name: "Back to models" }));
   await user.click(screen.getByRole("option", { name: "Beta", exact: true }));
   await waitFor(() => assert.deepEqual(choices, ["beta"]));
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, trigger);
+});
+
+test("model rows show vendor icons and details show the model name without an icon", async () => {
+  const loads = ["normal", "busy", "congested", "unavailable"];
+  const options = loads.map((load, index) => ({
+    selectionId: `source-${index}`,
+    displayName: "Shared name",
+    menuLabel: `Model ${index}`,
+    vendor: index ? "kimi" : "doubao",
+    presentation: {
+      load,
+      ...(index === 0 && {
+        recommendation: "Editors’ choice",
+        description: "A supplied description",
+        multiplier: 0,
+        aaScore: 32,
+      }),
+    },
+  }));
+  options.push({
+    selectionId: "other",
+    displayName: "Shared name",
+    menuLabel: "Other",
+    group: "custom",
+  });
+  const selected = [];
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Shared name",
+    selectedModelId: "source-0",
+    modelOptions: options,
+    onSelectModel: (id) => selected.push(id),
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const rows = await screen.findAllByRole("option");
+  assert.equal(rows.length, 5);
+  assert.deepEqual(
+    rows.map((row) => row.querySelector(".model-vendor-icon").dataset.vendor),
+    ["doubao", "kimi", "kimi", "kimi", "custom"],
+  );
+  // The list marks only what is not normal.
+  assert.equal(rows[0].querySelector(".model-picker-load"), null);
+  for (const [label, row, bars] of [
+    ["Busy", 1, 2],
+    ["Congested", 2, 3],
+    ["Unavailable", 3, 0],
+  ]) {
+    const status = within(rows[row]).getByRole("img", { name: label });
+    assert.equal(
+      status.querySelectorAll('rect[fill="currentColor"]').length,
+      bars,
+    );
+    assert.equal(!!status.querySelector("circle"), bars === 0);
+  }
+  assert.equal(rows[4].textContent, "Other");
+  assert.equal(rows[4].querySelector(".model-picker-load"), null);
+  assert.equal(within(rows[0]).getByText("0.00×").title, "Usage multiplier");
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const detail = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.ok(within(detail).getByRole("heading", { name: "Model 0" }));
+  assert.equal(detail.querySelectorAll(".model-vendor-icon").length, 0);
+  for (const label of [
+    "Editors’ choice",
+    "A supplied description",
+    "Normal",
+    "32",
+    "0.00×",
+  ]) {
+    assert.ok(within(detail).getByText(label));
+  }
+  assert.equal(
+    detail.querySelector(".model-picker-load-dot")?.getAttribute("aria-hidden"),
+    "true",
+  );
+  assert.equal(detail.querySelectorAll(".model-picker-load svg").length, 0);
+  await user.click(
+    within(detail).getByRole("button", { name: "Back to models" }),
+  );
+  act(() => rows[3].focus());
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const unavailable = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.ok(within(unavailable).getByText("Unavailable"));
+  assert.equal(
+    unavailable.querySelectorAll(".model-picker-load-dot").length,
+    1,
+  );
+  assert.equal(within(unavailable).queryByText("AA score"), null);
+  assert.equal(within(unavailable).queryByText("Usage multiplier"), null);
+  assert.equal(unavailable.querySelector(".model-picker-tag"), null);
+  assert.deepEqual(selected, []);
 });

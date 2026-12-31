@@ -2,6 +2,9 @@ import type { ToolView } from "../../contracts/contracts.ts";
 import { CodeBlock } from "../../components/ai/index.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
+import { ScheduledTasksToolDetails } from "../../components/ScheduledTaskCards.tsx";
+import { MemoryToolDetails } from "../../components/MemoryToolCards.tsx";
+import { useNavigationActions } from "../../stores/react/navigation.ts";
 
 type RawFieldName = "input" | "content";
 
@@ -131,6 +134,8 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
   const presentation = tool.presentation;
   if (!presentation) return null;
   switch (presentation.kind) {
+    case "skill":
+      return <GenericToolDetails tool={tool} />;
     case "read":
       return (
         <>
@@ -250,6 +255,10 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
           )}
         </>
       );
+    case "scheduled_tasks":
+      return <ScheduledToolDetails presentation={presentation} />;
+    case "memory":
+      return <MemoryToolDetails presentation={presentation} />;
     case "write":
     case "edit":
     case "kill_shell":
@@ -258,11 +267,34 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
   }
 }
 
+function ScheduledToolDetails({
+  presentation,
+}: {
+  presentation: Parameters<typeof ScheduledTasksToolDetails>[0]["presentation"];
+}) {
+  const navigation = useNavigationActions();
+  return (
+    <ScheduledTasksToolDetails
+      presentation={presentation}
+      onOpenPage={() => navigation.openAppPage("scheduled-tasks")}
+    />
+  );
+}
+
 function GenericToolDetails({ tool }: { tool: ToolView }) {
   return <RawToolFields tool={tool} names={["input", "content"]} />;
 }
 
-export function ToolDetailView({ tool, id }: { tool: ToolView; id?: string }) {
+export function ToolDetailView({
+  tool,
+  name,
+  id,
+}: {
+  tool: ToolView;
+  /** The name the call is shown under. */
+  name: string;
+  id?: string;
+}) {
   const { t } = useI18n();
   const isBash = tool.name === "Bash";
 
@@ -271,7 +303,7 @@ export function ToolDetailView({ tool, id }: { tool: ToolView; id?: string }) {
       className="run-process-tool-detail"
       id={id}
       role="region"
-      aria-label={t("run.process.tool_detail", { name: tool.name })}
+      aria-label={t("run.process.tool_detail", { name })}
     >
       {tool.errorDetail ? (
         <ToolField

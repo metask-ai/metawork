@@ -28,6 +28,7 @@ const commandMessageIds: Record<
     label: "slash.command.compact",
     description: "slash.command.compact_help",
   },
+  goal: { label: "slash.command.goal", description: "slash.command.goal_help" },
 };
 
 const disabledReasonMessageIds: Record<SlashCommandDisabledReason, MessageId> =

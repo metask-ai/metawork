@@ -95,6 +95,53 @@ fn platformNotify(context: *anyopaque) void {
 
 pub const Outcome = control_ports.McpHostOutcome;
 
+fn retainReplacedProcessSlots(
+    allocator: std.mem.Allocator,
+    retired: *std.ArrayList(*mcp_platform.StdioObservationSlot),
+    old: mcp_platform.StdioObservations,
+    next: mcp_platform.StdioObservations,
+    sink: ?log.Sink,
+) void {
+    for (old.slots) |slot| {
+        var still_active = false;
+        for (next.slots) |candidate| if (candidate == slot) {
+            still_active = true;
+            break;
+        };
+        if (still_active) continue;
+        slot.retain();
+        retired.append(allocator, slot) catch {
+            slot.notifications.store(false, .release);
+            slot.release();
+            if (sink) |writer| writer.record(.warn, .@"mcp.process_observation_unavailable", .{ .@"error" = error.OutOfMemory, .origin = log.Origin.internal });
+        };
+    }
+}
+
+test "MCP replacement retains a close warning written between old read and new install" {
+    const Notifier = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    const server: mcp_configuration.ServerWire = .{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "modern_only", .timeout_ms = 5000, .transport = .{ .kind = "stdio", .command = "node" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} };
+    const slot = try mcp_platform.StdioObservationSlot.init(std.testing.allocator, server, 1, .{ .context = &marker, .notify_fn = Notifier.notify });
+    const slots = try std.testing.allocator.alloc(*mcp_platform.StdioObservationSlot, 1);
+    slots[0] = slot;
+    var old: mcp_platform.StdioObservations = .{ .allocator = std.testing.allocator, .slots = slots };
+    var retired: std.ArrayList(*mcp_platform.StdioObservationSlot) = .empty;
+    defer retired.deinit(std.testing.allocator);
+    slot.retain(); // The transport still owns the writer during the old read.
+    slot.record(.spawned);
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.spawned, slot.snapshot().fact);
+    slot.record(.close_timed_out); // Between old read and new collection install.
+    slot.release(); // The close finishes before the coordinator checks refs.
+    retainReplacedProcessSlots(std.testing.allocator, &retired, old, .{ .allocator = std.testing.allocator }, null);
+    old.deinit();
+    try std.testing.expectEqual(@as(usize, 1), retired.items.len);
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, retired.items[0].snapshot().fact);
+    for (retired.items) |owned| owned.release();
+}
+
 pub const AuthorizationStartOutcome = union(enum) {
     started: []const u8,
     rejected,
@@ -485,9 +532,29 @@ const ConnectionTestResult = struct {
     reason: ProbeResult = .preparation_failed,
     tool_count: u32 = 0,
     issue_count: u32 = 0,
+    /// The last fact of the STDIO process this test started, if it started
+    /// one. It belongs to this test alone: the formal Runtime's process
+    /// observations never see it.
+    process: ?mcp_configuration.ProcessFact = null,
 
-    fn outcome(self: ConnectionTestResult) mcp_types.McpConnectionTestOutcome {
+    fn outcome(self: ConnectionTestResult) enum { connected, failed } {
         return if (self.reason == .connected) .connected else .failed;
+    }
+
+    /// The result Product words. A test that reached the server reports what
+    /// the Host observed of it; one whose own machinery failed says only that
+    /// it could not run. `http_status` is the observed failing status, or 0.
+    fn product(self: ConnectionTestResult, http_status: u16) mcp_types.McpConnectionTestResult {
+        const failed: mcp_types.McpConnectionTestResult = .{ .failed = .{
+            .process = self.process,
+            .http_status = if (http_status != 0) http_status else null,
+        } };
+        return switch (self.reason) {
+            .connected => .{ .connected = .{ .tool_count = self.tool_count, .issue_count = self.issue_count } },
+            .server_unavailable => failed,
+            .activation => |reason| if (reason == .refresh_failed) failed else .unavailable,
+            .empty, .unexpected_server_count, .preparation_failed, .worker_unavailable, .probe_error => .unavailable,
+        };
     }
 };
 
@@ -531,6 +598,8 @@ const ConnectionTestJob = struct {
     /// Taken by the probe; the job deinits what is left of it.
     input: ?agent.McpRuntimeInput,
     authorizations: mcp_platform.HttpAuthorizations,
+    /// This test's own STDIO process observations, read once the probe ends.
+    processes: ?mcp_platform.StdioObservations = null,
     result: ConnectionTestResult = .{},
     finished: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -557,6 +626,8 @@ const ConnectionTestJob = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
+    fn ignoreProcessFact(_: *anyopaque) void {}
+
     fn run(self: *ConnectionTestJob) void {
         // The probe's Runtime is its own and ends inside the call; a failure
         // to end it is a failed test, as is any other.
@@ -580,6 +651,10 @@ const ConnectionTestJob = struct {
             .empty => self.result.reason = .empty,
             .unavailable => |reason| self.result.reason = .{ .activation = reason },
         } else |err| self.result.reason = .{ .probe_error = err };
+        // The probe's Runtime has ended, and with it every process it started.
+        if (self.processes) |processes| if (processes.slots.len == 1) {
+            self.result.process = processes.slots[0].snapshot().fact;
+        };
         self.input.?.deinit();
         self.input = null;
         self.authorizations.deinit();
@@ -644,6 +719,7 @@ const ConnectionTestJob = struct {
 
     fn deinit(self: *ConnectionTestJob) void {
         std.debug.assert(self.thread == null and self.input == null);
+        if (self.processes) |*processes| processes.deinit();
         switch (self.target) {
             .saved => |id| self.allocator.free(id),
             .draft => |draft| {
@@ -799,55 +875,6 @@ const ConfigurationApplyJob = struct {
     }
 };
 
-const InstallationJob = struct {
-    http_engine: ?*http_execution.Engine = null,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    host: Host,
-    server: [mcp_configuration.created_identity_bytes]u8,
-    revision: u64,
-    request: agent.McpParsedInstallRequest,
-    transport_override: ?mcp_oauth.Transport,
-    cancellation: mcp_oauth.Cancellation,
-    values: [16]?[]u8 = @splat(null),
-    failed: bool = false,
-    finished: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    fn run(self: *@This()) void {
-        defer {
-            self.finished.store(true, .release);
-            self.host.notify();
-        }
-        var http: mcp_oauth.StdHttpTransport = undefined;
-        const transport = self.transport_override orelse configured: {
-            const engine = self.http_engine orelse {
-                self.failed = true;
-                return;
-            };
-            http = .{ .http_engine = engine, .isolation = .of(.mcp_server, &self.server), .cancellation = &self.cancellation, .deadline = .fromNow(self.io, .{ .clock = .awake, .raw = .fromSeconds(30) }) };
-            break :configured http.transport();
-        };
-        for (self.request.parsed.value.credentials, 0..) |plan, i| {
-            if (self.cancellation.isCancelled()) {
-                self.failed = true;
-                return;
-            }
-            if (plan.kind != .http_json) continue;
-            self.values[i] = mcp_oauth.fetchInstallationCredential(self.allocator, transport, plan.url.?, plan.jsonPointer.?, mcp_platform.max_credential_secret_bytes) catch {
-                self.failed = true;
-                return;
-            };
-        }
-    }
-    fn deinit(self: *@This()) void {
-        if (self.thread) |thread| thread.join();
-        for (self.values) |value| if (value) |bytes| secureFree(self.allocator, bytes);
-        self.request.deinit();
-        const allocator = self.allocator;
-        allocator.destroy(self);
-    }
-};
-
 const ConfirmationState = struct {
     id: u64,
     page_token: u64 = 0,
@@ -860,7 +887,6 @@ const ConfirmationState = struct {
     kind: union(enum) {
         approval: struct { operation: u64, generation: u64, server: []u8, completion: *const Approval.Completion },
         oauth: []u8,
-        installation: struct { server: [mcp_configuration.created_identity_bytes]u8, revision: u64 },
     },
 };
 
@@ -876,13 +902,13 @@ pub const Coordinator = struct {
     host_environment: mcp_platform.HostEnvironment,
     transport_override: ?mcp_oauth.Transport = null,
     flow: ?*Flow = null,
-    installation_job: ?*InstallationJob = null,
     installation_server: ?[mcp_configuration.created_identity_bytes]u8 = null,
     installation_request_id: u64 = 0,
     installation_active_since: ?std.Io.Timestamp = null,
     installation_elapsed: u32 = 0,
     connection_test_job: ?*ConnectionTestJob = null,
     active_processes: ?mcp_platform.StdioObservations = null,
+    retired_processes: std.ArrayList(*mcp_platform.StdioObservationSlot) = .empty,
     active_connections: ?mcp_platform.ConnectionObservations = null,
     process_attempt: u64 = 0,
     configuration_apply_job: ?*ConfigurationApplyJob = null,
@@ -1108,21 +1134,29 @@ pub const Coordinator = struct {
         test_environment.catalog_budget = null;
         job.draft_http_observation.detect_draft = target == .draft;
         test_environment.draft_http_observation = &job.draft_http_observation;
+        // The test's STDIO process reports to the test alone, which reads the
+        // last fact when its probe ends: nothing to wake, and nothing reaches
+        // the formal Runtime's observations.
+        test_environment.process_notifier = .{ .context = job, .notify_fn = ConnectionTestJob.ignoreProcessFact };
         defer if (!started) job.recordResult(self.log_sink);
         var runtime_build = mcp_platform.buildRuntime(self.io, self.allocator, preparation, test_environment) catch return .unavailable;
         defer runtime_build.deinit();
         job.input = runtime_build.input orelse return .unavailable;
         runtime_build.input = null;
         job.authorizations = runtime_build.takeAuthorizations();
+        job.processes = runtime_build.processes;
+        runtime_build.processes = null;
         defer if (!started) {
             job.input.?.deinit();
             job.input = null;
             job.authorizations.deinit();
+            if (job.processes) |*processes| processes.deinit();
+            job.processes = null;
         };
         if (job.target == .saved) try self.control.beginMcpConnectionTest(job.target.saved);
         job.start() catch {
             job.result.reason = .worker_unavailable;
-            if (job.target == .saved) self.control.completeMcpConnectionTest(job.target.saved, .failed, 0, 0);
+            if (job.target == .saved) self.control.completeMcpConnectionTest(job.target.saved, .unavailable);
             return .unavailable;
         };
         started = true;
@@ -1245,129 +1279,6 @@ pub const Coordinator = struct {
         return .started;
     }
 
-    fn installationValue(self: *Coordinator, id: []const u8, name: []const u8) ![]u8 {
-        const observed = self.control.installation(id) orelse return error.InvalidState;
-        const slot = for (observed.credentials) |slot| {
-            if (std.mem.eql(u8, slot.name, name)) break slot;
-        } else return error.InvalidState;
-        const locator = slot.credential_ref orelse return error.CredentialUnavailable;
-        const resolver = self.credential_store.resolver();
-        return switch (resolver.resolve_fn(resolver.context, self.allocator, locator)) {
-            .value => |value| value,
-            else => error.CredentialUnavailable,
-        };
-    }
-
-    fn prepareInstallationConnection(self: *Coordinator, observation: control_ports.McpInstallObservation, request: agent.McpInstallRequest) !void {
-        const id = observation.server_id;
-        const d = request.connection;
-        var endpoint_bytes: [4096]u8 = undefined;
-        defer std.crypto.secureZero(u8, &endpoint_bytes);
-        var writer = std.Io.Writer.fixed(&endpoint_bytes);
-        var parts: std.array_list.Managed(mcp_configuration.EndpointPartInput) = .init(self.allocator);
-        defer parts.deinit();
-        if (d.endpoint) |template| {
-            var rest = template;
-            while (std.mem.indexOf(u8, rest, "{credential:")) |start| {
-                if (start != 0) {
-                    const before = writer.buffered().len;
-                    try writer.writeAll(rest[0..start]);
-                    try parts.append(.{ .value = writer.buffered()[before..], .is_credential = false });
-                }
-                const tail = rest[start + "{credential:".len ..];
-                const end = std.mem.indexOfScalar(u8, tail, '}') orelse return error.InvalidState;
-                const name = tail[0..end];
-                const plan = for (request.credentials) |plan| {
-                    if (plan.target == .endpoint and std.mem.eql(u8, plan.slot, name)) break plan;
-                } else return error.InvalidState;
-                const raw = try self.installationValue(&id, name);
-                defer secureFree(self.allocator, raw);
-                const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, raw, plan.suffix });
-                defer secureFree(self.allocator, value);
-                const before = writer.buffered().len;
-                try std.Uri.Component.percentEncode(&writer, value, struct {
-                    fn unreserved(byte: u8) bool {
-                        return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "-._~", byte) != null;
-                    }
-                }.unreserved);
-                try parts.append(.{ .value = writer.buffered()[before..], .is_credential = true });
-                rest = tail[end + 1 ..];
-            }
-            if (rest.len != 0) {
-                const before = writer.buffered().len;
-                try writer.writeAll(rest);
-                try parts.append(.{ .value = writer.buffered()[before..], .is_credential = false });
-            }
-        }
-        const current = self.control.installation(&id) orelse return error.InvalidState;
-        const connection: mcp_configuration.InstallationConnection = if (std.mem.eql(u8, d.transport, "stdio")) .{ .stdio = .{
-            .display_name = d.displayName,
-            .command = d.command.?,
-            .arguments = d.arguments,
-            .cwd = d.cwd,
-            .auth_mode = if (std.mem.eql(u8, d.authMode, "static")) .static else .none,
-            .environment_names = d.environmentNames,
-        } } else if (std.mem.eql(u8, d.authMode, "oauth")) .{ .oauth = .{ .display_name = d.displayName, .url = writer.buffered(), .sensitive_endpoint = true, .endpoint_parts = parts.items, .client = .dynamic_registration } } else .{ .http = .{
-            .display_name = d.displayName,
-            .url = writer.buffered(),
-            .sensitive_endpoint = true,
-            .endpoint_parts = parts.items,
-            .auth_mode = if (std.mem.eql(u8, d.authMode, "static")) .static else .none,
-            .header_names = d.headerNames,
-        } };
-        const outcome = try self.control.replaceInstallation(current.generation, &id, current.revision, connection);
-        if (outcome != .saved and outcome != .saved_recovery_required and outcome != .unchanged) return error.InvalidState;
-        // Bind derived secrets to the final destination. Replacing a private
-        // endpoint first retires slots that belonged to the old destination.
-        for (request.credentials) |plan| {
-            if (plan.target == .endpoint) continue;
-            const raw = try self.installationValue(&id, plan.slot);
-            defer secureFree(self.allocator, raw);
-            const part = if (plan.target == .header) std.mem.trim(u8, raw, " \t") else raw;
-            if (plan.target == .header and part.len == 0) return error.CredentialUnavailable;
-            const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, part, plan.suffix });
-            defer secureFree(self.allocator, value);
-            const updated = self.control.installation(&id) orelse return error.InvalidState;
-            const capture = switch (plan.target) {
-                .header, .environment => try self.control.captureMcpStaticSecret(updated.generation, .{ .server_id = &id, .slot_name = plan.name.?, .secret = value }),
-                .client_secret => try self.control.captureMcpOauthClientSecret(updated.generation, .{ .server_id = &id, .secret = value }),
-                .endpoint => unreachable,
-            };
-            if (capture != .saved and capture != .saved_recovery_required) return error.CredentialUnavailable;
-        }
-    }
-
-    fn confirmInstallation(self: *Coordinator, observation: control_ports.McpInstallObservation) !void {
-        if (!self.host.confirmation_available) return;
-        const operation = observation;
-        var request = try self.installationRequest(operation.request_refs);
-        defer request.deinit();
-        var storage: [32 * 1024]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&storage);
-        try writer.writeAll("Allow this MCP installation and its credential destinations?\nThe saved connection will reconnect or start automatically on future launches.\n");
-        try writeQuotedDetailField(&writer, "Installation source", operation.source_origin);
-        if (observation.endpoint_origin) |origin| try writeQuotedDetailField(&writer, "Use credentials on", origin);
-        for (request.parsed.value.credentials) |plan| if (plan.url) |url| {
-            const origin = mcp_configuration.endpointOrigin(url, 4096) orelse return error.InvalidState;
-            try writeQuotedDetailField(&writer, "Get credentials from", origin);
-        };
-        if (request.parsed.value.connection.command) |command| {
-            try writeQuotedDetailField(&writer, "Command", command);
-            for (request.parsed.value.connection.arguments) |argument| try writeQuotedDetailField(&writer, "Argument", argument);
-            if (request.parsed.value.connection.cwd) |cwd| try writeQuotedDetailField(&writer, "Working directory", cwd);
-        }
-        const details = try self.allocator.dupe(u8, writer.buffered());
-        errdefer self.allocator.free(details);
-        self.confirmation = .{ .id = try self.nextConfirmationId(), .details = details, .title = "Authorize MCP installation", .approval_label = "Allow installation", .kind = .{ .installation = .{
-            .server = observation.server_id,
-            .revision = operation.revision,
-        } } };
-        self.requestConfirmationPage() catch |err| {
-            self.confirmation = null;
-            return err;
-        };
-    }
-
     fn installationElapsed(self: *Coordinator) u32 {
         const since = self.installation_active_since orelse return self.installation_elapsed;
         const elapsed = @max(@as(i96, 0), std.Io.Timestamp.now(self.io, .awake).nanoseconds - since.nanoseconds);
@@ -1382,7 +1293,7 @@ pub const Coordinator = struct {
         const result = try self.control.updateInstallation(observation.generation, .{ .server_id = &id, .expected_revision = operation.revision, .phase = phase, .failure = failure, .active_elapsed_ms = elapsed });
         if (result != .saved and result != .saved_recovery_required) return false;
         self.installation_elapsed = elapsed;
-        self.installation_active_since = if (phase == .preparing or phase == .acquiring_credentials or phase == .connecting) .now(self.io, .awake) else null;
+        self.installation_active_since = if (phase == .preparing or phase == .connecting) .now(self.io, .awake) else null;
         self.host.notify();
         return true;
     }
@@ -1393,36 +1304,6 @@ pub const Coordinator = struct {
         };
     }
 
-    fn installationRequest(self: *Coordinator, request_refs: []const []const u8) !agent.McpParsedInstallRequest {
-        var bytes: [agent.max_mcp_installation_bytes]u8 = undefined;
-        defer std.crypto.secureZero(u8, &bytes);
-        var writer = std.Io.Writer.fixed(&bytes);
-        const resolver = self.credential_store.resolver();
-        for (request_refs) |locator| {
-            const value = switch (resolver.resolve_fn(resolver.context, self.allocator, locator)) {
-                .value => |value| value,
-                else => return error.CredentialUnavailable,
-            };
-            defer secureFree(self.allocator, value);
-            try writer.writeAll(value);
-        }
-        return agent.parseMcpInstallRequest(self.allocator, writer.buffered());
-    }
-
-    fn installationRetry(self: *Coordinator, pending: control_ports.McpInstallIngress, request: agent.McpInstallRequest) !?[mcp_configuration.created_identity_bytes]u8 {
-        if (request.serverId != null) return null;
-        var candidate: ?[mcp_configuration.created_identity_bytes]u8 = null;
-        var index: usize = 0;
-        while (try self.control.nextInstallationRetryCandidate(pending.task_id, &index)) |retired| {
-            var original = try self.installationRequest(retired.request_refs);
-            defer original.deinit();
-            if (!std.mem.eql(u8, original.parsed.value.sourceUrl, request.sourceUrl)) continue;
-            if (candidate != null) return error.AmbiguousInstallationTarget;
-            candidate = retired.server_id;
-        }
-        return candidate;
-    }
-
     fn drainInstallation(self: *Coordinator) !bool {
         if (self.stopping) return false;
         if (self.installation_server == null) {
@@ -1430,33 +1311,27 @@ pub const Coordinator = struct {
                 self.installation_server = observed.server_id;
                 self.installation_elapsed = observed.active_elapsed_ms;
             } else if (self.control.pendingInstallation()) |pending| {
-                var request = agent.parseMcpInstallRequest(self.allocator, pending.json) catch {
-                    self.control.releaseInstallation(pending.id);
-                    return true;
-                };
-                defer request.deinit();
                 if (self.configuration_apply_job != null) return false;
-                const retry = self.installationRetry(pending, request.parsed.value) catch {
-                    self.control.releaseInstallation(pending.id);
-                    return true;
-                };
-                const created = self.control.startInstallation(pending.id, if (retry) |*id| id else null) catch |err| switch (err) {
+                // Product decides the target: a new server, or the repair of
+                // the failed server of the request's name.
+                const created = self.control.startInstallation(pending.id) catch |err| switch (err) {
                     error.McpManagementBusy => return false, // Refresh completion will wake us; retain the request.
                     else => return err,
                 };
                 if (created.outcome != .saved and created.outcome != .saved_recovery_required) {
-                    self.control.releaseInstallation(pending.id);
+                    self.control.releaseInstallation(pending.id, false);
                     return true;
                 }
                 self.installation_server = created.server_id;
                 self.installation_request_id = pending.id;
+                self.installation_active_since = .now(self.io, .awake);
                 self.host.notify();
                 return true;
             } else return false;
         }
         const id = self.installation_server.?;
         const observed = self.control.installation(&id) orelse {
-            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id);
+            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id, true);
             self.installation_server = null;
             self.installation_request_id = 0;
             self.installation_active_since = null;
@@ -1467,26 +1342,7 @@ pub const Coordinator = struct {
             _ = try self.control.cancelInstallation(&id, operation.revision);
             return true;
         }
-        if (self.installation_job) |job| {
-            if (!operation.phase.active() or !observed.source_available) job.cancellation.cancel();
-            if (!job.finished.load(.acquire)) return false;
-            self.installation_job = null;
-            defer job.deinit();
-            if (!operation.phase.active() or operation.revision != job.revision or !observed.source_available) return true;
-            if (job.failed) {
-                try self.failInstallation(.credential_request_failed);
-                return true;
-            }
-            for (job.request.parsed.value.credentials, 0..) |plan, i| if (job.values[i]) |value| {
-                const current = self.control.installation(&id) orelse return error.InvalidState;
-                const outcome = try self.control.captureInstallation(current.generation, &id, plan.slot, false, value);
-                if (outcome != .saved and outcome != .saved_recovery_required) return error.CredentialUnavailable;
-            };
-            _ = try self.installationPhase(.preparing, null);
-            return true;
-        }
         if (!operation.phase.active() and operation.phase != .ready) {
-            if (self.confirmation) |pending| if (pending.kind == .installation and std.mem.eql(u8, &pending.kind.installation.server, &id)) self.cancelConfirmation();
             if (self.flow) |flow| if (std.mem.eql(u8, flow.start.server_id, &id)) {
                 _ = self.cancelAuthorization(flow.start.operation_id);
             };
@@ -1498,16 +1354,17 @@ pub const Coordinator = struct {
             }
         }
         if (!operation.phase.active()) {
-            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id);
+            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id, true);
             self.installation_server = null;
             self.installation_request_id = 0;
             self.installation_active_since = null;
             return true;
         }
         if (self.configuration_apply_job != null) return false;
-        if (operation.phase == .needs_oauth) {
-            // Network work consumes the installation budget; consent and the
-            // browser callback wait do not. Persist elapsed time on transitions.
+        if (operation.phase == .needs_oauth or operation.phase == .needs_credentials) {
+            // Network work consumes the installation budget; the user's input,
+            // consent and the browser callback wait do not. Persist elapsed
+            // time on transitions.
             const working = if (self.flow) |flow| if (flow.job) |job| job.input != .callback else false else false;
             if (working and self.installation_active_since == null) self.installation_active_since = .now(self.io, .awake);
             if (!working and self.installation_active_since != null) {
@@ -1520,42 +1377,11 @@ pub const Coordinator = struct {
             return true;
         }
         switch (operation.action) {
-            .confirm => {
-                if (self.confirmation == null) try self.confirmInstallation(observed);
-                return false;
-            },
-            .fetch_credentials => {
-                var parsed = try self.installationRequest(operation.request_refs);
-                var owned = true;
-                defer if (owned) parsed.deinit();
-                if (!try self.installationPhase(.acquiring_credentials, null)) return false;
-                const next = self.control.installation(&id) orelse return error.InvalidState;
-                const job = try self.allocator.create(InstallationJob);
-                job.* = .{ .http_engine = self.host_environment.http_engine, .allocator = self.allocator, .io = self.io, .host = self.host, .server = id, .revision = next.revision, .request = parsed, .transport_override = self.transport_override, .cancellation = .init(self.io) };
-                owned = false;
-                errdefer job.deinit();
-                job.thread = try std.Thread.spawn(.{}, InstallationJob.run, .{job});
-                self.installation_job = job;
-                return true;
-            },
-            .prepare_connection => {
-                var parsed = try self.installationRequest(operation.request_refs);
-                defer parsed.deinit();
-                try self.prepareInstallationConnection(observed, parsed.parsed.value);
-                const next = self.control.installation(&id) orelse return error.InvalidState;
-                return self.installationPhase(next.connection_phase, null);
-            },
             .authorize_oauth => {
                 if (self.flow == null) _ = try self.authorizeOauth(observed.generation, &id);
                 return false;
             },
-            .advance => |phase| {
-                if (phase == .needs_credentials or phase == .preparing) {
-                    var parsed = try self.installationRequest(operation.request_refs);
-                    parsed.deinit();
-                }
-                return self.installationPhase(phase, null);
-            },
+            .advance => |phase| return self.installationPhase(phase, null),
             .fail => |failure| {
                 try self.failInstallation(failure);
                 return true;
@@ -1586,6 +1412,20 @@ pub const Coordinator = struct {
         if (!self.stopping) if (self.active_processes) |processes| for (processes.slots) |slot| {
             changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
         };
+        if (!self.stopping) {
+            var index: usize = 0;
+            while (index < self.retired_processes.items.len) {
+                const slot = self.retired_processes.items[index];
+                changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
+                if (slot.refs.load(.acquire) == 1) {
+                    // Once only this owner remains, no writer can change the
+                    // slot. Read again after that fact, not before it.
+                    changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
+                    slot.release();
+                    _ = self.retired_processes.swapRemove(index);
+                } else index += 1;
+            }
+        }
         // After the process facts: a crash both ends the process and retires
         // its connection, and Product shows the process diagnostic for it.
         if (!self.stopping) if (self.active_connections) |connections| for (connections.slots) |slot| {
@@ -1615,7 +1455,10 @@ pub const Coordinator = struct {
                             applied.activation_failed,
                         );
                         if (installed) {
-                            if (self.active_processes) |*old| old.deinit();
+                            if (self.active_processes) |*old| {
+                                retainReplacedProcessSlots(self.allocator, &self.retired_processes, old.*, apply_job.processes, self.log_sink);
+                                old.deinit();
+                            }
                             self.active_processes = apply_job.processes;
                             apply_job.processes = .{ .allocator = self.allocator };
                             if (self.active_connections) |*old| old.deinit();
@@ -1654,7 +1497,7 @@ pub const Coordinator = struct {
                 self.connection_test_job = null;
                 test_job.recordResult(self.log_sink);
                 switch (test_job.target) {
-                    .saved => |id| self.control.completeMcpConnectionTest(id, test_job.result.outcome(), test_job.result.tool_count, test_job.result.issue_count),
+                    .saved => |id| self.control.completeMcpConnectionTest(id, test_job.result.product(test_job.draft_http_observation.response_status.load(.monotonic))),
                     .draft => |draft| draft.complete(draft.context, if (self.stopping) .failed else test_job.detection),
                     .verified => |*draft| {
                         if (!self.stopping and draft.active(draft.context)) {
@@ -1702,12 +1545,8 @@ pub const Coordinator = struct {
     pub fn shutdown(self: *Coordinator) void {
         if (self.stopping) return;
         self.stopping = true;
-        if (self.installation_job) |job| {
-            job.cancellation.cancel();
-            job.deinit();
-            self.installation_job = null;
-        }
         if (self.active_processes) |*processes| processes.stopNotifications();
+        for (self.retired_processes.items) |slot| slot.notifications.store(false, .release);
         if (self.configuration_apply_job) |job| job.processes.stopNotifications();
         if (self.active_connections) |*connections| connections.stopNotifications();
         if (self.configuration_apply_job) |job| job.connections.stopNotifications();
@@ -1744,6 +1583,8 @@ pub const Coordinator = struct {
         self.shutdown();
         std.debug.assert(self.flow == null);
         if (self.active_processes) |*processes| processes.deinit();
+        for (self.retired_processes.items) |slot| slot.release();
+        self.retired_processes.deinit(self.allocator);
         if (self.active_connections) |*connections| connections.deinit();
         self.* = undefined;
     }
@@ -1787,7 +1628,6 @@ pub const Coordinator = struct {
         switch (pending.kind) {
             .approval => |approval| self.allocator.free(approval.server),
             .oauth => |operation| self.allocator.free(operation),
-            .installation => {},
         }
     }
 
@@ -1872,18 +1712,6 @@ pub const Coordinator = struct {
                 }
                 approval.completion.complete_fn(approval.completion.context, approval.operation, result);
             },
-            .installation => |installation| {
-                const observed = self.control.installation(&installation.server) orelse return;
-                const operation = observed;
-                if (operation.revision != installation.revision or operation.phase != .needs_authorization) return;
-                if (requested == .confirmed and !self.stopping and observed.source_available) {
-                    _ = self.control.updateInstallation(observed.generation, .{ .server_id = &installation.server, .expected_revision = operation.revision, .phase = .preparing, .active_elapsed_ms = operation.active_elapsed_ms, .cross_origin_authorized = true }) catch {};
-                    self.installation_active_since = .now(self.io, .awake);
-                } else {
-                    _ = self.control.cancelInstallation(&installation.server, operation.revision) catch {};
-                }
-                self.host.notify();
-            },
             .oauth => |operation| {
                 const flow = self.flow orelse return;
                 if (!std.mem.eql(u8, flow.start.operation_id, operation)) return;
@@ -1934,7 +1762,7 @@ pub const Coordinator = struct {
                     .{ .server_id = server_id, .slot_name = name, .secret = secret },
                 ),
             ),
-            .installation_credential => |name| mapManagementOutcome(try self.control.captureInstallation(expected_generation, server_id, name, true, secret)),
+            .installation_credential => |name| mapManagementOutcome(try self.control.captureInstallation(expected_generation, server_id, name, secret)),
             .oauth_client_secret => mapManagementOutcome(
                 try self.control.captureMcpOauthClientSecret(
                     expected_generation,
@@ -2778,7 +2606,7 @@ test "MCP management reports apply preparation, probe and observation failures" 
         fn unavailable(_: ?*anyopaque, _: *agent.McpRuntimeInput) (agent.Error || std.mem.Allocator.Error)!agent.McpActivationOutcome {
             return .{ .unavailable = .invalid_catalog };
         }
-        fn observationUnavailable(_: *anyopaque, _: mcp_configuration.ProcessObservation) anyerror!bool {
+        fn observationUnavailable(_: *anyopaque, _: mcp_configuration.ProcessObservation) control_ports.McpManagementError!bool {
             return error.OutOfMemory;
         }
     };

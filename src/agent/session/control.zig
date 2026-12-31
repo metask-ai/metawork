@@ -124,6 +124,31 @@ pub const SessionDisposition = enum {
     closing,
 };
 
+/// What became of the saved copy when a Run or a compaction ended. It never
+/// changes how the operation itself ended.
+pub const SavedCopy = union(enum) {
+    /// Nothing is saved for this Session, or Core was never asked.
+    none,
+    /// The Conversation is saved. The reason, when its title and the like are
+    /// not up to date yet: AgentCore's next save makes up for that.
+    written: ?SaveFailure,
+    /// The copy is behind the Conversation until AgentCore saves it again.
+    failed: SaveFailure,
+};
+
+pub const SaveFailure = enum {
+    permission_denied,
+    no_space,
+    path_not_found,
+    path_too_long,
+    lock_busy,
+    out_of_memory,
+    io,
+    unsupported_format,
+    /// One this build does not know.
+    other,
+};
+
 pub const DurableBudgetObservation = struct {
     durable_usage_bytes: u64,
     required_checkpoint_bytes: u64,
@@ -250,26 +275,36 @@ pub fn toolRouteDigest(id: []const u8) [tool_route_digest_bytes]u8 {
 /// Only exact successful tool-result matches may enter this bounded tail.
 /// A route digest retains tool identity without copying raw tool text.
 pub const TerminalReceipts = struct {
-    const delivery = @import("agent_file_delivery");
-    const images = @import("../image_generation.zig");
-    pub const GeneratedImage = struct {
-        tool_route_digest: [tool_route_digest_bytes]u8,
-        receipt: images.Receipt,
-    };
+    const OutputReceipt = @import("agent_output_receipt").OutputReceipt;
     vision_usage: ?@import("../view_image.zig").Usage = null,
-    delivered_files: [delivery.max_receipts_per_run]?delivery.Receipt = @splat(null),
-    generated_images: [images.production_limits.sends_per_run]?GeneratedImage = @splat(null),
-    generated_video: ?struct {
-        tool_route_digest: [tool_route_digest_bytes]u8,
-        receipt: @import("../generate_video.zig").Receipt,
-    } = null,
+    /// Receipts whose tool result Core recorded but whose event never reached
+    /// the queue, in call order. Product places them at the end of the Run.
+    unsent: std.ArrayList(OutputReceipt) = .empty,
+    /// The latest receipt of every path this Run made an output, whether or
+    /// not its event arrived: what Product reads again once the Run ends, to
+    /// record each file as the turn left it.
+    shown: std.ArrayList(OutputReceipt) = .empty,
 
+    /// Whether anything here still has to be adopted into the Run's record.
     pub fn isEmpty(self: *const TerminalReceipts) bool {
-        if (self.vision_usage != null) return false;
-        for (self.delivered_files) |entry| if (entry != null) return false;
-        for (self.generated_images) |entry| if (entry != null) return false;
-        return self.generated_video == null;
+        return self.vision_usage == null and self.unsent.items.len == 0 and self.shown.items.len == 0;
     }
+
+    pub fn deinit(self: *TerminalReceipts, allocator: std.mem.Allocator) void {
+        self.unsent.deinit(allocator);
+        self.shown.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+/// Whose shell commands still ran in the background when a Run had ended by
+/// itself. Core exports no checkpoint while any does.
+pub const BackgroundCommands = enum {
+    none,
+    /// Only what earlier Runs started.
+    earlier,
+    /// This Run's as well, or nobody can tell.
+    own,
 };
 
 /// Immutable Agent-owned facts for exactly one begun Run. The caller must copy
@@ -309,6 +344,13 @@ pub const TerminalResult = struct {
     /// `tool_loop` and `tripped()`, AgentCore's environment-fault breaker
     /// ended the Run; `tool_loop` alone also covers other breakers.
     environment_fault: ?EnvironmentFault = null,
+    /// Core refused a `continue_history` Run before admitting it, or the goal
+    /// a `goal` Run was to work toward: the Run
+    /// never entered the Conversation, its id is still unused in Core, and
+    /// the Session goes on. Such a Run has no checkpoint to export.
+    refused_before_admission: bool = false,
+    background_commands: BackgroundCommands = .none,
+    saved_copy: SavedCopy = .none,
 
     pub fn coreWasInvoked(self: *const TerminalResult) bool {
         return self.raw_status_code != null;
@@ -330,6 +372,7 @@ pub const TerminalResult = struct {
 
     pub fn deinit(self: *TerminalResult) void {
         self.allocator.free(self.diagnostic_storage);
+        self.receipts.deinit(self.allocator);
         self.* = undefined;
     }
 };
@@ -362,6 +405,7 @@ pub const CompactTerminalResult = struct {
     interruption: ?ExternalInterruption,
     failure: ?TerminalFailure,
     session_disposition_at_completion: SessionDisposition,
+    saved_copy: SavedCopy = .none,
 
     pub fn coreWasInvoked(self: *const CompactTerminalResult) bool {
         return self.raw_status_code != null;

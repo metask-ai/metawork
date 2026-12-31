@@ -90,7 +90,9 @@ fn expectFaulted(termination: std.process.Child.Term) !void {
 }
 
 fn readRecord(root: []const u8, storage: *[fault.record_bytes]u8) !fault.Record {
-    return fault.readRecord(std.testing.io, root, storage) orelse error.MissingFaultRecord;
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ root, plan.fault_directory });
+    defer std.testing.allocator.free(directory);
+    return fault.readRecord(std.testing.io, directory, storage) orelse error.MissingFaultRecord;
 }
 
 fn expectFixtureIdentity(record: fault.Record, nonce: []const u8) !void {
@@ -237,7 +239,7 @@ test "the instance marker reports one unclean exit and then stops" {
     defer std.testing.allocator.free(root);
     const report_path = try std.fs.path.join(std.testing.allocator, &.{
         root,
-        fault.directory_name,
+        plan.fault_directory,
         fault.report_file_name,
     });
     defer std.testing.allocator.free(report_path);

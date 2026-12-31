@@ -2,9 +2,64 @@
 //! receive frozen files, one owned chunk, or opened source handles.
 const std = @import("std");
 const attachment = @import("metawork_product_attachment");
+const log = attachment.log;
 pub const max_in_flight: usize = 4;
 pub const worker_count: usize = 2;
 pub const Rejection = enum { unsupported_type, file_too_large, too_many_files, staging_capacity, read_failed, file_changed, invalid_transfer, stale_transfer, input_busy, cleanup_failed, shutting_down };
+
+/// Where an add stopped: Product's admission, the file dialog, opening and
+/// probing the sources, copying, creating or writing the staged files,
+/// validating them, loading, decoding, rendering or installing an image,
+/// reserving the batch, publishing a file kept in place, acknowledging a
+/// chunk, or finishing the batch.
+pub const Stage = enum { admission, dialog, probe, copy, create, write, validate, inspect, decode, render, install, reserve, publish, acknowledge, finish };
+
+/// What an add knew when it was refused: the stage, the error it returned
+/// (the system's cause where the store named one), and the traits of the
+/// source path it was reading, if any.
+pub const Failure = struct { stage: Stage, err: anyerror, path: ?log.PathFeatures = null };
+
+fn phaseStage(phase: Phase) Stage {
+    return switch (phase) {
+        .probed => .probe,
+        .copied => .copy,
+        .initialized => .create,
+        .written => .write,
+        .validated => .validate,
+        .inspected => .inspect,
+        .rendered => .render,
+    };
+}
+
+/// Whether a refused add is a failure the log keeps. The other reasons
+/// answer the request: a file of a type or size not taken, too many files, a
+/// file that changed while it was read, a transfer that was superseded or a
+/// lane already in use, and a Product that is shutting down. A cleanup that
+/// did not finish is recorded where the file could not be removed.
+pub fn failureLevel(rejection: Rejection, err: anyerror) ?log.Level {
+    return switch (rejection) {
+        .unsupported_type, .file_too_large, .too_many_files, .file_changed, .stale_transfer, .input_busy, .shutting_down, .cleanup_failed => null,
+        // The batch is over its share or the lane is full; running out of
+        // memory is the failure.
+        .staging_capacity => if (err == error.OutOfMemory) .@"error" else null,
+        .invalid_transfer, .read_failed => .@"error",
+    };
+}
+
+/// Records a refused add once, when its reason is a failure.
+pub fn recordRejection(runtime: *const attachment.Runtime, completion_id: ?u64, batch_id: ?u64, rejection: Rejection, failure: Failure) void {
+    const level = failureLevel(rejection, failure.err) orelse return;
+    runtime.recordFailure(level, .{
+        .operation = .add,
+        .stage = failure.stage,
+        .reason = rejection,
+        .@"error" = failure.err,
+        .origin = attachment.failureOrigin(failure.err),
+        .completion_id = completion_id,
+        .batch_id = batch_id,
+        .path = failure.path,
+    });
+}
 pub fn reject(err: anyerror) Rejection {
     return switch (err) {
         error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => .unsupported_type,
@@ -41,7 +96,7 @@ pub const Input = struct {
     file_store: *attachment.FileStore,
 };
 pub const Phase = enum { probed, copied, initialized, written, validated, inspected, rendered };
-pub const Completion = struct { completion_id: u64, phase: Phase, rejection: ?Rejection, cancelled: bool, files: []const attachment.ReceiveFile, kept_in_place: bool = false };
+pub const Completion = struct { completion_id: u64, phase: Phase, rejection: ?Rejection, failure: ?Failure = null, cancelled: bool, files: []const attachment.ReceiveFile, kept_in_place: bool = false };
 pub const Taken = struct { job: *anyopaque, completion: Completion };
 pub const Notifier = struct { context: ?*anyopaque = null, wake_fn: *const fn (?*anyopaque) bool };
 pub const ExecutorJob = struct { identity: *anyopaque, context: *anyopaque, execute_fn: *const fn (*anyopaque) void, cancel_fn: *const fn (*anyopaque) void };
@@ -60,6 +115,12 @@ const Job = struct {
     phase: Phase = .probed,
     cancelled: std.atomic.Value(bool) = .init(false),
     rejection: ?Rejection = null,
+    failure: ?Failure = null,
+    /// The system's error behind a store failure in this phase, filled in
+    /// by the store call that failed.
+    cause: ?anyerror = null,
+    /// The source being opened or copied, by its place in `paths`.
+    source_index: usize = 0,
     paths: []u8 = &.{},
     reference_root: []u8 = &.{},
     reference_name: []u8 = &.{},
@@ -74,6 +135,10 @@ const Job = struct {
     targets: []attachment.store.File = &.{},
     image_index: usize = 0,
     image: ?attachment.image.Work = null,
+    /// The platform decoder the `.rendered` phase decodes `image` with.
+    decoder: attachment.ImagePreparation = .{},
+    /// A failure in the `.rendered` phase came from decoding, not rendering.
+    decoding: bool = false,
     /// A copy of the batch's open destination handle, for `.written` only.
     /// The batch owns closing it; a job never does.
     writer: ?attachment.store.Writer = null,
@@ -82,8 +147,12 @@ const Job = struct {
     limits: attachment.Limits = undefined,
     fn execute(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
+        self.cause = null;
         self.perform() catch |err| {
-            if (err != error.Cancelled) self.rejection = reject(err);
+            if (err != error.Cancelled) {
+                self.rejection = reject(err);
+                self.failure = .{ .stage = if (self.decoding) .decode else phaseStage(self.phase), .err = self.cause orelse err, .path = self.sourcePath() };
+            }
         };
         // The completion boundary proves no worker uses these handles/buffers.
         if (self.phase != .probed or self.rejection != null or self.cancelled.load(.acquire)) self.closeSources();
@@ -98,6 +167,17 @@ const Job = struct {
     fn check(self: *Job) error{Cancelled}!void {
         if (self.cancelled.load(.acquire)) return error.Cancelled;
     }
+    /// Traits of the source the probe or copy was reading, never its text.
+    fn sourcePath(self: *const Job) ?log.PathFeatures {
+        if (self.phase != .probed and self.phase != .copied) return null;
+        var split = std.mem.splitScalar(u8, self.paths, '\n');
+        var index: usize = 0;
+        while (split.next()) |path| : (index += 1) {
+            if (index == self.source_index)
+                return .init(path, if (self.open_reference != null) .workspace else .external, path.len >= std.Io.Dir.max_path_bytes);
+        }
+        return null;
+    }
     fn perform(self: *Job) !void {
         try self.check();
         switch (self.phase) {
@@ -105,12 +185,13 @@ const Job = struct {
                 var split = std.mem.splitScalar(u8, self.paths, '\n');
                 for (self.metadata, 0..) |*meta, index| {
                     try self.check();
+                    self.source_index = index;
                     const path = split.next() orelse return error.InvalidInput;
                     if (path.len == 0) return error.ReadFailed;
                     const source = if (self.open_reference) |open|
                         try open(self.file_store.io, self.reference_root, path)
                     else if (std.fs.path.isAbsolute(path))
-                        try self.file_store.openSource(path)
+                        try self.file_store.openSource(path, &self.cause)
                     else
                         return error.ReadFailed;
                     self.sources[index] = source;
@@ -124,7 +205,10 @@ const Job = struct {
                 if (split.next() != null) return error.InvalidInput;
                 if (self.in_place) {
                     var prefix: [12]u8 = undefined;
-                    const count = self.sources[0].handle.readPositionalAll(self.file_store.io, &prefix, 0) catch return error.ReadFailed;
+                    const count = self.sources[0].handle.readPositionalAll(self.file_store.io, &prefix, 0) catch |err| {
+                        self.cause = err;
+                        return error.ReadFailed;
+                    };
                     if (attachment.detectFormat(prefix[0..count]) == null) {
                         self.kept_in_place = true;
                         self.closeSources();
@@ -132,24 +216,25 @@ const Job = struct {
                 }
             },
             .copied => {
-                for (self.targets, self.sources) |file, source| {
+                for (self.targets, self.sources, 0..) |file, source, index| {
                     try self.check();
-                    try self.file_store.create(file);
-                    try self.file_store.copySource(source, file, &self.cancelled);
+                    self.source_index = index;
+                    try self.file_store.create(file, &self.cause);
+                    try self.file_store.copySource(source, file, &self.cancelled, &self.cause);
                 }
             },
             .initialized => for (self.targets) |file| {
                 try self.check();
-                try self.file_store.create(file);
+                try self.file_store.create(file, &self.cause);
             },
             .written => {
                 const writer = self.writer orelse return error.InvalidInput;
-                try writer.append(self.file_store.io, self.offset, self.chunk);
+                try writer.append(self.file_store.io, self.offset, self.chunk, &self.cause);
             },
             .validated, .inspected => {
                 if (self.phase == .validated) for (self.targets) |file| {
                     try self.check();
-                    try self.file_store.finish(file);
+                    try self.file_store.finish(file, &self.cause);
                 };
                 while (self.image_index < self.targets.len) : (self.image_index += 1) {
                     try self.check();
@@ -157,7 +242,14 @@ const Job = struct {
                     if (self.image != null) break;
                 }
             },
-            .rendered => try self.image.?.render(self.lane.allocator),
+            .rendered => {
+                const work = &self.image.?;
+                self.decoding = true;
+                try work.decode(self.lane.allocator, self.decoder);
+                self.decoding = false;
+                try self.check();
+                try work.render(self.lane.allocator);
+            },
         }
         try self.check();
     }
@@ -280,14 +372,17 @@ pub const Lane = struct {
                     self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                     continue;
                 };
-                self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, if (op.cancel_requested or raw.cancelled) .cancelled else .{ .rejected = raw.rejection.? });
+                if (op.cancel_requested or raw.cancelled)
+                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .cancelled)
+                else
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, raw.rejection.?, raw.failure);
                 continue;
             }
             if (raw.phase == .probed and raw.kept_in_place) {
                 self.operation = null;
                 var descriptors: [1]attachment.Descriptor = undefined;
                 const ready = runtime.publishInPlace(op.product_id, raw.files[0], &descriptors) catch |err| {
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .publish, .err = err });
                     continue;
                 };
                 self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .ready = ready });
@@ -296,18 +391,19 @@ pub const Lane = struct {
             if (raw.phase == .probed) {
                 runtime.reservePrepared(op.product_id, raw.files) catch |err| {
                     self.operation = null;
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .reserve, .err = err });
                     continue;
                 };
                 var file_storage: [attachment.max_files_per_message]attachment.store.File = undefined;
                 const files = runtime.writeFiles(op.product_id, &file_storage) catch unreachable;
                 self.continueCopy(taken, files) catch |err| {
                     self.operation = null;
+                    const failure: Failure = .{ .stage = .copy, .err = err };
                     _ = runtime.cancelReceiveChecked(op.product_id) catch {
                         self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                         continue;
                     };
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), failure);
                     continue;
                 };
                 transferred = true;
@@ -320,7 +416,7 @@ pub const Lane = struct {
             }
             if (raw.phase == .written) {
                 runtime.acknowledgeWrite(op.product_id, op.file_index, op.offset, op.count) catch |err| {
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .acknowledge, .err = err });
                     continue;
                 };
                 self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .accepted);
@@ -331,11 +427,12 @@ pub const Lane = struct {
                 self.operation = op;
                 self.continueValidation(taken) catch |err| {
                     self.operation = null;
+                    const failure: Failure = .{ .stage = .validate, .err = err };
                     _ = runtime.cancelReceiveChecked(op.product_id) catch {
                         self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                         continue;
                     };
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), failure);
                     continue;
                 };
                 transferred = true;
@@ -343,27 +440,30 @@ pub const Lane = struct {
             }
             const job: *Job = @ptrCast(@alignCast(taken.job));
             if (job.image != null) {
+                const image_stage: Stage = if (job.phase == .rendered) .install else .decode;
                 self.advanceImage(runtime, op.product_id, job) catch |err| {
+                    const failure: Failure = .{ .stage = image_stage, .err = err };
                     _ = runtime.cancelReceiveChecked(op.product_id) catch {
                         self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                         continue;
                     };
-                    self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), failure);
                     continue;
                 };
                 self.operation = op;
                 transferred = true;
                 // A fast worker may already have published the next completion.
-                // Its wake owns the next decode, even with a synchronous executor.
+                // Its wake owns the next image, even with a synchronous executor.
                 return;
             }
             var descriptors: [attachment.max_files_per_message]attachment.Descriptor = undefined;
             const ready = runtime.finishValidated(op.product_id, &descriptors) catch |err| {
+                const failure: Failure = .{ .stage = .finish, .err = err };
                 _ = runtime.cancelReceiveChecked(op.product_id) catch {
                     self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                     continue;
                 };
-                self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = reject(err) });
+                self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), failure);
                 continue;
             };
             self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .ready = ready });
@@ -379,7 +479,9 @@ pub const Lane = struct {
             job.image_index += 1;
             job.phase = .inspected;
         } else {
-            try work.decode(self.allocator, runtime.images);
+            // The worker decodes as well as renders: the platform decoder
+            // takes any thread, and the loop stays free of it.
+            job.decoder = runtime.images;
             job.phase = .rendered;
         }
         try self.enqueue(job);
@@ -390,17 +492,18 @@ pub const Lane = struct {
         return .{ .context = self, .render_fn = renderSync };
     }
 
-    fn renderSync(context: *anyopaque, work: *attachment.image.Work) attachment.Error!void {
+    fn renderSync(context: *anyopaque, work: *attachment.image.Work, decoder: attachment.ImagePreparation) attachment.Error!void {
         const lane: *Lane = @ptrCast(@alignCast(context));
         const Render = struct {
             lane: *Lane,
             work: *attachment.image.Work,
+            decoder: attachment.ImagePreparation,
             done: std.Io.Event = .unset,
             result: attachment.Error!void = error.StagingCapacity,
 
             fn execute(raw: *anyopaque) void {
                 const job: *@This() = @ptrCast(@alignCast(raw));
-                job.result = job.work.render(job.lane.allocator) catch error.UnsupportedType;
+                job.result = job.work.prepare(job.lane.allocator, job.decoder) catch error.UnsupportedType;
                 job.done.set(job.lane.io);
             }
             fn cancelQueued(raw: *anyopaque) void {
@@ -408,10 +511,16 @@ pub const Lane = struct {
                 job.done.set(job.lane.io);
             }
         };
-        var job: Render = .{ .lane = lane, .work = work };
+        var job: Render = .{ .lane = lane, .work = work, .decoder = decoder };
         lane.executor.enqueue(.{ .identity = &job, .context = &job, .execute_fn = Render.execute, .cancel_fn = Render.cancelQueued }) catch return error.StagingCapacity;
         job.done.waitUncancelable(lane.io);
         return job.result;
+    }
+
+    /// Completes a refused add and records it once, when it is a failure.
+    fn refuse(self: *Lane, runtime: *const attachment.Runtime, taken: Taken, released: *bool, sink: Sink, completion_id: u64, batch_id: u64, rejection: Rejection, failure: ?Failure) void {
+        if (failure) |value| recordRejection(runtime, completion_id, batch_id, rejection, value);
+        self.completeAttachmentJob(taken, released, sink, completion_id, .{ .rejected = rejection });
     }
 
     fn completeAttachmentJob(self: *Lane, taken: Taken, released: *bool, sink: Sink, completion_id: u64, result: Result) void {
@@ -519,7 +628,7 @@ pub const Lane = struct {
         self.completions[self.head] = null;
         self.head = (self.head + 1) % max_in_flight;
         self.completion_count -= 1;
-        return .{ .job = job, .completion = .{ .completion_id = job.completion_id, .phase = job.phase, .rejection = job.rejection, .cancelled = job.cancelled.load(.acquire), .files = job.metadata, .kept_in_place = job.kept_in_place } };
+        return .{ .job = job, .completion = .{ .completion_id = job.completion_id, .phase = job.phase, .rejection = job.rejection, .failure = job.failure, .cancelled = job.cancelled.load(.acquire), .files = job.metadata, .kept_in_place = job.kept_in_place } };
     }
     fn release(self: *Lane, taken: Taken) void {
         const job: *Job = @ptrCast(@alignCast(taken.job));
@@ -551,6 +660,89 @@ pub const Lane = struct {
         self.mutex.unlock(self.io);
     }
 };
+
+test "a source that cannot be read is recorded once with the system's error, and a cancelled add is not" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &root);
+    var store = try attachment.FileStore.init(std.testing.io, std.testing.allocator, root[0..len]);
+    defer store.deinit();
+    const missing = try std.fs.path.join(std.testing.allocator, &.{ root[0..len], "missing.txt" });
+    defer std.testing.allocator.free(missing);
+    const Queue = struct {
+        pending: ?ExecutorJob = null,
+        fn enqueue(context: *anyopaque, job: ExecutorJob) error{ ExecutorShuttingDown, QueueFull }!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.pending = job;
+        }
+        fn run(self: *@This()) void {
+            const job = self.pending.?;
+            self.pending = null;
+            job.execute_fn(job.context);
+        }
+        fn wake(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    const Results = struct {
+        rejected: ?Rejection = null,
+        cancelled: usize = 0,
+        fn complete(context: *anyopaque, _: u64, result: Result) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            switch (result) {
+                .rejected => |reason| self.rejected = reason,
+                .cancelled => self.cancelled += 1,
+                .accepted, .ready => {},
+            }
+        }
+    };
+    var queue = Queue{};
+    var results = Results{};
+    const sink: Sink = .{ .context = &results, .complete_fn = Results.complete };
+    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Queue.wake }, .{ .context = &queue, .enqueue_fn = Queue.enqueue });
+    defer {
+        lane.stopAdmission();
+        lane.deinit();
+    }
+    var runtime = try attachment.Runtime.init(std.testing.allocator, .{ .max_files = 2, .max_display_name_bytes = 64, .max_file_bytes = 64, .max_staged_bytes = 128 }, &store, .{}, null);
+    defer runtime.deinit();
+    var records: log.testing.Records = .{ .only = .@"attachment.operation_failed" };
+    runtime.log_sink = records.sink();
+
+    const first = try runtime.beginPreparing();
+    try lane.beginPreparedPaths(&runtime, 7, first, 1, missing);
+    queue.run();
+    lane.drainCompletions(&runtime, sink);
+    try std.testing.expectEqual(@as(?Rejection, .read_failed), results.rejected);
+    // The user cancels the next add before its worker opens anything.
+    const second = try runtime.beginPreparing();
+    try lane.beginPreparedPaths(&runtime, 8, second, 1, missing);
+    try std.testing.expect(lane.cancelStaging(8));
+    queue.run();
+    lane.drainCompletions(&runtime, sink);
+    try std.testing.expectEqual(@as(usize, 1), results.cancelled);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"attachment.operation_failed", .@"error", .{
+        .operation = "add",
+        .stage = "probe",
+        .reason = "read_failed",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .completion_id = 7,
+        .batch_id = first,
+        .path = .{
+            .bytes = missing.len,
+            .non_ascii = for (missing) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, missing, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
+}
 
 test "path probe reserves before copy and cancellation joins the writer" {
     var tmp = std.testing.tmpDir(.{});
@@ -635,7 +827,7 @@ test "path probe reserves before copy and cancellation joins the writer" {
     try std.testing.expect(runtime.release(ready[0].id));
 }
 
-test "one main-loop decode per image and turn; lane preserves original bytes and bounds transcoded pixels" {
+test "one worker decode per image and turn; lane preserves original bytes and bounds transcoded pixels" {
     const Harness = struct {
         main: std.Thread.Id,
         turn: usize = 0,
@@ -654,12 +846,11 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
         fn execute(self: *@This(), item: ExecutorJob) void {
             std.debug.assert(std.Thread.getCurrentId() != self.main);
             const job: *Job = @ptrCast(@alignCast(item.context));
-            if (job.phase == .rendered and !job.image.?.passthrough) {
-                std.debug.assert(job.image.?.original.len == 0);
-            }
             item.execute_fn(item.context);
             if (job.phase == .rendered) {
                 const work = job.image.?;
+                // The worker decoded: a transcoded original is gone already.
+                std.debug.assert(work.passthrough or work.original.len == 0);
                 std.debug.assert(work.buffer.len == 0 and work.thumbnail.bytes.len != 0);
                 std.debug.assert(work.model.len > 0 and work.model.len <= attachment.max_image_preview_bytes);
                 if (!work.passthrough) {
@@ -671,7 +862,7 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
         }
         fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            try std.testing.expectEqual(self.main, std.Thread.getCurrentId());
+            try std.testing.expect(self.main != std.Thread.getCurrentId());
             try self.decode_turns.append(std.testing.allocator, self.turn);
             if (std.mem.eql(u8, bytes, attachment.testing.webp)) {
                 try std.testing.expectEqual(@as(usize, 6), budget);

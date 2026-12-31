@@ -300,42 +300,131 @@ fn mcpProjectionRedacted(
     return false;
 }
 
+/// Why a server's row needs the person, in Product's terms: the wire value
+/// of a server's `diagnostic`. The Renderer words each code; every code is
+/// listed in the fixture both ends test against
+/// (frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture).
+pub const Diagnostic = enum {
+    runtime_outcome_unknown,
+    authorization_recovery_pending,
+    connection_capacity_full,
+    process_handshake_incomplete,
+    executable_missing,
+    executable_access_denied,
+    executable_invalid,
+    process_spawn_failed,
+    host_resources_unavailable,
+    process_stdio_closed,
+    process_close_timed_out,
+    refresh_not_scheduled,
+    refresh_paused,
+    catalog_expired,
+    configuration_not_applied,
+    catalog_unavailable,
+    catalog_not_observed,
+    credential_unavailable,
+    server_unavailable,
+    configuration_or_catalog_invalid,
+    /// The server answered HTTP 401 or 403 to the credential it was given,
+    /// or to none.
+    server_access_denied,
+};
+
+/// A server row's diagnostic: the first that holds, in this order.
+fn serverDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus, apply_status: McpApplyStatus) ?Diagnostic {
+    if (mcp.runtime_uncertain) return .runtime_outcome_unknown;
+    if (mcp.close_warning_server_id) |id| if (std.mem.eql(u8, id, server.id)) return .process_close_timed_out;
+    if (apply_status == .waiting_auth) return .authorization_recovery_pending;
+    if (apply_status == .capacity) return .connection_capacity_full;
+    if (status == .disconnected) return connectionLossDiagnostic(mcp, server);
+    if (status == .@"unreachable" or (status == .not_loaded and (apply_status == .failed or apply_status == .rejected)))
+        if (processDiagnostic(mcp, server)) |diagnostic| return diagnostic;
+    if (mcp.refresh_schedule_failed) return .refresh_not_scheduled;
+    if (mcp.refresh_paused) return .refresh_paused;
+    if (mcp.admission == .ready and !mcp.admissionFresh()) return .catalog_expired;
+    return switch (status) {
+        .not_loaded => if (apply_status == .failed or apply_status == .rejected)
+            .configuration_not_applied
+        else if (mcp.activation_failed)
+            .catalog_unavailable
+        else
+            .catalog_not_observed,
+        .ready, .disabled => null,
+        .needs_authentication => .credential_unavailable,
+        .@"unreachable" => .server_unavailable,
+        .invalid_catalog => .configuration_or_catalog_invalid,
+        .disconnected => unreachable,
+    };
+}
+
 /// A lost connection names its cause when the member's process reported one;
 /// a process that merely started says nothing about the loss. The phase of
 /// reconnection travels in `connectionRecovery`.
-fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) []const u8 {
+fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?Diagnostic {
     for (mcp.process_observations.items) |value| {
         if (!std.mem.eql(u8, value.server_id, server.id) or !std.mem.eql(u8, &value.source, &mcp_configuration.runtimeDescriptorFingerprint(server))) continue;
         switch (value.fact) {
             .pending, .spawned => {},
-            else => if (processDiagnostic(mcp, server)) |text| return text,
+            else => if (processDiagnostic(mcp, server)) |diagnostic| return diagnostic,
         }
     }
-    return "";
+    return null;
 }
 
 fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus) []const u8 {
     if (status != .disconnected) return "null";
     const loss = mcp.connectionLoss(server.id, &mcp_configuration.runtimeDescriptorFingerprint(server)).?;
+    if (loss.recovery_generation != null) return "\"reconnecting\"";
     // A paused catalog refreshes nothing until a refresh or an apply lifts it.
     return if (loss.exhausted or mcp.refresh_paused) "\"stopped\"" else "\"reconnecting\"";
 }
 
-fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?[]const u8 {
+fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?Diagnostic {
     for (mcp.process_observations.items) |value| {
         if (!std.mem.eql(u8, value.server_id, server.id) or !std.mem.eql(u8, &value.source, &mcp_configuration.runtimeDescriptorFingerprint(server))) continue;
-        return switch (value.fact) {
-            .pending => null,
-            .spawned => "The process started but did not complete the MCP handshake. Check its arguments and dependencies.",
-            .executable_missing => "The executable was not found. Check the command, installation and search path.",
-            .access_denied => "Permission to start the executable was denied. Check file and directory access.",
-            .invalid_executable => "The executable format is invalid for this platform. Check the selected program.",
-            .spawn_failed => "The process could not be started. Check the program and working directory.",
-            .host_resource_unavailable => "Host resources for the process are unavailable. Free resources and retry the connection.",
-            .stdio_closed => "The process started, then its STDIO closed. Check its arguments and dependencies.",
-        };
+        return processFactDiagnostic(value.fact);
     }
     return null;
+}
+
+/// A STDIO process fact's reason code: one mapping for a server row and for
+/// a connection test, so both say the same of the same fact.
+fn processFactDiagnostic(fact: mcp_configuration.ProcessFact) ?Diagnostic {
+    return switch (fact) {
+        .pending => null,
+        .spawned => .process_handshake_incomplete,
+        .executable_missing => .executable_missing,
+        .access_denied => .executable_access_denied,
+        .invalid_executable => .executable_invalid,
+        .spawn_failed => .process_spawn_failed,
+        .host_resource_unavailable => .host_resources_unavailable,
+        .stdio_closed => .process_stdio_closed,
+        .close_timed_out => .process_close_timed_out,
+    };
+}
+
+/// Why a connection test could not use its server. A process fact names the
+/// STDIO cause; an HTTP 401 or 403 is a refusal of access; any other failure,
+/// with or without a failing status, is a server that could not be used.
+fn connectionTestDiagnostic(failure: mcp_state.McpConnectionTestFailure) Diagnostic {
+    if (failure.process) |fact| if (processFactDiagnostic(fact)) |diagnostic| return diagnostic;
+    if (failure.http_status) |status| if (status == 401 or status == 403) return .server_access_denied;
+    return .server_unavailable;
+}
+
+fn writeConnectionTest(writer: *std.Io.Writer, connection_test: ?mcp_state.McpConnectionTest) std.Io.Writer.Error!void {
+    const test_state = connection_test orelse
+        return writer.writeAll(",\"connectionTest\":{\"status\":\"untested\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}");
+    const result = test_state.result orelse
+        return writer.writeAll(",\"connectionTest\":{\"status\":\"testing\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}");
+    switch (result) {
+        .connected => |counts| try writer.print(",\"connectionTest\":{{\"status\":\"connected\",\"toolCount\":{d},\"issueCount\":{d},\"diagnostic\":null,\"httpStatus\":null}}", .{ counts.tool_count, counts.issue_count }),
+        .failed => |failure| {
+            try writer.print(",\"connectionTest\":{{\"status\":\"failed\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":\"{s}\",\"httpStatus\":", .{@tagName(connectionTestDiagnostic(failure))});
+            if (failure.http_status) |status| try writer.print("{d}}}", .{status}) else try writer.writeAll("null}");
+        },
+        .unavailable => try writer.writeAll(",\"connectionTest\":{\"status\":\"unavailable\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}"),
+    }
 }
 
 fn mcpSecretSlotReady(
@@ -608,6 +697,33 @@ fn writeMcpTool(
     }) catch return error.SnapshotTooLarge;
 }
 
+/// Whether the saved connectors are known: a write whose outcome is unknown
+/// may have left others.
+fn registryTrusted(inspection: mcp_configuration.ManagementInspection) bool {
+    return inspection.health != .outcome_unknown and
+        (inspection.desired_generation != null or inspection.health == .ready);
+}
+
+/// The names tool calls are shown under, by the namespace their records keep,
+/// for every page. A connector without a name that can be shown is left out:
+/// its identity is not one.
+pub fn writeConnectors(writer: *std.Io.Writer, state: *const mcp_state.McpProductState, text: TextProjection) Error!void {
+    writer.writeByte('[') catch return error.SnapshotTooLarge;
+    var count: usize = 0;
+    if (state.management) |*management| if (registryTrusted(management.inspect())) if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
+        // A hidden part would leave the namespace matching no record, or two
+        // of them alike.
+        if (!mcp_configuration.publishableProductText(server.display_name) or text.containsSensitive(server.namespace)) continue;
+        writer.writeAll(if (count == 0) "{\"namespace\":" else ",{\"namespace\":") catch return error.SnapshotTooLarge;
+        count += 1;
+        try text.writeJson(writer, server.namespace);
+        writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, server.display_name);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    };
+    writer.writeByte(']') catch return error.SnapshotTooLarge;
+}
+
 pub fn writeProjection(
     writer: *std.Io.Writer,
     input: Input,
@@ -623,8 +739,7 @@ pub fn writeProjection(
         return;
     };
     const inspection = management.inspect();
-    const trusted = inspection.health != .outcome_unknown and
-        (inspection.desired_generation != null or inspection.health == .ready);
+    const trusted = registryTrusted(inspection);
     const registry = if (trusted) management.desiredRegistry() else null;
     const projection_redacted = mcpProjectionRedacted(input.text, mcp, registry);
     writer.print("{{\"availability\":\"{s}\",\"managementHealth\":\"{s}\",\"operation\":\"{s}\",\"configurationApply\":\"{s}\",\"authorizationOperation\":", .{
@@ -689,7 +804,7 @@ pub fn writeProjection(
             connection_safe,
             projected_auth_mode,
         );
-        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"safeDiagnostic\":", .{
+        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"diagnostic\":", .{
             if (!connection_safe or server.connection_approval == null)
                 "unapproved"
             else
@@ -704,48 +819,17 @@ pub fn writeProjection(
             connectionRecovery(mcp, server, status),
             mcpNewTaskAccess(mcp, server.id),
         }) catch return error.SnapshotTooLarge;
-        try input.text.writeJson(writer, if (mcp.runtime_uncertain)
-            "Runtime configuration outcome is unknown."
-        else if (apply_status == .waiting_auth)
-            "Authorization recovery is pending. The connection will retry automatically."
-        else if (apply_status == .capacity)
-            "MCP connection capacity is full."
-        else if (status == .disconnected)
-            connectionLossDiagnostic(mcp, server)
-        else if ((status == .@"unreachable" or (status == .not_loaded and (apply_status == .failed or apply_status == .rejected))) and processDiagnostic(mcp, server) != null)
-            processDiagnostic(mcp, server).?
-        else if (mcp.refresh_schedule_failed)
-            "Automatic refresh could not be scheduled."
-        else if (mcp.refresh_paused)
-            "Tool catalog refresh paused after repeated failures."
-        else if (mcp.admission == .ready and !mcp.admissionFresh())
-            "Tool catalog expired"
-        else switch (status) {
-            .not_loaded => if (apply_status == .failed or apply_status == .rejected)
-                "Configuration changes were not applied."
-            else if (mcp.activation_failed)
-                "Tool catalog is unavailable."
-            else
-                "No current tool catalog observation",
-            .ready, .disabled => "",
-            .needs_authentication => "Credential is unavailable",
-            .@"unreachable" => "Server is unavailable",
-            .invalid_catalog => "Configuration or catalog is invalid",
-            .disconnected => unreachable,
-        });
+        // A reason code the Renderer words in the person's language, or
+        // null: Product writes no sentence (docs/renderer-bridge-contract.md).
+        if (serverDiagnostic(mcp, server, status, apply_status)) |diagnostic|
+            writer.print("\"{s}\"", .{@tagName(diagnostic)}) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         const connection_test = if (mcp.connection_test) |test_state|
             if (std.mem.eql(u8, test_state.serverId(), server.id)) test_state else null
         else
             null;
-        if (connection_test) |test_state|
-            writer.print(",\"connectionTest\":{{\"status\":\"{s}\",\"toolCount\":{d},\"issueCount\":{d}}}", .{
-                @tagName(test_state.state),
-                test_state.tool_count,
-                test_state.issue_count,
-            }) catch return error.SnapshotTooLarge
-        else
-            writer.writeAll(",\"connectionTest\":{\"status\":\"untested\",\"toolCount\":0,\"issueCount\":0}") catch
-                return error.SnapshotTooLarge;
+        writeConnectionTest(writer, connection_test) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"authorizationFailure\":") catch return error.SnapshotTooLarge;
         if (connection_safe)
             try writeAuthorizationFailure(writer, input.text, mcp, server.id)
@@ -785,11 +869,117 @@ pub fn writeProjection(
         };
         writer.print("],\"taskReferenceCount\":{d},\"applyStatus\":\"{s}\"}}", .{ taskReferenceCount(mcp, server.id), @tagName(apply_status) }) catch return error.SnapshotTooLarge;
     }
-    writer.print("],\"retainedMemberCount\":{d},\"applyFailureCount\":{d},\"runtimeUncertain\":{},\"runtimeTimeoutLimitMs\":{d}}}", .{ if (trusted) retainedMemberCount(mcp) else 0, if (trusted) applyFailureCount(mcp) else 0, trusted and mcp.runtime_uncertain, mcp_configuration.max_management_timeout_ms }) catch return error.SnapshotTooLarge;
+    writer.print("],\"retainedMemberCount\":{d},\"applyFailureCount\":{d},\"runtimeUncertain\":{},\"runtimeTimeoutLimitMs\":{d},\"closeWarning\":", .{ if (trusted) retainedMemberCount(mcp) else 0, if (trusted) applyFailureCount(mcp) else 0, trusted and mcp.runtime_uncertain, mcp_configuration.max_management_timeout_ms }) catch return error.SnapshotTooLarge;
+    if (if (trusted) mcp.close_warning_server_id else null) |id| {
+        writer.writeAll("{\"serverId\":") catch return error.SnapshotTooLarge;
+        try input.text.writeJson(writer, id);
+        writer.print(",\"serial\":\"{d}\"}}", .{mcp.close_warning_serial}) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// ManageMcp's list for the model: each server's public facts, derived as
+/// the projection derives them. Never a secret, a URL path or query, an
+/// argument, or text the server itself wrote. Servers that do not fit in
+/// the writer are left out and `truncated` says so.
+pub fn writeModelList(writer: *std.Io.Writer, input: Input) Error!void {
+    const closing = "],\"truncated\":false}";
+    const closing_truncated = "],\"truncated\":true}";
+    const mcp = input.state orelse return error.SnapshotTooLarge;
+    const management = if (mcp.management) |*value| value else return error.SnapshotTooLarge;
+    const inspection = management.inspect();
+    if (inspection.health != .ready) return error.SnapshotTooLarge;
+    const servers = if (management.desiredRegistry()) |registry| registry.servers else &.{};
+    writer.writeAll("{\"servers\":[") catch return error.SnapshotTooLarge;
+    var entry_storage: [8 * 1024]u8 = undefined;
+    var written: usize = 0;
+    var truncated = false;
+    for (servers) |server| {
+        var entry = std.Io.Writer.fixed(&entry_storage);
+        writeModelServer(&entry, input.text, mcp, management, server) catch {
+            truncated = true;
+            continue;
+        };
+        const separator: usize = if (written != 0) 1 else 0;
+        if (writer.unusedCapacityLen() < separator + entry.buffered().len + closing_truncated.len) {
+            truncated = true;
+            break;
+        }
+        if (written != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        writer.writeAll(entry.buffered()) catch return error.SnapshotTooLarge;
+        written += 1;
+    }
+    writer.writeAll(if (truncated) closing_truncated else closing) catch return error.SnapshotTooLarge;
+}
+
+fn writeModelServer(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    mcp: *const mcp_state.McpProductState,
+    management: *const mcp_configuration.ManagementPort,
+    server: mcp_configuration.ServerWire,
+) Error!void {
+    const status = mcpDesiredServerRuntimeStatus(mcp, server);
+    const apply_status = serverApplyStatus(mcp, server);
+    const problem = mcp_configuration.serverProblem(server, management.limits);
+    const connection_safe = !mcpConnectionContainsSensitiveText(text, server) and
+        (problem == null or problem.? == .invalid_connection_approval);
+    const stdio = !std.mem.eql(u8, server.transport.kind, "streamable_http");
+    writer.writeAll("{\"name\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, if (mcp_configuration.publishableProductText(server.display_name)) server.display_name else server.id);
+    writer.print(",\"transport\":\"{s}\",", .{if (stdio) "stdio" else "http"}) catch return error.SnapshotTooLarge;
+    if (stdio) {
+        writer.writeAll("\"command\":") catch return error.SnapshotTooLarge;
+        if (connection_safe) if (server.transport.command) |command| {
+            // The executable, as configured, at most 256 bytes.
+            var end = @min(command.len, 256);
+            while (end < command.len and end != 0 and command[end] & 0xc0 == 0x80) end -= 1;
+            try text.writeJson(writer, command[0..end]);
+        } else writer.writeAll("null") catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    } else {
+        writer.writeAll("\"origin\":") catch return error.SnapshotTooLarge;
+        const origin = if (connection_safe) mcp_configuration.transportOrigin(server.transport, management.limits.max_url_bytes) else null;
+        if (origin) |value| try text.writeJson(writer, value) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    }
+    writer.print(",\"enabled\":{},\"status\":\"{s}\",\"newTasks\":\"{s}\",\"auth\":\"{s}\",\"problem\":", .{
+        mcp_configuration.serverEnabled(server),
+        @tagName(status),
+        mcpNewTaskAccess(mcp, server.id),
+        if (connection_safe) mcpAuthorizationStatus(mcp, management, server) else "not_required",
+    }) catch return error.SnapshotTooLarge;
+    if (serverDiagnostic(mcp, server, status, apply_status)) |diagnostic|
+        writer.print("\"{s}\"", .{@tagName(diagnostic)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"tools\":{{\"allowed\":{d},\"found\":", .{server.tools.len}) catch return error.SnapshotTooLarge;
+    if (mcp.activation) |activation| if (activationServerIndex(mcp, server)) |index| {
+        const bound = activation.serverHealth()[index];
+        var found: usize = 0;
+        for (activation.catalogTools()) |tool| {
+            if (std.mem.eql(u8, &tool.binding_identity, &bound.binding_identity)) found += 1;
+        }
+        writer.print("{d}", .{found}) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll("},\"install\":") catch return error.SnapshotTooLarge;
+    if (server.installation) |operation| {
+        writer.print("{{\"phase\":\"{s}\",\"failure\":", .{if (operation.stop_pending) "cancelling" else @tagName(operation.phase)}) catch return error.SnapshotTooLarge;
+        if (operation.failure) |failure| writer.print("\"{s}\"", .{@tagName(failure)}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"missing\":[") catch return error.SnapshotTooLarge;
+        if (operation.phase == .needs_credentials and std.mem.eql(u8, server.auth.kind, "static")) {
+            var missing: usize = 0;
+            for (if (stdio) server.transport.environment else server.transport.headers) |slot| if (slot.credential_ref == null) {
+                if (missing != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+                missing += 1;
+                try text.writeJson(writer, slot.name);
+            };
+        }
+        writer.writeAll("]}") catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 const unavailable_projection =
-    "{\"availability\":\"unavailable\",\"managementHealth\":\"unavailable\",\"operation\":\"idle\",\"configurationApply\":\"idle\",\"authorizationOperation\":{\"kind\":\"idle\"},\"desiredGeneration\":null,\"runtimeAlignment\":\"unknown\",\"redacted\":false,\"servers\":[],\"retainedMemberCount\":0,\"applyFailureCount\":0,\"runtimeUncertain\":false,\"runtimeTimeoutLimitMs\":" ++ std.fmt.comptimePrint("{d}", .{mcp_configuration.max_management_timeout_ms}) ++ "}";
+    "{\"availability\":\"unavailable\",\"managementHealth\":\"unavailable\",\"operation\":\"idle\",\"configurationApply\":\"idle\",\"authorizationOperation\":{\"kind\":\"idle\"},\"desiredGeneration\":null,\"runtimeAlignment\":\"unknown\",\"redacted\":false,\"servers\":[],\"retainedMemberCount\":0,\"applyFailureCount\":0,\"runtimeUncertain\":false,\"runtimeTimeoutLimitMs\":" ++ std.fmt.comptimePrint("{d}", .{mcp_configuration.max_management_timeout_ms}) ++ ",\"closeWarning\":null}";
 
 test "Product MCP View preserves the unavailable snapshot bytes" {
     const Text = struct {

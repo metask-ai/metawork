@@ -11,7 +11,7 @@ extern fn XML_SetStartDoctypeDeclHandler(Parser, *const fn (*anyopaque, [*:0]con
 extern fn XML_Parse(Parser, [*]const u8, c_int, c_int) c_int;
 extern fn XML_StopParser(Parser, u8) c_int;
 
-pub const Ns = enum { none, word, sheet, presentation, drawing, package_rel, rel, other };
+pub const Ns = enum { none, word, sheet, presentation, drawing, package_rel, rel, compatibility, other };
 pub const Name = struct {
     ns: Ns,
     local: []const u8,
@@ -31,6 +31,7 @@ pub const Name = struct {
             .{ Ns.rel, "officeDocument/2006/relationships", "officeDocument/relationships" },
         };
         inline for (families) |family| if (std.mem.eql(u8, uri, "http://schemas.openxmlformats.org/" ++ family[1]) or std.mem.eql(u8, uri, "http://purl.oclc.org/ooxml/" ++ family[2])) return .{ .ns = family[0], .local = raw[at + 1 ..] };
+        if (std.mem.eql(u8, uri, "http://schemas.openxmlformats.org/markup-compatibility/2006")) return .{ .ns = .compatibility, .local = raw[at + 1 ..] };
         return .{ .ns = if (std.mem.eql(u8, uri, "http://schemas.openxmlformats.org/package/2006/relationships")) .package_rel else .other, .local = raw[at + 1 ..] };
     }
 };
@@ -47,6 +48,12 @@ pub const Element = struct {
     }
 };
 
+/// Markup compatibility (ECMA-376 Part 3): an `mc:AlternateContent` holds the
+/// same content more than once, in `mc:Choice` branches and an `mc:Fallback`.
+/// Only its first branch reaches a visitor; the others are skipped whole, as a
+/// consumer that understands the first one does.
+const max_alternates = 32;
+
 pub fn Stream(comptime Visitor: type) type {
     return struct {
         parser: Parser,
@@ -55,6 +62,12 @@ pub fn Stream(comptime Visitor: type) type {
         depth: usize = 0,
         stopped: bool = false,
         failure: ?anyerror = null,
+        /// Depths of the open `mc:AlternateContent` elements, and whether
+        /// each has already passed one branch on.
+        alternates: [max_alternates]struct { depth: usize, taken: bool } = undefined,
+        open_alternates: usize = 0,
+        /// The depth of a skipped branch, while inside it.
+        skipping: ?usize = null,
 
         const Self = @This();
         pub fn init(visitor: *Visitor, root: Name) !Self {
@@ -83,20 +96,42 @@ pub fn Stream(comptime Visitor: type) type {
         fn start(ctx: *anyopaque, raw: [*:0]const u8, attrs: [*]const ?[*:0]const u8) callconv(.c) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (self.stopped) return;
-            const name = Name.decode(std.mem.span(raw));
-            if (self.depth == 0 and !name.is(self.root.ns, self.root.local)) return self.stop(error.InvalidDocument);
             self.depth += 1;
+            if (self.skipping != null) return;
+            const name = Name.decode(std.mem.span(raw));
+            if (self.depth == 1 and !name.is(self.root.ns, self.root.local)) return self.stop(error.InvalidDocument);
+            if (name.ns == .compatibility) {
+                if (std.mem.eql(u8, name.local, "AlternateContent")) {
+                    if (self.open_alternates == max_alternates) return self.stop(error.SizeLimit);
+                    self.alternates[self.open_alternates] = .{ .depth = self.depth, .taken = false };
+                    self.open_alternates += 1;
+                } else if (self.open_alternates != 0 and (std.mem.eql(u8, name.local, "Choice") or std.mem.eql(u8, name.local, "Fallback"))) {
+                    const parent = &self.alternates[self.open_alternates - 1];
+                    if (parent.depth + 1 == self.depth) {
+                        if (parent.taken) {
+                            self.skipping = self.depth;
+                            return;
+                        }
+                        parent.taken = true;
+                    }
+                }
+            }
             self.visitor.start(.{ .name = name, .attributes = attrs }, self.depth) catch |err| self.stop(err);
         }
         fn end(ctx: *anyopaque, raw: [*:0]const u8) callconv(.c) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (self.stopped) return;
+            defer self.depth -= 1;
+            if (self.skipping) |depth| {
+                if (depth == self.depth) self.skipping = null;
+                return;
+            }
+            if (self.open_alternates != 0 and self.alternates[self.open_alternates - 1].depth == self.depth) self.open_alternates -= 1;
             if (@hasDecl(Visitor, "end")) self.visitor.end(Name.decode(std.mem.span(raw)), self.depth) catch |err| self.stop(err);
-            self.depth -= 1;
         }
         fn text(ctx: *anyopaque, raw: [*]const u8, len: c_int) callconv(.c) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (!self.stopped and @hasDecl(Visitor, "text")) self.visitor.text(raw[0..@intCast(len)], self.depth) catch |err| self.stop(err);
+            if (!self.stopped and self.skipping == null and @hasDecl(Visitor, "text")) self.visitor.text(raw[0..@intCast(len)], self.depth) catch |err| self.stop(err);
         }
         fn doctype(ctx: *anyopaque, _: [*:0]const u8, _: ?[*:0]const u8, _: ?[*:0]const u8, _: c_int) callconv(.c) void {
             const self: *Self = @ptrCast(@alignCast(ctx));

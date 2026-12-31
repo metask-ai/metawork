@@ -1,7 +1,7 @@
 // The Settings page for view tests, driven by one set of props.
 //
 // The page is the app layer's shell, and each section is its feature's
-// view (plan D8): app/settings/Settings.tsx composes them from the App's
+// view: app/settings/Settings.tsx composes them from the App's
 // hooks. The tests drive the views through props instead, so this returns a
 // component that takes the props the page took before it was split, and
 // gives each to the shell or to the view that now owns it. It composes the
@@ -75,6 +75,7 @@ export async function loadSettingsPage(vite) {
       initialSection: props.initialSection,
       onBack: props.onBack,
       general: createElement(GeneralSettings, {
+        readFailed: props.settingsReadFailed ?? false,
         legacyImport: props.legacyImport,
         automaticWorkspaceRoot: createElement(AutomaticWorkspaceRootSetting, {
           root: props.automaticWorkspaceRoot,
@@ -90,6 +91,7 @@ export async function loadSettingsPage(vite) {
       account: createElement(AccountSettingsContent, {
         account: props.account,
         metaskStopTargets: props.metaskStopTargets,
+        accountNotice: props.accountNotice,
         accountFeedback: props.accountFeedback,
         accountDiagnostics: props.accountDiagnostics,
         disabled: props.disabled,
@@ -109,7 +111,6 @@ export async function loadSettingsPage(vite) {
         customProviderCapabilities: props.customProviderCapabilities,
         disabled: props.disabled,
         executionDisabled: props.executionDisabled,
-        onResetModels: props.onResetModels,
         onCreateCustomProvider: props.onCreateCustomProvider,
         onCreateBuiltinProvider: props.onCreateBuiltinProvider,
         onSaveCustomModel: props.onSaveCustomModel,

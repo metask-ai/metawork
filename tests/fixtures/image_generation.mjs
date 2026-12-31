@@ -57,11 +57,156 @@ const trace = (event) =>
 const mp4 = mode.startsWith("video")
   ? readFileSync(new URL("./generated-video.mp4", import.meta.url))
   : null;
+const mp3 = mode.startsWith("audio")
+  ? readFileSync(new URL("./generated-audio.mp3", import.meta.url))
+  : null;
 let active = 0;
 let imageCalls = 0;
 let dialogueCalls = 0;
 let videoPolls = 0;
+let videosCreated = 0;
+let pictureDownloads = 0;
+// Where a "picture" mode's answer says its picture is: the test's transport
+// brings the made-up HTTPS origin here.
+const picturePath = "/out/a.png?Expires=1&Signature=synthetic-signature";
+let videoDownloads = 0;
 const pending = [];
+let paired = false;
+// The gateway's own error answer (writeOAIError): JSON, code null.
+function gatewayError(response, status, type, message) {
+  response.writeHead(status, { "content-type": "application/json" });
+  return response.end(
+    JSON.stringify({ error: { message, type, code: null } }) + "\n",
+  );
+}
+// An Anthropic answer that asks for one tool call, asking for `calls` of the
+// same side by side.
+function withParallelCalls(body, calls) {
+  const events = body
+    .trim()
+    .split("\n\n")
+    .map((line) => JSON.parse(line.slice(6)));
+  const call = events.slice(1, 4);
+  for (let index = 1; index < calls; index++)
+    events.splice(
+      1 + 3 * index,
+      0,
+      ...call.map((event) => ({
+        ...event,
+        index,
+        ...(event.content_block && {
+          content_block: {
+            ...event.content_block,
+            id: `parallel_${index + 1}`,
+          },
+        }),
+      })),
+    );
+  return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+}
+// The whole create request, byte for byte: seedance-2.0-fast's parameters,
+// lowercase resolution, no audio field. "video-lengths" asks for a length and
+// a shape: first a length the model list rules out, then one it allows.
+const askedLengths = [30, 10];
+const videoCreateBody = JSON.stringify({
+  model: "seedance-2.0-fast",
+  input: { prompt: "A black screen" },
+  parameters:
+    mode === "video-lengths"
+      ? { duration: askedLengths[1], resolution: "720p", ratio: "9:16" }
+      : { duration: 5, resolution: "720p", ratio: "16:9" },
+});
+// The whole audio request: the gateway refuses any field besides these.
+const audioCreateBody = JSON.stringify({
+  model: "seed-audio-1.5",
+  generation_mode: "audio_generation",
+  prompt: "One voice says hello.",
+  response_format: "mp3",
+});
+// Where a finished audio job says its file is, on a server that is no part
+// of the gateway: the test's transport brings the made-up HTTPS origin here.
+const audioPath = "/out/a.mp3?Expires=1&Signature=synthetic-signature";
+let audioPolls = 0;
+let audioDownloads = 0;
+function audioJob(request, response, body) {
+  if (!mp3 || request.headers.authorization !== "Bearer synthetic-image-key")
+    throw Error("audio credential or fixture mode");
+  const id = "aud_fixture";
+  const answer = (status, value) => {
+    response.writeHead(status, { "content-type": "application/json" });
+    return response.end(JSON.stringify(value));
+  };
+  if (request.method === "POST" && request.url === "/v1/audio/generations") {
+    if (body !== audioCreateBody) throw Error(`audio payload ${body}`);
+    trace({ kind: "audio_create" });
+    if (mode === "audio-lost") return request.socket.destroy();
+    return answer(202, { id, object: "audio.generation", status: "queued" });
+  }
+  if (request.method !== "GET" || body || !request.url.endsWith(`/${id}`))
+    throw Error("audio read");
+  trace({ kind: "audio_poll" });
+  audioPolls++;
+  if (mode === "audio-poll-hold" || (mode === "audio-poll" && audioPolls === 1))
+    return answer(200, { id, status: "processing", files: [] });
+  // A passing failure of the query itself.
+  if (mode === "audio-poll" && audioPolls === 2) return answer(502, {});
+  return answer(200, {
+    id,
+    status: "completed",
+    duration_ms: 1000,
+    files: [
+      {
+        type: "audio",
+        role: "audio",
+        url: `https://files.fixture.invalid${audioPath}`,
+        duration_ms: 1000,
+      },
+    ],
+  });
+}
+function audioFile(request, response) {
+  audioDownloads++;
+  trace({
+    kind: "audio_download",
+    method: request.method,
+    // Nothing the caller holds may come along.
+    credentials: Boolean(
+      request.headers.authorization ||
+      request.headers["proxy-authorization"] ||
+      request.headers.cookie ||
+      request.headers["x-api-key"],
+    ),
+    acceptEncoding: request.headersDistinct["accept-encoding"],
+  });
+  if (mode === "audio-expired") {
+    response.writeHead(403);
+    return response.end("<Error><Code>AccessDenied</Code></Error>");
+  }
+  const send = (bytes, length = bytes.length) => {
+    response.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-length": length,
+    });
+    return response.write(bytes);
+  };
+  if (mode === "audio-page") {
+    send(Buffer.from("<html>Not the file</html>"));
+    return response.end();
+  }
+  // Said to be past the limit, and never sent.
+  if (mode === "audio-large") return send(mp3, 65 * 1024 * 1024);
+  const half = mp3.subarray(0, mp3.length >> 1);
+  if (mode === "audio-broken" && audioDownloads === 1) {
+    send(half, mp3.length);
+    return setTimeout(() => request.socket.destroy(), 20);
+  }
+  if (mode === "audio-hold") {
+    response.on("close", () => trace({ kind: "audio_closed" }));
+    return send(half, mp3.length);
+  }
+  send(mp3);
+  return response.end();
+}
 function image(response) {
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
@@ -76,30 +221,66 @@ function image(response) {
     }),
   );
 }
+// The picture's own server, no part of the gateway.
+function picture(request, response) {
+  pictureDownloads++;
+  trace({
+    kind: "picture_download",
+    method: request.method,
+    // Nothing the caller holds may come along.
+    credentials: Boolean(
+      request.headers.authorization ||
+      request.headers["proxy-authorization"] ||
+      request.headers.cookie ||
+      request.headers["x-api-key"],
+    ),
+    acceptEncoding: request.headersDistinct["accept-encoding"],
+  });
+  if (mode === "picture-missing") {
+    response.writeHead(404);
+    return response.end("<Error><Code>NoSuchKey</Code></Error>");
+  }
+  if (mode === "picture-redirect") {
+    response.writeHead(302, {
+      location: `http://127.0.0.1:${server.address().port}/forbidden`,
+    });
+    return response.end();
+  }
+  response.writeHead(200, {
+    "content-type": "image/png",
+    "content-length": png.length,
+  });
+  const half = png.subarray(0, png.length >> 1);
+  if (mode === "picture-broken" && pictureDownloads === 1)
+    return response.write(half, () => request.socket.destroy());
+  if (mode === "picture-hold") {
+    response.on("close", () => trace({ kind: "picture_closed" }));
+    return response.write(half);
+  }
+  response.end(png);
+}
 const server = createServer(async (request, response) => {
   try {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
+    if (request.url === picturePath) return picture(request, response);
+    if (request.url === audioPath) return audioFile(request, response);
+    if (request.url.startsWith("/v1/audio/generations"))
+      return audioJob(request, response, Buffer.concat(chunks).toString());
     if (request.url === "/v1/videos" || request.url.startsWith("/v1/videos/")) {
       const videoAcceptEncoding = request.headersDistinct["accept-encoding"];
       const videoToken =
-        mode === "video-product" && request.method === "GET"
+        mode.startsWith("video-product") && request.method === "GET"
           ? "synthetic-image-key-b"
           : "synthetic-image-key";
       if (!mp4 || request.headers.authorization !== `Bearer ${videoToken}`)
         throw Error("video credential or fixture mode");
-      const id = "video_fixture";
+      const [, second = ""] =
+        /^\/v1\/videos\/video_fixture(_2)?(?:\/|$)/.exec(request.url) ?? [];
+      const id = `video_fixture${second}`;
       if (request.method === "POST" && request.url === "/v1/videos") {
-        const video = JSON.parse(Buffer.concat(chunks));
-        if (
-          video.model !== "wan3.0-video-prime" ||
-          video.input?.prompt !== "A black screen" ||
-          video.parameters?.duration !== 5 ||
-          video.parameters.resolution !== "720P" ||
-          video.parameters.ratio !== "16:9" ||
-          video.parameters.audio !== true
-        )
-          throw Error("video payload");
+        const video = Buffer.concat(chunks).toString();
+        if (video !== videoCreateBody) throw Error(`video payload ${video}`);
         trace({ kind: "video_create", videoAcceptEncoding });
         if (mode === "video-hold") {
           setTimeout(() => response.destroy(), 10_000).unref();
@@ -107,7 +288,11 @@ const server = createServer(async (request, response) => {
         }
         if (mode === "video-repeat") return request.socket.destroy();
         response.writeHead(200, { "content-type": "application/json" });
-        return response.end(JSON.stringify({ task_id: id, status: "queued" }));
+        const created =
+          mode === "video-product-pair" && videosCreated++ ? `${id}_2` : id;
+        return response.end(
+          JSON.stringify({ task_id: created, status: "queued" }),
+        );
       }
       if (request.method !== "GET" || chunks.length)
         throw Error("video read method");
@@ -131,17 +316,37 @@ const server = createServer(async (request, response) => {
           return response.end();
         }
         response.writeHead(200, { "content-type": "application/json" });
+        // The second of two is not made before the test says so.
+        if (second && !existsSync(join(dirname(tracePath), "second-video")))
+          return response.end(JSON.stringify({ id, status: "in_progress" }));
         return response.end(
           JSON.stringify({
             id,
             status: "completed",
             metadata: { url: "https://ignored.invalid/clip.mp4" },
+            ...(mode === "video-lengths" && { seconds: 10.04, ratio: "9:16" }),
           }),
         );
       }
       if (request.url !== `/v1/videos/${id}/content`)
         throw Error("video read path");
       trace({ kind: "video_download", videoAcceptEncoding });
+      videoDownloads++;
+      // A job the gateway reports complete before it can serve the video.
+      if (mode === "video-download-not-ready" && videoDownloads <= 2)
+        return gatewayError(
+          response,
+          409,
+          "invalid_request_error",
+          "video is not ready",
+        );
+      if (mode === "video-download-missing")
+        return gatewayError(
+          response,
+          404,
+          "invalid_request_error",
+          "video task not found",
+        );
       if (mode === "video-repeat-download-reset") {
         const marker = join(dirname(tracePath), "reset-video-download");
         const socket = request.socket;
@@ -162,10 +367,13 @@ const server = createServer(async (request, response) => {
         });
         return response.write(mp4.subarray(0, 64));
       }
-      if (mode === "video-download-failed") {
-        response.writeHead(502);
-        return response.end();
-      }
+      if (mode === "video-download-failed")
+        return gatewayError(
+          response,
+          502,
+          "server_error",
+          "upstream video fetch failed",
+        );
       if (mode === "video-download-short") {
         response.writeHead(200, {
           "content-type": "video/mp4",
@@ -200,7 +408,7 @@ const server = createServer(async (request, response) => {
       if (
         !["fixture-image", "qwen-image-3.0-pro"].includes(payload.model) ||
         payload.n !== 1 ||
-        payload.response_format !== "b64_json" ||
+        payload.response_format !== "url" ||
         typeof payload.prompt !== "string"
       )
         throw Error("image payload");
@@ -210,7 +418,13 @@ const server = createServer(async (request, response) => {
         kind: "image",
         method: request.method,
         path: request.url,
-        payload,
+        // The start of each picture says which one it is.
+        payload: payload.images
+          ? {
+              ...payload,
+              images: payload.images.map((url) => url.slice(0, 64)),
+            }
+          : payload,
         credentialMatched: true,
         active,
         imageCalls,
@@ -221,9 +435,15 @@ const server = createServer(async (request, response) => {
       });
       if (mode === "hold") return;
       if (mode === "deadline-mixed" && imageCalls === 1) return;
+      // A request after the first pair, which waited for its memory, is
+      // answered at once.
+      if (mode === "concurrent-quota" && paired) return image(response);
       if (["concurrent", "concurrent-quota", "cross-session"].includes(mode)) {
         pending.push(response);
-        if (pending.length === 2) pending.splice(0).forEach(image);
+        if (pending.length === 2) {
+          paired = true;
+          pending.splice(0).forEach(image);
+        }
         return;
       }
       if (mode === "drop-first" && imageCalls === 1)
@@ -256,13 +476,259 @@ const server = createServer(async (request, response) => {
             ],
           }),
         );
+      if (mode.startsWith("picture")) {
+        const url = {
+          "picture-data": `data:image/png;base64,${png.toString("base64")}`,
+          "picture-http": `http://pictures.fixture.invalid${picturePath}`,
+        }[mode];
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            data: [
+              {
+                b64_json: "",
+                url: url ?? `https://pictures.fixture.invalid${picturePath}`,
+              },
+            ],
+          }),
+        );
+      }
       if (mode === "bad-json") return response.end("{");
       if (mode === "bad-base64")
         return response.end(JSON.stringify({ data: [{ b64_json: "!!!" }] }));
       if (mode === "oversized") return response.end("x".repeat(140 * 1024));
       return image(response);
     }
+    // A Session from before PresentFiles calls DeliverFile once; the same
+    // conversation, restored under PresentFiles, then only answers. Either
+    // protocol carries the earlier call in its history.
+    if (mode === "present-legacy-name") {
+      const protocol =
+        request.url === "/v1/chat/completions"
+          ? "chat"
+          : request.url === "/v1/messages"
+            ? "anthropic"
+            : null;
+      if (!protocol) throw Error("unexpected target");
+      const offered = (payload.tools ?? []).map(
+        (tool) => tool.function?.name ?? tool.name,
+      );
+      const history = payload.messages.flatMap((message) =>
+        protocol === "chat"
+          ? (message.tool_calls ?? []).map((call) => call.function.name)
+          : Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+      );
+      const resultCount = payload.messages.flatMap((message) =>
+        protocol === "chat"
+          ? message.role === "tool"
+            ? [message]
+            : []
+          : Array.isArray(message.content)
+            ? message.content.filter((part) => part.type === "tool_result")
+            : [],
+      ).length;
+      trace({
+        kind: "present-legacy",
+        protocol,
+        offered,
+        offered_legacy: offered.includes("DeliverFile"),
+        history,
+        results: resultCount,
+      });
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        offered.includes("DeliverFile") && !history.length
+          ? protocolToolSse(protocol, payload.messages.length, "DeliverFile", {
+              path: "result.docx",
+            })
+          : protocolTextSse(protocol, "legacy presentation fixture completed"),
+      );
+    }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
+    // Two identical path-less Reads in one turn, as a model sent them in
+    // 0.3.9: each asks for permission with the same name and arguments.
+    if (mode === "identical-reads") {
+      const blocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const results = blocks.filter((p) => p.type === "tool_result");
+      trace({
+        kind: "dialogue_request",
+        stream: payload.stream === true,
+        reads: blocks.filter((p) => p.type === "tool_use" && p.name === "Read")
+          .length,
+        results: results.map((result) => ({
+          id: result.tool_use_id,
+          is_error: result.is_error === true,
+          text: (typeof result.content === "string"
+            ? result.content
+            : (result.content ?? [])
+                .filter((p) => p.type === "text")
+                .map((p) => p.text)
+                .join("")
+          ).slice(0, 200),
+        })),
+      });
+      if (payload.stream !== true) {
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Fixture title" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        );
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (results.length !== 0 || blocks.some((p) => p.type === "tool_use"))
+        return response.end(protocolTextSse("anthropic", "Reads answered."));
+      const reads = ["identical_read_1", "identical_read_2"].flatMap(
+        (id, index) => [
+          {
+            type: "content_block_start",
+            index,
+            content_block: { type: "tool_use", id, name: "Read", input: {} },
+          },
+          {
+            type: "content_block_delta",
+            index,
+            delta: { type: "input_json_delta", partial_json: "{}" },
+          },
+          { type: "content_block_stop", index },
+        ],
+      );
+      return response.end(
+        [
+          {
+            type: "message_start",
+            message: {
+              id: "identical_reads",
+              role: "assistant",
+              model: "fixture",
+              usage: { input_tokens: 1, output_tokens: 0 },
+            },
+          },
+          ...reads,
+          {
+            type: "message_delta",
+            delta: { stop_reason: "tool_use" },
+            usage: { output_tokens: 1 },
+          },
+          { type: "message_stop" },
+        ]
+          .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+          .join(""),
+      );
+    }
+    if (
+      mode === "attachment-formats" ||
+      mode === "image-rejected" ||
+      mode === "tool-image-rejected"
+    ) {
+      // Each image part's declared media type next to the format its own
+      // leading bytes show, the check AgentCore makes before sending it.
+      const sniff = (bytes) =>
+        bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+          ? "image/png"
+          : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+            ? "image/jpeg"
+            : bytes.subarray(0, 4).toString("latin1") === "RIFF" &&
+                bytes.subarray(8, 12).toString("latin1") === "WEBP"
+              ? "image/webp"
+              : /^GIF8[79]a/.test(bytes.subarray(0, 6).toString("latin1"))
+                ? "image/gif"
+                : "unknown";
+      const messageBlocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      // A tool result's own content, an image a Read returned included.
+      const blocks = messageBlocks.flatMap((p) =>
+        p.type !== "tool_result"
+          ? [p]
+          : typeof p.content === "string"
+            ? [{ type: "text", text: p.content }]
+            : (p.content ?? []),
+      );
+      const images = blocks.filter((p) => p.type === "image");
+      const texts = blocks.filter((p) => p.type === "text").map((p) => p.text);
+      if (
+        mode === "tool-image-rejected" &&
+        payload.stream === true &&
+        !messageBlocks.some((p) => p.type === "tool_use")
+      ) {
+        trace({ kind: "dialogue_request", images: images.length });
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        return response.end(
+          protocolToolSse("anthropic", payload.messages.length, "Read", {
+            file_path: join(dirname(tracePath), "page.png"),
+          }),
+        );
+      }
+      for (const image of images) {
+        const bytes = Buffer.from(image.source?.data ?? "", "base64");
+        trace({
+          kind: "image_part",
+          media_type: image.source?.media_type,
+          sniffed: sniff(bytes),
+          bytes: bytes.length,
+        });
+      }
+      if (
+        (mode === "image-rejected" || mode === "tool-image-rejected") &&
+        images.length !== 0
+      ) {
+        trace({ kind: "image_rejected" });
+        response.writeHead(400, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message:
+                "The request failed because the image format is not supported by the API.",
+            },
+          }),
+        );
+      }
+      // The notes AgentCore puts in place of an image the provider rejected:
+      // one in the user's message, one in a tool's result.
+      trace({
+        kind: "dialogue_request",
+        images: images.length,
+        removed_image_notes: texts.filter((t) =>
+          t.startsWith(
+            "[The provider rejected an image attached to this message",
+          ),
+        ).length,
+        removed_tool_image_notes: texts.filter((t) =>
+          t.startsWith("[The provider rejected the image this tool returned"),
+        ).length,
+      });
+      if (payload.stream !== true) {
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Fixture title" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        );
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(protocolTextSse("anthropic", "Images received."));
+    }
     if (mode === "read-office") {
       const blocks = payload.messages.flatMap((m) =>
         typeof m.content === "string"
@@ -642,6 +1108,7 @@ const server = createServer(async (request, response) => {
       );
     if (
       encoded.includes("synthetic-image-key") ||
+      encoded.includes("synthetic-signature") ||
       (!explicitImageRead && encoded.includes(png.toString("base64")))
     )
       throw Error("image secret/body leaked to conversation");
@@ -654,8 +1121,13 @@ const server = createServer(async (request, response) => {
     if (
       (!declaration && !restoreProbe) ||
       (declaration &&
-        (JSON.stringify(Object.keys(declaration.input_schema.properties)) !==
-          '["prompt"]' ||
+        (![
+          '["prompt","aspect_ratio","images"]',
+          // A release before it took pictures.
+          restoreProbe && '["prompt","aspect_ratio"]',
+        ].includes(
+          JSON.stringify(Object.keys(declaration.input_schema.properties)),
+        ) ||
           declaration.input_schema.additionalProperties !== false ||
           JSON.stringify(declaration.input_schema.required) !== '["prompt"]'))
     )
@@ -731,7 +1203,7 @@ const server = createServer(async (request, response) => {
       if (
         !video ||
         JSON.stringify(Object.keys(video.input_schema.properties)) !==
-          '["prompt"]' ||
+          '["prompt","duration_seconds","aspect_ratio"]' ||
         video.input_schema.properties.prompt.type !== "string" ||
         video.input_schema.additionalProperties !== false ||
         JSON.stringify(video.input_schema.required) !== '["prompt"]'
@@ -745,7 +1217,10 @@ const server = createServer(async (request, response) => {
           (part) => part.type === "tool_use" && part.name === "GenerateVideo",
         );
       const requestAgain =
-        mode.startsWith("video-repeat") && videoCalls.length === 1;
+        (mode.startsWith("video-repeat") || mode === "video-lengths") &&
+        videoCalls.length === 1;
+      if (mode === "video-lengths" && results.length)
+        trace({ kind: "video_tool_result", result: results[0].content });
       if (mode.startsWith("video-repeat-") && results.length) {
         if (results.length !== 1 || !results[0].is_error)
           throw Error("expected one failed video tool call");
@@ -776,36 +1251,97 @@ const server = createServer(async (request, response) => {
             protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "DeliverFile",
-              { path: value.path },
+              "PresentFiles",
+              { paths: [value.path] },
             ),
           );
         }
-        if (value.status !== "delivered") throw Error("video delivery receipt");
+        if (
+          !Array.isArray(value.shown) ||
+          value.shown.length !== 1 ||
+          value.not_shown !== undefined
+        )
+          throw Error("video presentation result");
       }
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
         results.length && !requestAgain
           ? protocolTextSse("anthropic", "video fixture completed")
-          : protocolToolSse(
-              "anthropic",
-              payload.messages.length,
-              "GenerateVideo",
-              { prompt: "A black screen" },
+          : withParallelCalls(
+              protocolToolSse(
+                "anthropic",
+                payload.messages.length,
+                "GenerateVideo",
+                {
+                  prompt: "A black screen",
+                  ...(mode === "video-lengths" && {
+                    duration_seconds: askedLengths[videoCalls.length],
+                    aspect_ratio: "9:16",
+                  }),
+                },
+              ),
+              mode === "video-product-pair" ? 2 : 1,
             ),
       );
     }
-    if (mode === "mcp-installation") {
-      const tool = payload.tools.find(
-        (entry) => entry.name === "InstallMcpServer",
-      );
-      if (!tool || tool.input_schema.additionalProperties !== false)
-        throw Error("proposal schema");
+    if (
+      mode.startsWith("audio") ||
+      (restoreProbe &&
+        JSON.stringify(last).includes("Generate the fixture audio."))
+    ) {
+      const audio = payload.tools.find((tool) => tool.name === "GenerateAudio");
+      if (
+        !audio ||
+        JSON.stringify(Object.keys(audio.input_schema.properties)) !==
+          '["prompt"]' ||
+        audio.input_schema.properties.prompt.type !== "string" ||
+        audio.input_schema.additionalProperties !== false ||
+        JSON.stringify(audio.input_schema.required) !== '["prompt"]'
+      )
+        throw Error("audio schema");
+      const calls = messages
+        .flatMap((message) =>
+          Array.isArray(message.content) ? message.content : [],
+        )
+        .filter((part) => part.name === "GenerateAudio").length;
+      // What the model is told of each call, and nothing of where it was from.
+      if (results.length) {
+        const text = JSON.stringify(results);
+        if (/fixture\.invalid|synthetic-signature/.test(text))
+          throw Error("the file's address reached the model");
+        trace({ kind: "audio_tool_result", result: text });
+      }
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
-        results.length
-          ? protocolTextSse("anthropic", "proposal fixture completed")
+        results.length && !(mode === "audio-lost" && calls === 1)
+          ? protocolTextSse("anthropic", "audio fixture completed")
           : protocolToolSse(
+              "anthropic",
+              payload.messages.length,
+              "GenerateAudio",
+              { prompt: "One voice says hello." },
+            ),
+      );
+    }
+    // A Session that offered the earlier InstallMcpServer calls it once; the
+    // same conversation, restored under ManageMcp, then only answers.
+    if (mode === "mcp-legacy-name") {
+      const offered = payload.tools.map((entry) => entry.name);
+      trace({
+        kind: "legacy-name",
+        offered,
+        history: messages.flatMap((message) =>
+          Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+        ),
+      });
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        offered.includes("InstallMcpServer") && !results.length
+          ? protocolToolSse(
               "anthropic",
               payload.messages.length,
               "InstallMcpServer",
@@ -815,25 +1351,47 @@ const server = createServer(async (request, response) => {
                   displayName: "Fixture MCP",
                   transport: "stdio",
                   command: "node",
-                  arguments: ["--filter=$HOME", ""],
                   authMode: "none",
                 },
               },
-            ),
+            )
+          : protocolTextSse("anthropic", "legacy fixture completed"),
+      );
+    }
+    if (mode === "mcp-installation") {
+      const tool = payload.tools.find((entry) => entry.name === "ManageMcp");
+      if (!tool || tool.input_schema.additionalProperties !== false)
+        throw Error("ManageMcp schema");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        results.length
+          ? protocolTextSse("anthropic", "ManageMcp fixture completed")
+          : protocolToolSse("anthropic", payload.messages.length, "ManageMcp", {
+              action: "add",
+              name: "Fixture MCP",
+              command: "node",
+              args: ["--filter=$HOME", ""],
+            }),
       );
     }
     if (mode === "delivery" || mode === "delivery-xlsx") {
-      const delivery = payload.tools.find(
-        (tool) => tool.name === "DeliverFile",
+      const presentation = payload.tools.find(
+        (tool) => tool.name === "PresentFiles",
       );
+      const paths = presentation?.input_schema.properties.paths;
       if (
-        !delivery ||
-        JSON.stringify(Object.keys(delivery.input_schema.properties)) !==
-          '["path"]' ||
-        delivery.input_schema.additionalProperties !== false ||
-        JSON.stringify(delivery.input_schema.required) !== '["path"]'
+        !presentation ||
+        payload.tools.some((tool) => tool.name === "DeliverFile") ||
+        JSON.stringify(Object.keys(presentation.input_schema.properties)) !==
+          '["paths"]' ||
+        paths.type !== "array" ||
+        paths.items?.type !== "string" ||
+        paths.minItems !== 1 ||
+        paths.maxItems !== 32 ||
+        presentation.input_schema.additionalProperties !== false ||
+        JSON.stringify(presentation.input_schema.required) !== '["paths"]'
       )
-        throw Error("delivery schema");
+        throw Error("presentation schema");
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
         results.length
@@ -841,9 +1399,11 @@ const server = createServer(async (request, response) => {
           : protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "DeliverFile",
+              "PresentFiles",
               {
-                path: mode === "delivery-xlsx" ? "result.xlsx" : "result.docx",
+                paths: [
+                  mode === "delivery-xlsx" ? "result.xlsx" : "result.docx",
+                ],
               },
             ),
       );
@@ -898,6 +1458,10 @@ const server = createServer(async (request, response) => {
     const count = ["repeat", "drop-first", "quota", "reject"].includes(mode)
       ? 2
       : 1;
+    // A test names the pictures to send in its message.
+    const named = /images=(\[.*?\])/.exec(
+      messages[boundary]?.content.map((part) => part.text ?? "").join("\n"),
+    );
     const args =
       mode === "invalid"
         ? { prompt: "red pixel", endpoint: "https://example.test" }
@@ -906,43 +1470,18 @@ const server = createServer(async (request, response) => {
               mode === "prompt-url"
                 ? 'red pixel https://example.test {"model":"evil"}'
                 : "red pixel",
+            ...(mode === "ratio" && { aspect_ratio: "16:9" }),
+            ...(named && { images: JSON.parse(named[1]) }),
           };
     let body;
     if (seen < count) {
       body = protocolToolSse("anthropic", seen + 1, "GenerateImage", args);
-      if (["concurrent", "concurrent-quota", "deadline-mixed"].includes(mode)) {
-        const events = body
-          .trim()
-          .split("\n\n")
-          .map((line) => JSON.parse(line.slice(6)));
-        const second = events.slice(1, 4).map((e) => ({
-          ...e,
-          index: 1,
-          ...(e.content_block
-            ? {
-                content_block: { ...e.content_block, id: "image_parallel_2" },
-              }
-            : {}),
-        }));
-        events.splice(4, 0, ...second);
-        if (mode === "concurrent-quota")
-          events.splice(
-            7,
-            0,
-            ...second.map((e) => ({
-              ...e,
-              index: 2,
-              ...(e.content_block
-                ? {
-                    content_block: {
-                      ...e.content_block,
-                      id: "image_parallel_3",
-                    },
-                  }
-                : {}),
-            })),
-          );
-        body = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+      if (
+        ["concurrent", "concurrent-quota", "deadline-mixed", "queued"].includes(
+          mode,
+        )
+      ) {
+        body = withParallelCalls(body, mode === "concurrent-quota" ? 3 : 2);
       }
     } else if (mode === "read-large" && seen === 1) {
       const text =

@@ -8,6 +8,8 @@ import {
   RendererBridgeContractError,
 } from "../frontend/src/services/client.ts";
 import { declareImageInput } from "../frontend/src/features/models/model-declaration.ts";
+import { FilePreviewLoader } from "../frontend/src/services/file-preview.ts";
+import { TaskDetailContractError } from "../frontend/src/contracts/contract-error.ts";
 
 function bridgeWith(invoke) {
   return {
@@ -162,6 +164,42 @@ test("Account recharge opens through one fixed empty-payload command", async () 
   ]);
 });
 
+test("The Metask account page opens through one fixed empty-payload command", async () => {
+  const calls = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return { accepted: true, errorCode: "none", attemptId: null };
+    }),
+  });
+  assert.deepEqual(await client.account.openAccountPage(), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+  });
+  assert.deepEqual(calls, [
+    { command: "metawork.account.openAccountPage", payload: {} },
+  ]);
+});
+
+test("The Metask membership page opens through one fixed empty-payload command", async () => {
+  const calls = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return { accepted: true, errorCode: "none", attemptId: null };
+    }),
+  });
+  assert.deepEqual(await client.account.openMembership(), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+  });
+  assert.deepEqual(calls, [
+    { command: "metawork.account.openMembership", payload: {} },
+  ]);
+});
+
 test("External links use one typed Host command and decode its closed outcome set", async () => {
   const calls = [];
   const client = new BridgeClient({
@@ -198,7 +236,7 @@ test("Product store recovery uses revision-bound typed commands", async () => {
     }),
   });
 
-  assert.deepEqual(await client.recoverTaskHistory("17"), {
+  assert.deepEqual(await client.tasks.recoverHistory("17"), {
     outcome: "recovered",
   });
   assert.deepEqual(await client.scheduledTasks.recoverStore("18"), {
@@ -256,7 +294,7 @@ test("attachment release carries only its opaque grant", async () => {
       return { released: true };
     }),
   });
-  assert.deepEqual(await client.releaseAttachment(token), { released: true });
+  assert.deepEqual(await client.attachments.release(token), { released: true });
   assert.deepEqual(calls, [
     { command: "metawork.attachments.release", payload: { token } },
   ]);
@@ -277,7 +315,7 @@ test("Task model selection carries source-qualified authority", async () => {
   });
 
   assert.deepEqual(
-    await client.selectTaskModel(
+    await client.tasks.selectModel(
       "11",
       "17",
       { sourceId: "metask", modelId: "model-2" },
@@ -303,12 +341,20 @@ test("Task model selection carries source-qualified authority", async () => {
   ]);
 });
 
+/** The receipt the Host answers a provider create with, as Bridge writes it. */
+const providerCreateReceipt = JSON.parse(
+  readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  ),
+);
+
 test("Provider creation can carry its first model without a second command", async () => {
   const calls = [];
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return providerCreateReceipt;
     }),
   });
   const vision = {
@@ -322,12 +368,20 @@ test("Provider creation can carry its first model without a second command", asy
     apiKey: "fixture-secret",
     model: vision,
   });
-  await client.models.createBuiltinProvider({
+  const created = await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "fixture-secret",
     model: { id: "deepseek-flash" },
   });
+  // The receipt names the committed source and the epoch the Host answered in.
+  assert.deepEqual(created.provider, {
+    id: "custom-provider-0123456789abcdef0123456789abcdef",
+    providerRevision: "7",
+    sourceGeneration: "11",
+    catalogGeneration: "13",
+  });
+  assert.equal(created.securityEpoch, "2");
   assert.equal(calls.length, 2);
   // The first model's declaration travels with the create, as Host reads it.
   assert.deepEqual(calls[0].payload.model, structuredClone(vision));
@@ -342,7 +396,9 @@ test("Custom Provider and model commands carry split source-qualified revisions"
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return command.endsWith("Providers.create")
+        ? providerCreateReceipt
+        : { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
 
@@ -585,6 +641,44 @@ test("a native Workspace picker remains user-controlled instead of command-timed
   });
 
   assert.deepEqual(await client.workspaces.choose(), { selected: false });
+});
+
+test("a Task's model and effort are waited for longer than a command, as the Host may keep them", async () => {
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  const client = new BridgeClient({
+    bridge: bridgeWith(
+      (command) =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                command === "metawork.tasks.selectModel"
+                  ? {
+                      accepted: true,
+                      taskId: "11",
+                      selectionRevision: "2",
+                      reason: null,
+                    }
+                  : { accepted: false, taskId: "11", reason: "history_busy" },
+              ),
+            25,
+          ),
+        ),
+    ),
+    commandTimeoutMs: 5,
+  });
+  assert.equal(
+    (await client.tasks.selectModel("11", "1", kimi, "3", "4")).accepted,
+    true,
+  );
+  assert.equal(
+    (await client.tasks.setReasoningEffort("11", kimi, "low")).reason,
+    "history_busy",
+  );
+  await assert.rejects(
+    client.tasks.compact("11", "1"),
+    BridgeCommandTimeoutError,
+  );
 });
 
 test("MCP native approval remains user-controlled instead of command-timed", async () => {
@@ -874,7 +968,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
   });
 
   assert.deepEqual(
-    await client.createTask(
+    await client.tasks.create(
       {
         kind: "manual",
         workspaceId: "7",
@@ -914,7 +1008,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
       reason: null,
     },
   );
-  assert.deepEqual(await client.compact("11", "13"), {
+  assert.deepEqual(await client.tasks.compact("11", "13"), {
     accepted: true,
     taskId: "11",
     operationId: "19",
@@ -1028,27 +1122,57 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
   ]);
 });
 
-test("Models recovery keeps exact CAS while retired default setters have no client API", async () => {
+test("the retired Models setters have no client API", () => {
+  const client = new BridgeClient({ bridge: bridgeWith(async () => null) });
+  assert.equal(client.models.resetStore, undefined);
+  assert.equal(client.selectModelsDefault, undefined);
+  assert.equal(client.configureMetaskSelection, undefined);
+});
+
+test("a model menu read names its connection and accepts only its own answer", async () => {
   const calls = [];
+  const models = [{ modelId: "glm-5.3", level: "busy" }];
+  let requestId = "1";
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return { requestId, state: "ready", models };
     }),
   });
-  assert.deepEqual(await client.models.resetStore("41"), {
-    accepted: true,
-    errorCode: "none",
-    attemptId: null,
+  assert.deepEqual(await client.models.readLoad("4"), {
+    requestId: "1",
+    state: "ready",
+    models,
   });
+  await assert.rejects(client.models.readLoad("4"));
+  requestId = "3";
+  assert.equal((await client.models.readLoad("5")).state, "ready");
+  requestId = "4";
+  models.splice(0, 1, { modelId: "glm-5.3", ratio: 0.059 });
+  assert.deepEqual((await client.models.readRatios("5")).models, models);
+  await assert.rejects(client.models.readRatios("5"));
   assert.deepEqual(calls, [
     {
-      command: "metawork.models.resetStore",
-      payload: { expectedRevision: "41" },
+      command: "metawork.models.readLoad",
+      payload: { generation: "4", requestId: "1" },
+    },
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "4", requestId: "2" },
+    },
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "5", requestId: "3" },
+    },
+    {
+      command: "metawork.models.readRatios",
+      payload: { generation: "5", requestId: "4" },
+    },
+    {
+      command: "metawork.models.readRatios",
+      payload: { generation: "5", requestId: "5" },
     },
   ]);
-  assert.equal(client.selectModelsDefault, undefined);
-  assert.equal(client.configureMetaskSelection, undefined);
 });
 
 test("a model's reasoning effort is set through Models and its two refusals stay distinct", async () => {
@@ -1086,6 +1210,43 @@ test("a model's reasoning effort is set through Models and its two refusals stay
   }
 });
 
+test("a Task's reasoning effort is set for the model it is shown with, and each refusal keeps its reason", async () => {
+  const calls = [];
+  const results = [
+    { accepted: true, taskId: "11", reason: null },
+    { accepted: false, taskId: "11", reason: "model_changed" },
+    { accepted: false, taskId: "11", reason: "persistence_failed" },
+  ];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return results[calls.length - 1];
+    }),
+  });
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  for (const expected of results)
+    assert.deepEqual(
+      await client.tasks.setReasoningEffort("11", kimi, "low"),
+      expected,
+    );
+  assert.deepEqual(calls[0], {
+    command: "metawork.tasks.setReasoningEffort",
+    payload: { taskId: "11", modelRef: kimi, reasoningEffort: "low" },
+  });
+  for (const malformed of [
+    { accepted: true, taskId: "12", reason: null },
+    { accepted: true, taskId: "11", reason: "model_changed" },
+    { accepted: false, taskId: "11", reason: null },
+    { accepted: false, taskId: "11", reason: "unavailable" },
+    { accepted: true, taskId: "11", reason: null, selectionRevision: "2" },
+  ]) {
+    const rejecting = new BridgeClient({
+      bridge: bridgeWith(async () => malformed),
+    });
+    await assert.rejects(rejecting.tasks.setReasoningEffort("11", kimi, "low"));
+  }
+});
+
 test("Run wire preserves expanded UTF-8 text with JSON escapes", async () => {
   const text = '界\n"'.repeat(52428) + "xxxx";
   assert.equal(new TextEncoder().encode(text).byteLength, 256 * 1024);
@@ -1114,11 +1275,19 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
     }),
   });
   const input = { kind: "text", text: "follow up" };
-  assert.deepEqual(await client.sendInput("input-1", "1", input), receipt);
+  assert.deepEqual(
+    await client.tasks.sendInput("input-1", "1", input, "current_run"),
+    receipt,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.sendInput",
-      payload: { operationId: "input-1", taskId: "1", input },
+      payload: {
+        operationId: "input-1",
+        taskId: "1",
+        input,
+        delivery: "current_run",
+      },
     },
   ]);
   for (const change of [
@@ -1129,9 +1298,274 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   ]) {
     const original = { ...receipt };
     Object.assign(receipt, change);
-    await assert.rejects(client.sendInput("input-1", "1", input));
+    await assert.rejects(
+      client.tasks.sendInput("input-1", "1", input, "next_run"),
+    );
     Object.assign(receipt, original);
   }
+});
+
+test("asking for a queued message in place of a Run names the Run", async () => {
+  const calls = [];
+  const answer = {
+    taskId: "1",
+    operationId: "input-1",
+    accepted: false,
+    reason: "run_changed",
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answer;
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.interruptWithInput("1", "4", "input-1"),
+    answer,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.interruptWithInput",
+      payload: { taskId: "1", runId: "4", operationId: "input-1" },
+    },
+  ]);
+  answer.operationId = "input-2";
+  await assert.rejects(client.tasks.interruptWithInput("1", "4", "input-1"));
+});
+
+test("queued and stopped message commands name the message, and Stop names only the Task", async () => {
+  const calls = [];
+  const answers = {
+    "metawork.tasks.insertInput": {
+      taskId: "1",
+      operationId: "input-1",
+      accepted: false,
+      reason: "skill_run",
+    },
+    "metawork.tasks.withdrawInput": {
+      taskId: "1",
+      operationId: "input-1",
+      withdrawn: true,
+      reason: null,
+    },
+    "metawork.tasks.stopInput": {
+      taskId: "1",
+      operationId: "input-1",
+      stopped: true,
+      reason: null,
+    },
+    "metawork.tasks.deleteInput": {
+      taskId: "1",
+      operationId: "input-1",
+      deleted: false,
+      reason: "not_stopped",
+    },
+    "metawork.tasks.stop": { taskId: "1", stopRequested: true },
+    "metawork.tasks.controlGoal": { taskId: "1", accepted: false },
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answers[command];
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.insertInput("1", "input-1"),
+    answers["metawork.tasks.insertInput"],
+  );
+  assert.deepEqual(
+    await client.tasks.withdrawInput("1", "input-1"),
+    answers["metawork.tasks.withdrawInput"],
+  );
+  // An edit stops the message; the Host keeps it until it is deleted.
+  assert.deepEqual(
+    await client.tasks.stopInput("1", "input-1"),
+    answers["metawork.tasks.stopInput"],
+  );
+  assert.deepEqual(
+    await client.tasks.deleteInput("1", "input-1"),
+    answers["metawork.tasks.deleteInput"],
+  );
+  // Every queued message stays in the record as stopped: Stop takes none
+  // of them back to a draft.
+  await client.tasks.stop("1");
+  assert.equal(await client.tasks.controlGoal("1", "resume"), false);
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.insertInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.withdrawInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.stopInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    { command: "metawork.tasks.stop", payload: { taskId: "1" } },
+    {
+      command: "metawork.tasks.controlGoal",
+      payload: { taskId: "1", action: "resume" },
+    },
+  ]);
+  answers["metawork.tasks.controlGoal"].taskId = "2";
+  await assert.rejects(client.tasks.controlGoal("1", "end"));
+  // An answer about another message is not this one's.
+  answers["metawork.tasks.withdrawInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.withdrawInput("1", "input-1"));
+  answers["metawork.tasks.stopInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.stopInput("1", "input-1"));
+  answers["metawork.tasks.deleteInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.deleteInput("1", "input-1"));
+  answers["metawork.tasks.deleteInput"] = {
+    taskId: "1",
+    operationId: "input-1",
+    deleted: true,
+    reason: "not_stopped",
+  };
+  await assert.rejects(client.tasks.deleteInput("1", "input-1"));
+});
+
+test("deleteInput sends returnedToDraft only when explicitly set to true", async () => {
+  const calls = [];
+  const reply = {
+    taskId: "1",
+    operationId: "input-1",
+    deleted: true,
+    reason: null,
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return reply;
+    }),
+  });
+  assert.deepEqual(await client.tasks.deleteInput("1", "input-1"), reply);
+  assert.deepEqual(
+    await client.tasks.deleteInput("1", "input-1", { returnedToDraft: false }),
+    reply,
+  );
+  assert.deepEqual(
+    await client.tasks.deleteInput("1", "input-1", { returnedToDraft: true }),
+    reply,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: {
+        taskId: "1",
+        operationId: "input-1",
+        returnedToDraft: true,
+      },
+    },
+  ]);
+});
+
+test("turn-start answers name the exact message and question revision", async () => {
+  const calls = [];
+  const reply = {
+    taskId: "1",
+    operationId: "input-1",
+    answered: true,
+    reason: null,
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return reply;
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.answerTurnStart("1", "input-1", "7", "retry"),
+    reply,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.answerTurnStart",
+      payload: {
+        taskId: "1",
+        operationId: "input-1",
+        revision: "7",
+        answer: "retry",
+      },
+    },
+  ]);
+  reply.operationId = "input-2";
+  await assert.rejects(
+    client.tasks.answerTurnStart("1", "input-1", "7", "continue_without"),
+  );
+});
+
+test("continuing a turn sends its Run and the visible text, retrying it no text, and each is answered like a message", async () => {
+  const calls = [];
+  const answers = {
+    "metawork.tasks.recover": {
+      taskId: "1",
+      operationId: "recover-1",
+      outcome: "rejected",
+      reason: "continue_unavailable",
+    },
+    "metawork.execution.restart": { outcome: "resumed" },
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answers[command];
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.recover("recover-1", "1", "7", {
+      action: "continue",
+      text: "Continue",
+    }),
+    answers["metawork.tasks.recover"],
+  );
+  const retry = { action: "retry", text: null };
+  answers["metawork.tasks.recover"].operationId = "recover-2";
+  await client.tasks.recover("recover-2", "1", "7", retry);
+  assert.equal(await client.tasks.restartExecution(), "resumed");
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.recover",
+      payload: {
+        operationId: "recover-1",
+        taskId: "1",
+        sourceRunId: "7",
+        action: "continue",
+        text: "Continue",
+      },
+    },
+    {
+      command: "metawork.tasks.recover",
+      payload: {
+        operationId: "recover-2",
+        taskId: "1",
+        sourceRunId: "7",
+        action: "retry",
+        text: null,
+      },
+    },
+    { command: "metawork.execution.restart", payload: {} },
+  ]);
+  // An answer for another Task, or a restart outcome nobody defined, is
+  // not this one's.
+  answers["metawork.tasks.recover"].taskId = "2";
+  await assert.rejects(client.tasks.recover("recover-2", "1", "7", retry));
+  answers["metawork.execution.restart"] = { outcome: "restarted" };
+  await assert.rejects(client.tasks.restartExecution());
 });
 
 test("editInput decodes a busy Task refusal without sending Stop", async () => {
@@ -1151,7 +1585,7 @@ test("editInput decodes a busy Task refusal without sending Stop", async () => {
   const input = { kind: "text", text: "edited message" };
   const { operationId, taskId } = result;
   assert.deepEqual(
-    await client.editInput(operationId, taskId, "2", input),
+    await client.tasks.editInput(operationId, taskId, "2", input),
     result,
   );
   assert.deepEqual(calls, [
@@ -1175,7 +1609,7 @@ test("input timeout and late response never resend or retarget", async () => {
     }),
   });
   await assert.rejects(
-    client.sendInput("lost", "1", { kind: "text", text: "next" }),
+    client.tasks.sendInput("lost", "1", { kind: "text", text: "next" }),
     BridgeCommandTimeoutError,
   );
   assert.equal(calls, 1);
@@ -1187,6 +1621,67 @@ test("input timeout and late response never resend or retarget", async () => {
   });
   await new Promise((done) => setTimeout(done, 2));
   assert.equal(calls, 1);
+});
+
+test("a rejected snapshot advances the cache and preview security floors before notifications", async (ctx) => {
+  const wire = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const observed = [],
+    known = [];
+  const previews = ctx.mock.method(
+    FilePreviewLoader.prototype,
+    "observeSecurityEpoch",
+  );
+  let data;
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, request) => {
+      if (command === "metawork.app.snapshot") {
+        known.push(request.known);
+        data = Buffer.from(JSON.stringify(wire));
+        return { snapshotId: "1", bytes: data.length, chunkBytes: data.length };
+      }
+      return {
+        snapshotId: "1",
+        offset: 0,
+        bytes: data.length,
+        data: data.toString("base64"),
+      };
+    }),
+  });
+  const unsubscribe = client.onAppRevision(assert.fail, assert.fail, (epoch) =>
+    observed.push(epoch),
+  );
+  wire.securityEpoch = "1";
+  await client.fetchSnapshot(wire.scope);
+  wire.securityEpoch = "2";
+  const task = wire.taskPage.task;
+  wire.taskPage.task = { ...task, runs: [{ ...task.runs[0], process: null }] };
+  await assert.rejects(
+    client.fetchSnapshot(wire.scope),
+    TaskDetailContractError,
+  );
+  wire.securityEpoch = "1";
+  wire.taskPage.task = task;
+  await assert.rejects(
+    client.fetchSnapshot(wire.scope),
+    /security epoch was revoked/,
+  );
+  assert.equal(known[1].securityEpoch, "1");
+  assert.equal(known[2].securityEpoch, "0");
+  assert.ok(Object.values(known[2].versions).every((v) => v === "0"));
+  assert.deepEqual(observed, ["1", "2"]);
+  assert.deepEqual(
+    previews.mock.calls.map((c) => c.arguments[0]),
+    ["1", "2"],
+  );
+  unsubscribe();
 });
 
 test("App security notifications are strict and bound to the connected document", async () => {
@@ -1350,7 +1845,7 @@ test("Task creation can request a project for the chosen directory with the shar
     }),
   });
   const create = () =>
-    client.createTask(
+    client.tasks.create(
       fixture.workspace,
       fixture.modelSelection,
       fixture.expectedSkillCatalogRevision,
@@ -1480,7 +1975,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
       return response;
     }),
   });
-  assert.deepEqual(await client.setTaskPinned("3", true), response);
+  assert.deepEqual(await client.tasks.setPinned("3", true), response);
   response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
   assert.deepEqual(
     await client.workspaces.setProjectPinned("1", "7", false),
@@ -1498,7 +1993,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
   ]);
   response = { applied: true, taskId: "4", pinned: true, reason: null };
   await assert.rejects(
-    client.setTaskPinned("3", true),
+    client.tasks.setPinned("3", true),
     /Invalid Host contract/,
   );
   response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };

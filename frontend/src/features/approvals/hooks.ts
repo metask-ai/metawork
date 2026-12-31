@@ -31,7 +31,7 @@ import {
 } from "./response-state.ts";
 import { useUiResponseStates } from "./useUiResponseStates.ts";
 
-/** The approval requests the feature sends (plan §4.2, a narrow port). */
+/** The approval requests the feature sends (a narrow port). */
 type ApprovalHost = {
   tasks: Pick<TaskRequests, "setApprovalMode" | "respondUi">;
 };
@@ -40,7 +40,7 @@ type ApprovalModeResult = Awaited<
 >;
 
 /**
- * The command bar's operation feedback, as the approvals write it: a mode
+ * The operation feedback, as the approvals write it: a mode
  * change begins pending and settles with a rejection, and the change the
  * Host later reports replaces it as a local result. The feedback store's
  * writer, which only the app layer holds (R8), is handed in.
@@ -59,7 +59,7 @@ export type GenerationNow = { readonly current: string };
 
 export type Approvals = {
   /**
-   * Whether an approval change holds the Task's other mutations (plan §6):
+   * Whether an approval change holds the Task's other mutations:
    * the Host shows one under way, or this Renderer's own request for it has
    * not ended. The other features read approvals through this alone.
    */
@@ -75,7 +75,7 @@ export type Approvals = {
   /** Answers the Task's pending request. */
   respond(task: TaskView | null, payload: UiResponsePayload): Promise<void>;
   /**
-   * The snapshot acceptance hub's step for a new generation (plan §7): the
+   * The snapshot acceptance hub's step for a new generation: the
    * generation starts with no request of an older one.
    */
   startGeneration(generation: string): void;
@@ -101,6 +101,11 @@ export function useApprovals(
   // the feedback, which the Host's change, once observed, replaces.
   // Not `exclusive`: the requests allow one change per Task.
   const command = useHostCommand<ApprovalModeResult>();
+  // The answer to a permission request, in the generation it was sent in.
+  // Without options: an answer's acceptance moves it to waiting for the
+  // snapshot before the committed view is awaited, and a failed wait is the
+  // connection's to report. Not `exclusive`: each request locks itself.
+  const answer = useHostCommand<unknown>();
   const approvalRequestsRef = useRef(new TaskApprovalRequests());
   const [approvalRequests, setApprovalRequests] = useState(
     approvalRequestsRef.current.view(),
@@ -111,6 +116,7 @@ export function useApprovals(
     accepted: acceptUiResponse,
     failed: failUiResponse,
     observeSnapshot: observeUiResponseSnapshot,
+    reset: resetUiResponses,
   } = useUiResponseStates();
   const latest = useRef({ feedback, generationNow });
   useLayoutEffect(() => {
@@ -147,7 +153,7 @@ export function useApprovals(
     [],
   );
 
-  // The approvals' steps of snapshot acceptance (plan §7), as a listener of
+  // The approvals' steps of snapshot acceptance, as a listener of
   // the snapshot store, so they run where the acceptance hub ran them:
   // - synchronously inside the acceptance, before any render, so what they
   //   change renders in the batch of the snapshot that caused it, and a
@@ -157,7 +163,7 @@ export function useApprovals(
   //   which the observation reads for the Task's own approval result;
   // - after the account's listener (features/account/hooks.ts), which the
   //   app layer subscribes first by calling useAccountCommands before this
-  //   hook: both write the command bar, and the later write's announcement
+  //   hook: both write the feedback store, and the later write's announcement
   //   is the one read, as in the hub's order (account feedback, then
   //   approval observation).
   // The answer's observation ran first in the hub, before it narrowed the
@@ -183,10 +189,14 @@ export function useApprovals(
     [observeUiResponseSnapshot, publishApprovalObservations],
   );
 
-  const startGeneration = useCallback((generation: string) => {
-    approvalRequestsRef.current.reset(generation);
-    setApprovalRequests({});
-  }, []);
+  const startGeneration = useCallback(
+    (generation: string) => {
+      approvalRequestsRef.current.reset(generation);
+      setApprovalRequests({});
+      resetUiResponses();
+    },
+    [resetUiResponses],
+  );
 
   async function setTaskApprovalMode(
     task: TaskView | null,
@@ -265,13 +275,20 @@ export function useApprovals(
     const identity = uiRequestIdentity(task.id, pending);
     if (!beginUiResponse(identity)) return;
     try {
-      await client.tasks.respondUi(
-        task.id,
-        pending.runId,
-        pending.requestId,
-        payload,
+      await settledValue(
+        answer.run(() =>
+          client.tasks.respondUi(
+            task.id,
+            pending.runId,
+            pending.requestId,
+            payload,
+          ),
+        ),
       );
-    } catch {
+    } catch (error) {
+      // An older generation's result: the new one started with no answer
+      // (startGeneration), and the Host's state decides what can be answered.
+      if (isStaleHostCommand(error)) return;
       failUiResponse(identity);
       await refresh().catch(() => undefined);
       return;

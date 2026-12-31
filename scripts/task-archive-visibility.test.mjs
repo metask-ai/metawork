@@ -5,6 +5,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -80,12 +81,19 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
 );
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
+);
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -172,7 +180,7 @@ async function renderApp(
       shortcut = callback;
       return () => {};
     },
-    deleteTask: async (taskId) => {
+    "tasks.delete": async (taskId) => {
       deletions.push(taskId);
       snapshot.tasks = snapshot.tasks.filter((task) => task.id !== taskId);
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
@@ -222,7 +230,7 @@ async function renderApp(
         archivedSummary.lastReplyAtUnixMs = lastReplyAtUnixMs;
       return view;
     },
-    renameTask: async (taskId, title) => {
+    "tasks.rename": async (taskId, title) => {
       const result = await new Promise((resolve) =>
         renames.push({ taskId, title, resolve }),
       );
@@ -232,7 +240,7 @@ async function renderApp(
       }
       if (result.error) throw result.error;
     },
-    setTaskArchived: async (taskId, archived) => {
+    "tasks.archive": async (taskId, archived) => {
       const result = await new Promise((resolve) =>
         requests.push({ taskId, archived, resolve }),
       );
@@ -250,6 +258,8 @@ async function renderApp(
         name.slice("workspaces.".length),
         fn,
       );
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
@@ -275,6 +285,8 @@ async function renderApp(
     deletions,
     projectRemovals,
     historyReads,
+    /** The Host sends a native shortcut (`app.zon`). */
+    shortcut: (id) => act(async () => shortcut({ id })),
     async openRename(taskId = "3", select = true) {
       const row = taskRows(taskId)[0];
       if (select) await user.click(row);
@@ -293,7 +305,7 @@ async function renderApp(
       await act(async () => renames.at(-1).resolve(result));
     },
     async openArchives() {
-      await act(async () => shortcut({ id: "settings.open" }));
+      await this.shortcut("settings.open");
       await user.click(
         await screen.findByRole("link", { name: "Archived tasks" }),
       );
@@ -345,7 +357,7 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
     window.innerWidth = initialWidth;
   });
   const { user, snapshot } = await renderApp(ctx);
-  const leading = within(document.querySelector(".commandbar-leading-actions"));
+  const leading = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = leading.getByRole("button", { name: "Toggle task sidebar" });
   const newTask = { name: "New task", exact: true };
 
@@ -388,7 +400,8 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
 });
 
 test("Global search restores the opener on cancellation and focuses an accepted Task", async (ctx) => {
-  const { user, snapshot } = await renderApp(ctx);
+  const app = await renderApp(ctx);
+  const { user, snapshot } = app;
   snapshot.searchIndex = {
     stale: false,
     results: [
@@ -411,12 +424,12 @@ test("Global search restores the opener on cancellation and focuses an accepted 
   const stage = await screen.findByRole("group", { name: "Archive target" });
   await waitFor(() => assertFocused(stage));
 
-  await user.keyboard("{Control>}k{/Control}");
+  await app.shortcut("search.open");
   await waitFor(() => assertFocused(query()));
   await user.keyboard("{Escape}");
   await waitFor(() => assertFocused(stage));
 
-  await user.keyboard("{Control>}k{/Control}");
+  await app.shortcut("search.open");
   await user.type(query(), "archive");
   await screen.findByRole("option", { name: /Archive target/ });
   await user.keyboard("{Enter}");
@@ -518,7 +531,7 @@ test("Global search skips filtered pages and discards a closed search session", 
   );
 });
 
-test("a stopped tool loop prepares a local draft and preserves existing edits", async (ctx) => {
+test("a stopped tool loop offers Continue by its turn and leaves the draft being written as it is", async (ctx) => {
   const run = {
     ...structuredClone(initialSnapshot.tasks[0].runs[0]),
     phase: "stopped",
@@ -530,26 +543,39 @@ test("a stopped tool loop prepares a local draft and preserves existing edits", 
       environmentFault: null,
       modelError: null,
       recordingIncomplete: false,
-      feedback: {
-        guidance: "review_changes",
-        reason: null,
-        offerInputPreparation: true,
-      },
+      feedback: { guidance: "review_changes", reason: null },
+      executionLoss: null,
     },
+    recovery: { action: "continue", blocker: null },
   };
+  const recovered = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "recover",
+    async (operationId, taskId, sourceRunId, request) => {
+      recovered.push({ taskId, sourceRunId, request });
+      return { taskId, operationId, outcome: "accepted", reason: null };
+    },
+  );
   const { user } = await renderApp(ctx, { historyRuns: [run] });
   await user.click(taskRows("3")[0]);
-  await user.click(
-    await screen.findByRole("button", { name: "Copy to input box" }),
-  );
+  const resume = await screen.findByRole("button", { name: "Continue" });
   const editor = document.querySelector(".ai-composer textarea");
-  await waitFor(() => assert.equal(editor.value, run.input.text));
   fireEvent.change(editor, { target: { value: "My existing draft" } });
-  await user.click(
-    await screen.findByRole("button", { name: "Review current draft" }),
+  await user.click(resume);
+  await waitFor(() =>
+    assert.deepEqual(recovered, [
+      {
+        taskId: "3",
+        sourceRunId: run.id,
+        request: { action: "continue", text: "Continue" },
+      },
+    ]),
   );
-  await waitFor(() => assertFocused(editor));
   assert.equal(editor.value, "My existing draft");
+  assert.ok(
+    screen.queryByRole("button", { name: "Review current draft" }) === null,
+  );
 });
 
 test("Composer recalls only the current Task's saved text after remount and pages without moving the conversation reader", async (ctx) => {
@@ -566,10 +592,10 @@ test("Composer recalls only the current Task's saved text after remount and page
         feedback: {
           guidance: "none",
           reason: null,
-          offerInputPreparation: false,
         },
         environmentFault: null,
         modelError: null,
+        executionLoss: null,
       },
       input: { kind: "text", text, redacted: false },
       additionalInputs: [],
@@ -607,7 +633,7 @@ test("Composer recalls only the current Task's saved text after remount and page
       ["3"],
       "reentering recall reuses the App-owned reader",
     );
-    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    await app.shortcut("task.new");
     await waitFor(() => assert.equal(textarea.value, ""));
     assert.equal(
       screen.getByRole("combobox", { name: "Choose working directory" })
@@ -659,10 +685,7 @@ for (const activation of [
     await app.settleRename();
     await waitFor(() => {
       assert.ok(screen.queryByRole("textbox", { name: "Task name" }) === null);
-      assert.equal(
-        document.querySelector(".commandbar-task").textContent,
-        title,
-      );
+      assert.equal(document.querySelector(".titlebar-task").textContent, title);
       assert.equal(taskRows("3").length, 2);
       for (const row of taskRows("3")) assert.equal(row.textContent, title);
     });
@@ -742,10 +765,10 @@ test("rename Dialog traps focus and leaves the task title as display text", asyn
   const app = await renderApp(ctx);
   await app.openRename();
   assert.equal(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     "Archive target",
   );
-  assert.equal(document.querySelector(".commandbar-context input"), null);
+  assert.equal(document.querySelector(".titlebar-context input"), null);
   assert.ok(
     screen.getByRole("dialog").closest("[data-native-window-drag-exclude]"),
   );
@@ -821,7 +844,7 @@ for (const committed of [true, false]) {
     if (committed) {
       await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
       assert.equal(
-        document.querySelector(".commandbar-task").textContent,
+        document.querySelector(".titlebar-task").textContent,
         "Uncertain rename",
       );
     } else {
@@ -839,8 +862,10 @@ for (const committed of [true, false]) {
     }
     assert.equal(app.renames.length, 1);
     assert.ok(
-      !document.querySelector(".commandbar-alert"),
-      "a legacy timeout stops occupying the command bar after trusted synchronization",
+      !document.querySelector(
+        ".window-titlebar :is(details, [role=alert], [role=status])",
+      ),
+      "a legacy timeout stops occupying the title bar after trusted synchronization",
     );
   });
 }
@@ -861,17 +886,19 @@ test("legacy timeout synchronization failure belongs only to connection feedback
   await waitFor(
     () =>
       assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /Sync failed/,
+        document.querySelector(".connection-notice")?.textContent ?? "",
+        /Can.t sync right now/,
       ),
     { timeout: 7000 },
   );
   assert.equal(app.renames.length, 1);
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
-  assert.equal(
-    document.querySelectorAll(".commandbar-alert-content .feedback-notice")
-      .length,
-    1,
+  // The lost sync is the connection's to say, once, by the input; nothing
+  // about it reaches the title bar.
+  assert.equal(document.querySelectorAll(".connection-notice").length, 1);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
 });
 
@@ -1540,8 +1567,8 @@ for (const emptyProject of [false, true])
     let hostCalls = 0;
     for (const [requests, command] of [
       [WorkspaceRequests.prototype, "choose"],
-      [BridgeClient.prototype, "createTask"],
-      [BridgeClient.prototype, "sendInput"],
+      [TaskRequests.prototype, "create"],
+      [TaskRequests.prototype, "sendInput"],
     ])
       ctx.mock.method(requests, command, async () => {
         hostCalls++;
@@ -1814,7 +1841,7 @@ for (const emptyProject of [false, true])
     ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
-    ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
+    ctx.mock.method(TaskRequests.prototype, "stop", async () =>
       calls.push("stop"),
     );
     await confirmProjectRemoval(user);
@@ -1852,7 +1879,7 @@ for (const phase of ["queued", "running", "waiting_ui", "stopping"])
     ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
-    ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
+    ctx.mock.method(TaskRequests.prototype, "stop", async () =>
       calls.push("stop"),
     );
     await confirmProjectRemoval(user);
@@ -2451,17 +2478,11 @@ test("project menu honors the latest move while retaining the actual directory",
     name: "New conversation in “Project 2”",
   });
   const moves = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskProject",
-    (taskId, projectId) => {
-      snapshot.tasks.find((task) => task.id === taskId).projectId = projectId;
-      snapshot.revision = String(BigInt(snapshot.revision) + 1n);
-      return new Promise((resolve) =>
-        moves.push({ taskId, projectId, resolve }),
-      );
-    },
-  );
+  ctx.mock.method(TaskRequests.prototype, "setProject", (taskId, projectId) => {
+    snapshot.tasks.find((task) => task.id === taskId).projectId = projectId;
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return new Promise((resolve) => moves.push({ taskId, projectId, resolve }));
+  });
   async function move(project) {
     fireEvent.contextMenu(taskRows("3")[0]);
     await user.click(
@@ -2535,8 +2556,8 @@ test("internal Task drag moves membership and ignores external files or forged d
   });
   const calls = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskProject",
+    TaskRequests.prototype,
+    "setProject",
     async (taskId, projectId) => {
       calls.push([taskId, projectId]);
       fixture.snapshot.tasks.find((task) => task.id === taskId).projectId =
@@ -2608,8 +2629,8 @@ test("project selection is keyboard accessible and returns focus to the same cha
   const { user, snapshot } = await renderApp(ctx);
   const calls = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskProject",
+    TaskRequests.prototype,
+    "setProject",
     async (taskId, projectId) => {
       calls.push([taskId, projectId]);
       snapshot.tasks.find((task) => task.id === taskId).projectId = projectId;
@@ -2649,15 +2670,11 @@ test("archived records remain listed after the workspace is revoked", async (ctx
   fixture.snapshot.workspaces = [];
   await fixture.publishTask("4", {});
   const requests = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "listWorkspaceDirectory",
-    async (...args) => {
-      requests.push(args);
-      return { state: "error", entries: [], truncated: false, redacted: false };
-    },
-  );
-  ctx.mock.method(BridgeClient.prototype, "previewFile", async (...args) => {
+  ctx.mock.method(FileRequests.prototype, "listDirectory", async (...args) => {
+    requests.push(args);
+    return { state: "error", entries: [], truncated: false, redacted: false };
+  });
+  ctx.mock.method(FileRequests.prototype, "preview", async (...args) => {
     requests.push(args);
     return { state: "missing" };
   });
@@ -2672,8 +2689,8 @@ for (const applied of [true, false]) {
     const fixture = await renderApp(ctx);
     let calls = 0;
     ctx.mock.method(
-      BridgeClient.prototype,
-      "setTaskProject",
+      TaskRequests.prototype,
+      "setProject",
       async (taskId, projectId) => {
         calls++;
         if (applied) {
@@ -2797,8 +2814,8 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   const app = await renderApp(ctx);
   const pins = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskPinned",
+    TaskRequests.prototype,
+    "setPinned",
     async (taskId, pinned) => {
       pins.push({ taskId, pinned });
       return { applied: true, taskId, pinned, reason: null };
@@ -2922,7 +2939,7 @@ test("pin rejections and unconfirmed timeouts explain themselves without retryin
     pinned: null,
     reason: "task_unavailable",
   };
-  ctx.mock.method(BridgeClient.prototype, "setTaskPinned", async () => {
+  ctx.mock.method(TaskRequests.prototype, "setPinned", async () => {
     calls += 1;
     if (outcome instanceof Error) throw outcome;
     return outcome;

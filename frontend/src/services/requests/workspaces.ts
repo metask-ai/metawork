@@ -29,7 +29,7 @@ type HostInvoke = (
 const untimed = 0;
 
 /**
- * The requests of the Host's `metawork.workspaces` namespace (D13): what
+ * The requests of the Host's `metawork.workspaces` namespace: what
  * each one sends and how its reply is decoded, named after its command. The
  * client exposes them as `client.workspaces`; a feature takes them as
  * `Pick<BridgeClient, "workspaces">`.

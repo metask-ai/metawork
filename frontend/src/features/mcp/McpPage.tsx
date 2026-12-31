@@ -131,6 +131,8 @@ function recoveringAuthorization(server: McpServer) {
 }
 
 function serverNeedsAttention(server: McpServer, applying: boolean) {
+  if (server.desiredEnabled && server.diagnostic === "process_close_timed_out")
+    return true;
   if (!server.desiredEnabled) return false;
   if (server.connection === null) return true;
   if (server.approvalStatus === "unapproved") return true;
@@ -146,6 +148,8 @@ function serverNeedsAttention(server: McpServer, applying: boolean) {
 }
 
 function serverStateKey(server: McpServer, applying: boolean) {
+  if (server.diagnostic === "process_close_timed_out")
+    return "mcp.diagnostic.process_close_timed_out" as const;
   if (server.connection === null)
     return "mcp.detail.connection_unavailable" as const;
   if (server.approvalStatus === "unapproved")
@@ -658,6 +662,19 @@ export function McpPage({
     tone: "quiet" | "attention";
     text: string;
   } | null>(null);
+  const seenCloseWarning = useRef<string | null>(null);
+  const closeWarningServer = useRef<string | null>(null);
+
+  useEffect(() => {
+    const warning = management.closeWarning;
+    if (warning === null || warning.serial === seenCloseWarning.current) return;
+    seenCloseWarning.current = warning.serial;
+    closeWarningServer.current = warning.serverId;
+    setNotice({
+      tone: "attention",
+      text: t("mcp.diagnostic.process_close_timed_out"),
+    });
+  }, [management.closeWarning, t]);
 
   const visibleServers = useMemo(
     () => filterMcpServers(management.servers, query),
@@ -739,15 +756,35 @@ export function McpPage({
   } else if (connectionTest?.status === "connected") {
     testFeedback = {
       icon: "check",
-      text: t("mcp.test.summary.connected", {
-        tools: connectionTest.toolCount,
-      }),
+      text:
+        connectionTest.issueCount === 0
+          ? t("mcp.test.summary.connected", {
+              tools: connectionTest.toolCount,
+            })
+          : t("mcp.test.summary.connected_with_issues", {
+              tools: connectionTest.toolCount,
+              issues: connectionTest.issueCount,
+            }),
     };
-  } else if (connectionTest?.status === "failed") {
+  } else if (
+    connectionTest?.status === "failed" &&
+    connectionTest.diagnostic !== null
+  ) {
+    // The same sentence a row gives the same cause, with the failing
+    // HTTP status when the Host observed one.
+    const reason = t(`mcp.diagnostic.${connectionTest.diagnostic}`);
     testFeedback = {
       icon: "warning",
-      text: t("mcp.test.summary.failed", { issues: connectionTest.issueCount }),
+      text:
+        connectionTest.httpStatus === null
+          ? t("mcp.test.summary.failed", { reason })
+          : t("mcp.test.summary.failed_http", {
+              status: connectionTest.httpStatus,
+              reason,
+            }),
     };
+  } else if (connectionTest?.status === "unavailable") {
+    testFeedback = { icon: "warning", text: t("mcp.test.unavailable") };
   }
   const paneCloseLocked =
     savePending || serverActionPending || selectedOperationBusy;
@@ -1432,8 +1469,21 @@ export function McpPage({
         <Alert variant="warning" className="mcp-state-banner">
           <Icon name="warning" />
           <div>
-            <strong>{t("mcp.banner.recovery.title")}</strong>
-            <p>{t("mcp.banner.recovery.body")}</p>
+            <strong>
+              {t(
+                // Without a list to show, the saved one was not read.
+                management.desiredGeneration === null
+                  ? "mcp.unavailable_title"
+                  : "mcp.banner.recovery.title",
+              )}
+            </strong>
+            <p>
+              {t(
+                management.desiredGeneration === null
+                  ? "mcp.banner.read_failed.body"
+                  : "mcp.banner.recovery.body",
+              )}
+            </p>
           </div>
         </Alert>
       );
@@ -1479,7 +1529,7 @@ export function McpPage({
           <Button
             variant="secondary"
             size="sm"
-            disabled={applyPending}
+            disabled={disabled || applyPending}
             onClick={() => void applyConfiguration()}
           >
             {t("mcp.apply.action")}
@@ -1497,7 +1547,7 @@ export function McpPage({
           <Button
             variant="secondary"
             size="sm"
-            disabled={applyPending}
+            disabled={disabled || applyPending}
             onClick={() => void applyConfiguration()}
           >
             {t("mcp.apply.action")}
@@ -1606,7 +1656,7 @@ export function McpPage({
           <Button
             variant="secondary"
             size="sm"
-            disabled={cancelPending}
+            disabled={disabled || cancelPending}
             onClick={() => void cancelAuthorization()}
           >
             {t("mcp.authorization.cancel")}
@@ -1712,7 +1762,9 @@ export function McpPage({
         >
           {t("mcp.next.disconnected.action")}
         </Button>,
-        server.safeDiagnostic ? <p>{server.safeDiagnostic}</p> : undefined,
+        server.diagnostic ? (
+          <p>{t(`mcp.diagnostic.${server.diagnostic}`)}</p>
+        ) : undefined,
       );
 
     if (server.runtimeStatus !== "ready") {
@@ -1720,10 +1772,7 @@ export function McpPage({
         server.runtimeStatus === "not_loaded" &&
         ["pending", "rejected", "failed"].includes(server.applyStatus);
       const diagnostic =
-        server.safeDiagnostic ===
-        "Configuration changes were not applied. Retry the connection."
-          ? t("mcp.next.apply_failed.body")
-          : server.safeDiagnostic;
+        server.diagnostic && t(`mcp.diagnostic.${server.diagnostic}`);
       return nextActionCard(
         t(`mcp.status.${server.runtimeStatus}`),
         server.runtimeStatus === "invalid_catalog"
@@ -2537,10 +2586,10 @@ export function McpPage({
                     </p>
                   )}
 
-                {!nextAction && selected.safeDiagnostic && (
+                {!nextAction && selected.diagnostic && (
                   <section className="mcp-diagnostic">
                     <h3>{t("mcp.detail.diagnostic")}</h3>
-                    <p>{selected.safeDiagnostic}</p>
+                    <p>{t(`mcp.diagnostic.${selected.diagnostic}`)}</p>
                   </section>
                 )}
                 {management.redacted && (
@@ -3130,6 +3179,11 @@ export function McpPage({
                         (result?.outcome === "saved" ||
                           result?.outcome === "saved_recovery_required")
                       ) {
+                        if (closeWarningServer.current === target.id)
+                          setNotice({
+                            tone: "attention",
+                            text: t("mcp.diagnostic.process_close_timed_out"),
+                          });
                         if (selected?.id === target.id) closePane();
                         else
                           window.requestAnimationFrame(() =>

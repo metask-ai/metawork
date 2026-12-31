@@ -163,7 +163,7 @@ test "stage A actual history memory" {
         for (task.compacts, 0..) |*compact, i| compact.* = .{ .id = i + 1, .coverage = "excluded", .after_run_id = 1, .phase = "compacted", .cause = null, .before_context_tokens = 100, .after_context_tokens = 50, .usage = usage, .diagnostic = "", .diagnostic_truncated = false, .diagnostic_redacted = false };
     }
     const l = limits(c, true);
-    if (history.validateCandidate(&wire, l)) |failure| {
+    if (try history.validateCandidate(std.testing.allocator, &wire, l)) |failure| {
         std.debug.print("invalid scope={s} code={s}\n", .{ @tagName(failure.scope), @tagName(failure.code) });
         return error.InvalidSyntheticFixture;
     }
@@ -235,7 +235,7 @@ test "stage A per-field legal SQL representation counterexample" {
     for (run.file_changes.?, 0..) |*change, i| change.* = .{ .id = try std.fmt.allocPrint(a, "change-1-1-{d}", .{33 + i}), .order = 33 + i, .kind = "moved", .status = "applied", .display_path = field[0..4096], .from_display_path = field[0..4096], .before_bytes = 1, .after_bytes = 1, .artifact = null, .diff_complete = true, .redacted = false };
     run.next_activity_order = 289;
     const l = limits(c, true);
-    try std.testing.expect(history.validateCandidate(&wire, l) == null);
+    try std.testing.expect(try history.validateCandidate(std.testing.allocator, &wire, l) == null);
     var counter: Counter = .{};
     var restore: Restore = .{ .allocator = counter.allocator(), .budget = c.budget_bytes };
     var runtime = try task_runtime.Runtime.init(counter.allocator(), 1);

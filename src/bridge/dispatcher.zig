@@ -5,10 +5,10 @@
 const std = @import("std");
 const log = @import("metawork_log_contract");
 const renderer_errors = @import("renderer_errors.zig");
-const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
 const drafts = @import("metawork_product_drafts");
+const config_file = @import("config_file");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -24,15 +24,19 @@ const workspace_grant = @import("workspace_grant.zig");
 const skill_grant = @import("skill_grant.zig");
 const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
+const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 32;
+const async_product_handler_count = 39;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
 /// The identity fields and the success envelope fit in the remainder.
 const run_process_page_bytes: usize = native_sdk.bridge.max_result_bytes - 4 * 1024;
+/// One page of a Task's file changes: several hundred records of ordinary
+/// paths, and always the longest one.
+const file_changes_page_bytes: usize = 256 * 1024;
 const max_preview_in_flight: usize = 8;
 const max_diff_in_flight: usize = 8;
 const max_attachment_in_flight: usize = 4;
@@ -84,7 +88,18 @@ fn settingsChange(wire: handlers.SettingsChange) !SettingsChange {
             null,
         .automatic_error_reports = wire.automaticErrorReports,
         .model_setup_introduced = wire.modelSetupIntroduced,
+        .share_new_tasks = wire.shareNewTasks,
     };
+}
+
+fn writeConfigs(output: []u8, configs: std.EnumSet(config_file.Config)) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(output);
+    try writer.writeAll("{\"configs\":[");
+    var entries = configs.iterator();
+    var first = true;
+    while (entries.next()) |config| : (first = false) try writer.print("{s}\"{t}\"", .{ if (first) "" else ",", config });
+    try writer.writeAll("]}");
+    return writer.buffered();
 }
 
 fn writeSettingsView(output: []u8, view: SettingsView) ![]const u8 {
@@ -212,18 +227,6 @@ pub const McpSecretSlot = union(enum) {
     installation_credential: []const u8,
 };
 
-/// Application-owned Models effects that cannot run inside Product Control.
-pub const UpdatesHost = struct {
-    context: *anyopaque,
-    check_fn: *const fn (*anyopaque) update.CommandOutcome,
-    download_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-    website_fn: *const fn (*anyopaque) bool,
-    cancel_fn: *const fn (*anyopaque) void,
-    install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-    restart_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-    cancel_install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-};
-
 /// Application-owned MetaTeam inbox effects. The coordinator answers the
 /// asynchronous reads itself, on the main thread, once its request finishes.
 pub const InboxHost = struct {
@@ -252,7 +255,9 @@ pub const InboxHost = struct {
 pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
-    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
+    /// Fails with why a part was not staged, which the command's failure
+    /// records.
+    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) anyerror!u64,
     describe_fn: *const fn (*anyopaque) FeedbackDescription,
 };
 
@@ -275,6 +280,14 @@ pub const SettingsHost = struct {
     /// Transition T6 (src/app/legacy_preferences_import.zig): fills only
     /// what the user has not decided; false when nothing could be recorded.
     import_legacy_fn: *const fn (*anyopaque, SettingsChange) bool,
+};
+
+/// The damaged configuration files that were set aside and that the user was
+/// not told about yet (src/app/config_files.zig).
+pub const ConfigRecoveryHost = struct {
+    context: *anyopaque,
+    pending_fn: *const fn (*anyopaque) std.EnumSet(config_file.Config),
+    acknowledge_fn: *const fn (*anyopaque, std.EnumSet(config_file.Config)) void,
 };
 
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
@@ -313,11 +326,14 @@ pub const SettingsChange = struct {
     display_language: ?notification_text.Locale = null,
     automatic_error_reports: ?bool = null,
     model_setup_introduced: ?bool = null,
+    /// What comes of it is in the view, not among the settings.
+    share_new_tasks: ?bool = null,
 
     fn count(self: SettingsChange) usize {
         return @as(usize, @intFromBool(self.display_language != null)) +
             @intFromBool(self.automatic_error_reports != null) +
-            @intFromBool(self.model_setup_introduced != null);
+            @intFromBool(self.model_setup_introduced != null) +
+            @intFromBool(self.share_new_tasks != null);
     }
 };
 
@@ -351,14 +367,13 @@ fn draftSlot(wire: handlers.DraftSlot) !drafts.Slot {
 pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
-    reset_store_fn: *const fn (*anyopaque, u64) models_contract.CommandResult,
+    /// Each answers its newest read once, at once or later; one it replaces
+    /// is the caller's to settle.
+    read_load_fn: *const fn (*anyopaque, models_contract.MenuSink(.load)) void,
+    read_ratios_fn: *const fn (*anyopaque, models_contract.MenuSink(.ratio)) void,
 
     fn refreshCatalog(self: ModelsHost) models_contract.CommandResult {
         return self.refresh_catalog_fn(self.context);
-    }
-
-    fn resetStore(self: ModelsHost, expected_revision: u64) models_contract.CommandResult {
-        return self.reset_store_fn(self.context, expected_revision);
     }
 };
 
@@ -399,21 +414,74 @@ const PendingDialog = struct {
     continuation: DialogContinuation = undefined,
     command: commands.Name = undefined,
 };
-const McpDraftReply = struct {
+const PendingReply = struct {
     responder: native_sdk.bridge.AsyncResponder,
     request_id: [native_sdk.bridge.max_id_bytes]u8 = undefined,
     request_len: usize,
 
-    fn init(responder: native_sdk.bridge.AsyncResponder, id: []const u8) McpDraftReply {
-        var reply: McpDraftReply = .{ .responder = responder, .request_len = id.len };
+    fn init(responder: native_sdk.bridge.AsyncResponder, id: []const u8) PendingReply {
+        var reply: PendingReply = .{ .responder = responder, .request_len = id.len };
         @memcpy(reply.request_id[0..id.len], id);
         return reply;
     }
 
-    fn success(self: *const McpDraftReply, response: []const u8) void {
+    fn success(self: *const PendingReply, response: []const u8) void {
         self.responder.success(self.request_id[0..self.request_len], response) catch {};
     }
 };
+
+const ModelChoiceCommand = enum {
+    select,
+    effort,
+
+    fn name(self: ModelChoiceCommand) commands.Name {
+        return switch (self) {
+            .select => @field(commands.Name, commands.select_task_model),
+            .effort => @field(commands.Name, commands.set_task_reasoning_effort),
+        };
+    }
+};
+const PendingModelChoice = struct { ticket: u64, task_id: u64, command: ModelChoiceCommand, reply: PendingReply };
+
+const MenuReadState = enum { ready, superseded, unavailable };
+
+/// A read for the model menu the Renderer is waiting on.
+fn PendingMenuRead(comptime fact: models_contract.MenuFact) type {
+    return struct {
+        reply: PendingReply,
+        request_id: u64,
+
+        const command = switch (fact) {
+            .load => commands.models_read_load,
+            .ratio => commands.models_read_ratios,
+        };
+
+        fn write(self: *const @This(), writer: *std.Io.Writer, state: MenuReadState, models: []const fact.Model()) std.Io.Writer.Error!void {
+            var json: std.json.Stringify = .{ .writer = writer };
+            try json.beginObject();
+            try json.objectField("requestId");
+            try json.print("\"{d}\"", .{self.request_id});
+            try json.objectField("state");
+            try json.write(state);
+            try json.objectField("models");
+            try json.beginArray();
+            for (models) |model| switch (fact) {
+                .load => try json.write(.{ .modelId = model.model_id, .level = model.level }),
+                .ratio => {
+                    try json.beginObject();
+                    try json.objectField("modelId");
+                    try json.write(model.model_id);
+                    // The shortest digits that read back as this number.
+                    try json.objectField("ratio");
+                    try json.print("{d}", .{model.ratio});
+                    try json.endObject();
+                },
+            };
+            try json.endArray();
+            try json.endObject();
+        }
+    };
+}
 
 pub const Dispatcher = struct {
     const PreviewRelease = struct {
@@ -430,7 +498,7 @@ pub const Dispatcher = struct {
     };
     const PreviewMedia = struct { token: []const u8, media: product_control.FilePreviewMedia };
     const PreviewInFlight = struct {
-        answer: enum { preview, directory, description } = .preview,
+        answer: enum { preview, directory, description, thumbnail } = .preview,
         active: bool = false,
         generation: u64 = 0,
         window_id: native_sdk.platform.WindowId = 0,
@@ -448,6 +516,8 @@ pub const Dispatcher = struct {
         generation: u64,
         operation_id: u64,
         window_id: native_sdk.platform.WindowId,
+        /// The web page the file is to be shown in; zero for the others.
+        page: u64 = 0,
         cancelled: bool = false,
         responder: native_sdk.bridge.AsyncResponder,
         request_id: [native_sdk.bridge.max_id_bytes]u8,
@@ -500,18 +570,26 @@ pub const Dispatcher = struct {
     platform: Platform,
     automation: AutomationAuthority,
     mcp_management_host: ?McpManagementHost = null,
-    mcp_draft_probe: ?McpDraftReply = null,
-    mcp_draft_add: ?McpDraftReply = null,
+    mcp_draft_probe: ?PendingReply = null,
+    mcp_draft_add: ?PendingReply = null,
+    /// The Renderer waits for these; Product Control has the choices.
+    model_choices: std.ArrayList(PendingModelChoice) = .empty,
     models_host: ?ModelsHost = null,
-    updates_host: ?UpdatesHost = null,
+    menu_reads: struct {
+        load: ?PendingMenuRead(.load) = null,
+        ratio: ?PendingMenuRead(.ratio) = null,
+    } = .{},
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
+    config_recovery_host: ?ConfigRecoveryHost = null,
+    web_page_host: ?web_page.Host = null,
     legacy_credentials_host: ?LegacyCredentialsHost = null,
     drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
+    last_media_scope_task: ?u64 = null,
     callbacks: callback_gate.State = .{},
     grants: workspace_grant.State = .{},
     skill_grants: skill_grant.State = .{},
@@ -533,6 +611,9 @@ pub const Dispatcher = struct {
     renderer_locale: ?notification_text.Locale = null,
     preview_high_water: u64 = 0,
     preview_grants: [product_control.max_file_preview_media]?PreviewGrant = @splat(null),
+    /// What the address of a preview's copy starts with, once Application
+    /// answers the requests made for one.
+    preview_address_base: ?[]const u8 = null,
     preview_timer_armed: bool = false,
     file_action_timer_armed: bool = false,
     file_actions_in_flight: [2]?FileActionInFlight = @splat(null),
@@ -577,6 +658,7 @@ pub const Dispatcher = struct {
         self.window_chrome_connected = false;
         self.control = null;
         self.delivery.deinitOwnedBuffers();
+        self.model_choices.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -592,6 +674,14 @@ pub const Dispatcher = struct {
         self.feedback_host = host;
     }
 
+    pub fn setConfigRecoveryHost(self: *Dispatcher, host: ?ConfigRecoveryHost) void {
+        self.config_recovery_host = host;
+    }
+
+    pub fn setWebPageHost(self: *Dispatcher, host: ?web_page.Host) void {
+        self.web_page_host = host;
+    }
+
     pub fn setSettingsHost(self: *Dispatcher, host: ?SettingsHost) void {
         self.settings_host = host;
     }
@@ -602,10 +692,6 @@ pub const Dispatcher = struct {
 
     pub fn setDraftsHost(self: *Dispatcher, host: ?DraftsHost) void {
         self.drafts_host = host;
-    }
-
-    pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
-        self.updates_host = host;
     }
 
     fn recordCommandFailure(self: *Dispatcher, name: commands.Name, err: anyerror) void {
@@ -663,6 +749,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.settings_describe, .function = describeSettings },
             .{ .name = commands.settings_update, .function = updateSettings },
             .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.config_recovery_describe, .function = describeConfigRecovery },
+            .{ .name = commands.config_recovery_acknowledge, .function = acknowledgeConfigRecovery },
             .{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },
             .{ .name = commands.drafts_describe, .function = describeDrafts },
             .{ .name = commands.connect, .function = connectEvents },
@@ -671,21 +759,17 @@ pub const Dispatcher = struct {
             .{ .name = commands.window_chrome_refresh, .function = refreshWindowChrome },
             .{ .name = commands.window_chrome_control, .function = controlWindowChrome },
             .{ .name = commands.window_chrome_disconnect, .function = disconnectWindowChrome },
-            .{ .name = commands.read_preview_image, .function = readPreviewImage },
-            .{ .name = commands.media_thumbnail, .function = mediaThumbnail },
-            .{ .name = commands.read_preview_video, .function = readPreviewVideo },
             .{ .name = commands.open_external_link, .function = openExternalLink },
+            .{ .name = commands.web_page_open, .function = openWebPage },
+            .{ .name = commands.web_page_place, .function = placeWebPage },
+            .{ .name = commands.web_page_act, .function = actOnWebPage },
+            .{ .name = commands.web_page_close, .function = closeWebPage },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
-            .{ .name = commands.updates_check, .function = checkUpdates },
-            .{ .name = commands.updates_open_download, .function = openUpdateDownload },
-            .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
-            .{ .name = commands.updates_prepare_install, .function = prepareUpdateInstall },
-            .{ .name = commands.updates_cancel_install, .function = cancelUpdateInstall },
-            .{ .name = commands.updates_restart_to_install, .function = restartToInstallUpdate },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.inbox_mark_read, .function = markInboxRead },
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
+            .{ .name = commands.file_changes, .function = listFileChanges },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
             .{ .name = commands.set_project_pinned, .function = setProjectPinned },
@@ -694,6 +778,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_automatic_workspace_root, .function = retryAutomaticWorkspaceRoot },
             .{ .name = commands.read_global_instructions, .function = readGlobalInstructions },
             .{ .name = commands.save_global_instructions, .function = saveGlobalInstructions },
+            .{ .name = commands.read_memory, .function = readMemory },
+            .{ .name = commands.set_memory_enabled, .function = setMemoryEnabled },
             .{ .name = commands.read_skill_scope, .function = readSkillScope },
             .{ .name = commands.refresh_workspace_skill_catalog, .function = refreshWorkspaceSkillCatalog },
             .{ .name = commands.refresh_skill_catalog, .function = refreshSkillCatalog },
@@ -706,6 +792,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_skill, .function = retrySkill },
             .{ .name = commands.skill_detail, .function = skillDetail },
             .{ .name = commands.mcp_cancel_installation, .function = cancelMcpInstallation },
+            .{ .name = commands.office_answer_request, .function = answerOfficeRequest },
             .{ .name = commands.mcp_create_stdio_server, .function = createMcpStdioServer },
             .{ .name = commands.mcp_create_http_server, .function = createMcpHttpServer },
             .{ .name = commands.mcp_update_stdio_connection, .function = updateMcpStdioConnection },
@@ -727,8 +814,9 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_retry_refresh, .function = accountRetryRefresh },
             .{ .name = commands.account_refresh_summary, .function = accountRefreshSummary },
             .{ .name = commands.account_open_recharge, .function = accountOpenRecharge },
+            .{ .name = commands.account_open_account_page, .function = accountOpenAccountPage },
+            .{ .name = commands.account_open_membership, .function = accountOpenMembership },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
-            .{ .name = commands.models_reset_store, .function = modelsResetStore },
             .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
             .{ .name = commands.custom_provider_create, .function = customProviderCreate },
             .{ .name = commands.builtin_provider_create, .function = builtinProviderCreate },
@@ -748,14 +836,22 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_input, .function = retryInput },
             .{ .name = commands.edit_input, .function = editInput },
             .{ .name = commands.discard_input_retry, .function = discardInputRetry },
+            .{ .name = commands.insert_input, .function = insertInput },
+            .{ .name = commands.interrupt_with_input, .function = interruptWithInput },
+            .{ .name = commands.withdraw_input, .function = withdrawInput },
+            .{ .name = commands.stop_input, .function = stopInput },
+            .{ .name = commands.answer_turn_start, .function = answerTurnStart },
+            .{ .name = commands.delete_input, .function = deleteInput },
+            .{ .name = commands.recover_run, .function = recoverRun },
+            .{ .name = commands.restart_execution, .function = restartExecution },
             .{ .name = commands.stop, .function = stopTask },
+            .{ .name = commands.control_goal, .function = controlGoal },
             .{ .name = commands.release_attachment, .function = releaseAttachment },
             .{ .name = commands.begin_attachment_receive, .function = beginAttachmentReceive },
             .{ .name = commands.append_attachment_receive, .function = appendAttachmentReceive },
             .{ .name = commands.finish_attachment_receive, .function = finishAttachmentReceive },
             .{ .name = commands.cancel_attachment_receive, .function = cancelAttachmentReceive },
             .{ .name = commands.set_approval_mode, .function = setApprovalMode },
-            .{ .name = commands.select_task_model, .function = selectTaskModel },
             .{ .name = commands.restore_task, .function = restoreTask },
             .{ .name = commands.retry_session_close, .function = retrySessionClose },
             .{ .name = commands.compact, .function = compactTask },
@@ -768,7 +864,11 @@ pub const Dispatcher = struct {
             .{ .name = commands.set_task_pinned, .function = setTaskPinned },
             .{ .name = commands.archive_task, .function = archiveTask },
             .{ .name = commands.mark_task_completion_seen, .function = markTaskCompletionSeen },
+            .{ .name = commands.watch_shared_tasks, .function = watchSharedTasks },
+            .{ .name = commands.act_on_shared_task, .function = actOnSharedTask },
             .{ .name = commands.delete_task, .function = deleteTask },
+            .{ .name = commands.retry_shared_deletion, .function = retrySharedDeletion },
+            .{ .name = commands.keep_task_unshared, .function = keepTaskUnshared },
             .{ .name = commands.recover_task_history, .function = recoverTaskHistory },
             .{ .name = commands.create_scheduled_task, .function = createScheduledTask },
             .{ .name = commands.update_scheduled_task, .function = updateScheduledTask },
@@ -827,6 +927,13 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[29] = self.asyncHandler(commands.drafts_read, beginDraftRead, "Drafts are unavailable");
         self.registered_async_handlers[30] = self.asyncHandler(commands.drafts_write, beginDraftWrite, "Drafts are unavailable");
         self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
+        self.registered_async_handlers[32] = self.asyncHandler(commands.media_thumbnail, beginMediaThumbnail, "Thumbnail rejected");
+        self.registered_async_handlers[33] = self.asyncHandler(commands.models_read_load, MenuReader(.load).begin, "Model load is unavailable");
+        self.registered_async_handlers[34] = self.asyncHandler(commands.models_read_ratios, MenuReader(.ratio).begin, "Model ratios are unavailable");
+        self.registered_async_handlers[35] = self.asyncHandler(commands.web_page_open_file, openFilePage, "File page rejected");
+        self.registered_async_handlers[36] = self.asyncHandler(commands.read_shared_messages, respondSharedMessages, "Shared messages are unavailable");
+        self.registered_async_handlers[37] = self.asyncHandler(commands.select_task_model, selectTaskModel, null);
+        self.registered_async_handlers[38] = self.asyncHandler(commands.set_task_reasoning_effort, setTaskReasoningEffort, null);
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -842,6 +949,8 @@ pub const Dispatcher = struct {
         }
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
+        self.settleModelChoices();
+        self.settleMenuReads();
         self.settleDialogs();
     }
 
@@ -854,7 +963,8 @@ pub const Dispatcher = struct {
 
     pub fn assertQuiescent(self: *Dispatcher) void {
         self.callbacks.assertQuiescent();
-        std.debug.assert(self.mcp_draft_probe == null and self.mcp_draft_add == null);
+        std.debug.assert(self.mcp_draft_probe == null and self.mcp_draft_add == null and self.menu_reads.load == null and self.menu_reads.ratio == null);
+        std.debug.assert(self.model_choices.items.len == 0);
         for (self.dialogs) |entry| std.debug.assert(!entry.active);
     }
 
@@ -890,10 +1000,13 @@ pub const Dispatcher = struct {
     }
 
     pub fn breakConnection(self: *Dispatcher) void {
+        self.last_media_scope_task = null;
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
+        self.closeWebPages();
+        self.settleModelChoices();
+        self.settleMenuReads();
         self.settleDialogs();
-        if (self.updates_host) |host| host.cancel_fn(host.context);
         if (self.inbox_host) |host| host.cancel_fn(host.context);
         self.cancelFileActionConnection();
         self.cancelPreviewConnection();
@@ -963,9 +1076,7 @@ pub const Dispatcher = struct {
         if (timer_id == preview_timer_id) {
             if (self.control) |control| {
                 control.drainFilePreviewCompletions(self.filePreviewSink());
-                for (&self.preview_grants) |*entry| if (entry.*) |grant| {
-                    if (!control.hasFilePreviewMedia(grant.media.id)) entry.* = null;
-                };
+                self.dropEndedPreviews(control);
             }
             self.updatePreviewTimer();
             return true;
@@ -1079,6 +1190,7 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(renderer_errors.Report, invocation.request.payload);
         defer parsed.deinit();
         try parsed.value.validate();
+        const task_id = if (parsed.value.taskId) |id| try handlers.parseWireId(id) else null;
         if (self.log_sink) |sink| {
             const now_ns = self.now();
             const window = &self.renderer_error_window;
@@ -1090,7 +1202,7 @@ pub const Dispatcher = struct {
                 // window if the platform cannot schedule its one-shot timer.
                 self.platform.start_timer_fn(self.platform.context, renderer_errors_timer_id, interval, false) catch {};
             }
-            window.add(sink, parsed.value);
+            window.add(sink, parsed.value, task_id);
         }
         return "{}";
     }
@@ -1136,9 +1248,10 @@ pub const Dispatcher = struct {
             );
         }
         if (self.control) |control| control.cancelSnapshot();
+        self.closeWebPages();
         self.cancelPreviewConnection();
-        if (self.updates_host) |host| host.cancel_fn(host.context);
         if (self.inbox_host) |host| host.cancel_fn(host.context);
+        self.settleMenuReads();
         self.settleDialogs();
         self.cancelFileActionConnection();
         const previous = self.delivery.connectedGeneration();
@@ -1186,6 +1299,9 @@ pub const Dispatcher = struct {
             return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
+        // The first request of a new document: one that was reloaded in
+        // place told nobody, and its pages are still on the window.
+        self.closeWebPages();
         self.window_chrome_connected = false;
         self.window_chrome_generation +%= 1;
         if (self.window_chrome_generation == 0) self.window_chrome_generation = 1;
@@ -1370,9 +1486,37 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.SettingsChange, invocation.request.payload);
         defer parsed.deinit();
         const change = try settingsChange(parsed.value);
-        if (change.count() == 0) return error.InvalidBridgePayload;
+        // No older release kept whether new Tasks are shared.
+        if (change.count() == 0 or change.share_new_tasks != null) return error.InvalidBridgePayload;
         const host = self.settings_host orelse return error.InvalidBridgePayload;
         return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    fn describeConfigRecovery(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.config_recovery_host orelse return error.InvalidBridgePayload;
+        return writeConfigs(output, host.pending_fn(host.context));
+    }
+
+    /// The reply carries what is still to be shown.
+    fn acknowledgeConfigRecovery(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.ConfigRecoveryAcknowledge, invocation.request.payload);
+        defer parsed.deinit();
+        var seen: std.EnumSet(config_file.Config) = .empty;
+        for (parsed.value.configs) |name|
+            seen.insert(std.meta.stringToEnum(config_file.Config, name) orelse return error.InvalidBridgePayload);
+        const host = self.config_recovery_host orelse return error.InvalidBridgePayload;
+        host.acknowledge_fn(host.context, seen);
+        return writeConfigs(output, host.pending_fn(host.context));
     }
 
     /// Transition T4: describes the old credentials left for the user, or
@@ -1470,61 +1614,8 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
         const offset = try handlers.parseWireId(parsed.value.offset);
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
-        const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
+        const staged = try host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text);
         return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
-    }
-
-    fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
-        defer parsed.deinit();
-        const result: update.CommandOutcome = if (self.updates_host) |host| host.check_fn(host.context) else .unavailable;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
-    }
-
-    fn openUpdateDownload(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.UpdateDownload, invocation.request.payload);
-        defer parsed.deinit();
-        _ = try update.Version.parse(parsed.value.expectedVersion);
-        const result: update.CommandOutcome = if (self.updates_host) |host| host.download_fn(host.context, parsed.value.expectedVersion) else .unavailable;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
-    }
-
-    fn prepareUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.installCommand(invocation, output, .prepare);
-    }
-
-    fn cancelUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.installCommand(invocation, output, .cancel);
-    }
-
-    fn restartToInstallUpdate(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.installCommand(invocation, output, .restart);
-    }
-
-    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, cancel, restart }) anyerror![]const u8 {
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.UpdateDownload, invocation.request.payload);
-        defer parsed.deinit();
-        _ = try update.Version.parse(parsed.value.expectedVersion);
-        const result: update.CommandOutcome = if (self.updates_host) |host| switch (step) {
-            .prepare => host.install_fn(host.context, parsed.value.expectedVersion),
-            .cancel => host.cancel_install_fn(host.context, parsed.value.expectedVersion),
-            .restart => host.restart_fn(host.context, parsed.value.expectedVersion),
-        } else .unavailable;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
     }
 
     fn retryInbox(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -1674,17 +1765,6 @@ pub const Dispatcher = struct {
         if (!host.open_file_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
     }
 
-    fn openUpdateWebsite(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
-        defer parsed.deinit();
-        const opened = if (self.updates_host) |host| host.website_fn(host.context) else false;
-        return encodeExternalLinkOutcome(output, if (opened) "opened" else "unavailable");
-    }
-
     fn openExternalLink(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -1705,8 +1785,142 @@ pub const Dispatcher = struct {
         self.platform.open_external_url_fn(
             self.platform.context,
             parsed.value.url,
-        ) catch return encodeExternalLinkOutcome(output, "unavailable");
+        ) catch |err| {
+            // The command answers `unavailable`; the record says why, never
+            // the address.
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
+                .origin = switch (err) {
+                    error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                    else => .environment,
+                },
+                .command = @field(commands.Name, commands.open_external_link),
+                .@"error" = err,
+            });
+            return encodeExternalLinkOutcome(output, "unavailable");
+        };
         return encodeExternalLinkOutcome(output, "opened");
+    }
+
+    /// The pages belong to the interface that opened them: a connection that
+    /// ends or is replaced leaves none on the window.
+    fn closeWebPages(self: *Dispatcher) void {
+        if (self.web_page_host) |host| host.reset_fn(host.context);
+    }
+
+    /// Tells the connected Renderer what became of one of its pages.
+    pub fn emitWebPage(self: *Dispatcher, page: u64, event: web_page.Event) void {
+        const window_id = self.delivery.connectedWindow() orelse return;
+        const generation = self.delivery.connectedGeneration() orelse return;
+        var buffer: [native_sdk.platform.max_window_event_detail_bytes]u8 = undefined;
+        const detail = web_page.encodeEvent(&buffer, generation, page, event) catch return;
+        // A window that cannot take the event has no interface to tell.
+        self.platform.emit_fn(self.platform.context, window_id, web_page.event_name, detail) catch {};
+    }
+
+    /// The page a request names, on the connection it was sent on.
+    fn webPage(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, request: anytype) !u64 {
+        try self.delivery.validateConnection(try handlers.parseWireId(request.generation), invocation.source.window_id);
+        const page = try handlers.parseWireId(request.pageId);
+        if (page == 0) return error.InvalidBridgePayload;
+        return page;
+    }
+
+    /// The record of a failure says why, never the address.
+    fn encodeWebPageOutcome(self: *Dispatcher, comptime name: []const u8, output: []u8, result: anyerror!web_page.Outcome) ![]const u8 {
+        const outcome: web_page.Outcome = result catch |err| failed: {
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
+                .origin = switch (err) {
+                    error.RuntimeUnavailable, error.WindowNotFound => log.Origin.internal,
+                    else => .environment,
+                },
+                .command = @field(commands.Name, name),
+                .@"error" = err,
+            });
+            break :failed .unavailable;
+        };
+        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)});
+    }
+
+    fn openWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.WebPageOpen, invocation.request.payload, 32 * 1024);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const bounds = try web_page.parseBounds(parsed.value.bounds);
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        if (!validWebAddress(parsed.value.url)) return self.encodeWebPageOutcome(commands.web_page_open, output, .rejected);
+        self.cancelFilePage(page);
+        return self.encodeWebPageOutcome(commands.web_page_open, output, host.open_fn(host.context, page, parsed.value.url, bounds));
+    }
+
+    /// Shows a Workspace file in a page. The Renderer names the file; who may
+    /// read it is Product's to say, and where it is served from is
+    /// Application's. It is a file operation, answered and cancelled as one.
+    fn openFilePage(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.WebPageOpenFile, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const page = request.pageId.value;
+        if (page == 0) return error.InvalidBridgePayload;
+        const bounds = try web_page.parseBounds(request.bounds);
+        const control = try self.requireProductControl();
+        const completion = try self.reserveFileAction(invocation, responder, request.generation.value, request.operationId.value) orelse return;
+        self.cancelFilePage(page);
+        self.fileActionSlot(completion).?.page = page;
+        self.adoptFileAction(completion, control.beginFilePage(completion, request.target.value, .{ .id = page, .bounds = bounds }));
+    }
+
+    /// The page closes, or is to show something else: a file still on its
+    /// way to it is not shown.
+    fn cancelFilePage(self: *Dispatcher, page: u64) void {
+        for (self.file_actions_in_flight) |entry| if (entry) |slot| {
+            if (slot.page == page) self.cancelFileOperation(slot.completion_id);
+        };
+    }
+
+    fn placeWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WebPagePlace, invocation.request.payload);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const bounds = if (parsed.value.bounds) |wire| try web_page.parseBounds(wire) else null;
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        return self.encodeWebPageOutcome(commands.web_page_place, output, host.place_fn(host.context, page, bounds));
+    }
+
+    fn actOnWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WebPageAct, invocation.request.payload);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const action = std.meta.stringToEnum(web_page.Action, parsed.value.action) orelse return error.InvalidBridgePayload;
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        return self.encodeWebPageOutcome(commands.web_page_act, output, host.act_fn(host.context, page, action));
+    }
+
+    fn closeWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WebPageClose, invocation.request.payload);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        self.cancelFilePage(page);
+        host.close_fn(host.context, page);
+        return self.encodeWebPageOutcome(commands.web_page_close, output, .accepted);
     }
 
     /// Installs the Renderer's localized notification strings. Admitted on
@@ -1800,6 +2014,10 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         var receipt_queries: [64]product_control.ViewReceiptQuery = undefined;
         var view = ViewWriteContext{ .control = try self.requireProductControl(), .request = try parsed.value.product(&receipt_queries) };
+        if (view.request.task_id != self.last_media_scope_task) {
+            self.last_media_scope_task = view.request.task_id;
+            if (view.request.task_id) |task_id| view.control.attendMediaWorkspace(task_id);
+        }
         const descriptor = self.delivery.publishSnapshot(
             invocation.source.window_id,
             view.control.projectionSecurityEpoch(),
@@ -2049,6 +2267,34 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"generation\":\"{d}\",\"operationId\":\"{d}\",\"cancelled\":{}}}", .{ generation, operation, cancelled });
     }
 
+    /// What a Task's Runs changed, a page at a time: names and sizes, never
+    /// what is in the files.
+    fn listFileChanges(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.FileChangesRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const after: product_control.FileChangeCursor = if (parsed.value.after) |after| .{
+            .run_id = try handlers.parseWireId(after.runId),
+            .order = try handlers.parseWireId(after.order),
+        } else .{};
+        if (parsed.value.after != null and (after.run_id == 0 or after.order == 0)) return error.InvalidBridgeId;
+        const page_buffer = try self.allocator.alloc(u8, file_changes_page_bytes);
+        defer self.allocator.free(page_buffer);
+        const page = try (try self.requireProductControl()).writeFileChangesPage(page_buffer, task_id, after);
+        var writer = std.Io.Writer.fixed(output);
+        try writer.print("{{\"runs\":{s},\"next\":", .{page.json});
+        if (page.next) |next|
+            try writer.print("{{\"runId\":\"{d}\",\"order\":\"{d}\"}}}}", .{ next.run_id, next.order })
+        else
+            try writer.writeAll("null}");
+        return writer.buffered();
+    }
+
     fn updateFileActionTimer(self: *Dispatcher) void {
         const active = if (self.control) |control| control.hasFileActions() else false;
         if (active and !self.file_action_timer_armed) {
@@ -2133,10 +2379,38 @@ pub const Dispatcher = struct {
         try responder.success(invocation.request.id, writer.buffered());
     }
 
+    fn respondSharedMessages(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.SharedMessagesRequest, invocation.request.payload);
+        defer parsed.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        const generation = try handlers.parseWireId(parsed.value.generation);
+        const request_id = try handlers.parseWireId(parsed.value.requestId);
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (request_id == 0 or task_id == 0) return error.InvalidBridgePayload;
+        try self.delivery.validateConnection(generation, invocation.source.window_id);
+        const control = try self.requireProductControl();
+        const page_buffer = try self.allocator.alloc(u8, run_process_page_bytes);
+        defer self.allocator.free(page_buffer);
+        const page = try control.writeSharedPage(page_buffer, task_id, parsed.value.version, parsed.value.from);
+        const result = try self.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
+        defer self.allocator.free(result);
+        var writer = std.Io.Writer.fixed(result);
+        try writer.print("{{\"generation\":\"{d}\",\"requestId\":\"{d}\",\"state\":\"{s}\",\"securityEpoch\":\"{d}\",\"first\":{d},\"messages\":{s},\"next\":", .{
+            generation, request_id, @tagName(page.state), control.projectionSecurityEpoch(), page.first, page.json,
+        });
+        if (page.next) |next| try writer.print("{d}}}", .{next}) else try writer.writeAll("null}");
+        try responder.success(invocation.request.id, writer.buffered());
+    }
+
     fn previewFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginPreview(invocation, responder) catch {
-            respondFilePreview(responder, invocation.request.id, .failed, "", false, false, null);
+        self.beginPreview(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.preview_file), err);
+            _ = respondFilePreview(null, responder, invocation.request.id, .failed, "", false, false, null);
         };
     }
     fn beginPreview(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -2145,11 +2419,12 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.FilePreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
-            respondFilePreview(responder, invocation.request.id, .busy, "", false, false, null);
+            _ = respondFilePreview(null, responder, invocation.request.id, .busy, "", false, false, null);
             return;
         };
         for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
@@ -2165,7 +2440,9 @@ pub const Dispatcher = struct {
     }
     fn describeFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginDescription(invocation, responder) catch {
+        self.beginDescription(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.describe_file), err);
             respondFileDescription(responder, invocation.request.id, .failed, null);
         };
     }
@@ -2175,7 +2452,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.FilePreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
@@ -2196,7 +2474,9 @@ pub const Dispatcher = struct {
     }
     fn listDirectory(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginListDirectory(invocation, responder) catch {
+        self.beginListDirectory(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.list_directory), err);
             respondDirectory(responder, invocation.request.id, .failed, &.{}, false, false);
         };
     }
@@ -2206,7 +2486,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.ListDirectoryRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water or parsed.value.path.len > product_control.max_file_target_path_bytes) return error.InvalidBridgePayload;
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
+        if (parsed.value.path.len > product_control.max_file_target_path_bytes) return error.InvalidBridgePayload;
         self.preview_high_water = key.preview_id;
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         if (task_id == 0) return error.InvalidBridgePayload;
@@ -2259,6 +2540,7 @@ pub const Dispatcher = struct {
             var descriptor: ?PreviewMedia = null;
             if (result.media) |media| {
                 if (state == .ready) {
+                    if (self.control) |control| self.dropEndedPreviews(control);
                     const vacant = for (&self.preview_grants) |*entry| {
                         if (entry.* == null) break entry;
                     } else null;
@@ -2272,7 +2554,13 @@ pub const Dispatcher = struct {
                     _ = control.releaseFilePreview(media.id);
                 };
             }
-            answerPreview(&pending, state, result, descriptor);
+            // What the interface was never told of is not kept for it.
+            if (!self.answerPreview(&pending, state, result, descriptor)) if (descriptor) |handed| {
+                for (&self.preview_grants) |*entry| if (entry.*) |grant| {
+                    if (grant.media.id == handed.media.id) entry.* = null;
+                };
+                if (self.control) |control| _ = control.releaseFilePreview(handed.media.id);
+            };
             if (pending.release_waiter) |waiter| respondPreviewRelease(waiter.responder, waiter.request_id[0..waiter.request_len], pending.generation, pending.preview_id);
             self.updatePreviewTimer();
             return;
@@ -2281,14 +2569,48 @@ pub const Dispatcher = struct {
             _ = control.releaseFilePreview(media.id);
         };
     }
-    /// One request, one answer, in the shape it asked for.
-    fn answerPreview(pending: *const PreviewInFlight, state: product_control.FilePreviewState, result: product_control.FilePreviewResult, media: ?PreviewMedia) void {
+    /// Forgets the grants whose preview Product ended.
+    fn dropEndedPreviews(self: *Dispatcher, control: *product_control.Runtime) void {
+        for (&self.preview_grants) |*entry| if (entry.*) |grant| {
+            if (!control.hasFilePreviewMedia(grant.media.id)) entry.* = null;
+        };
+    }
+
+    /// Application answers requests for what a preview hands over at
+    /// addresses that start with `base`, which outlives this Dispatcher.
+    pub fn setPreviewAddresses(self: *Dispatcher, base: []const u8) void {
+        self.preview_address_base = base;
+    }
+
+    /// What the address ending in `token` stands for now, for a load the main
+    /// WebView of `window_id` makes. Null where it stands for nothing, or no
+    /// longer may be shown.
+    pub fn previewCopy(self: *Dispatcher, window_id: native_sdk.platform.WindowId, token: []const u8, path_buffer: []u8) ?product_control.FilePreviewCopy {
+        const control = self.control orelse return null;
+        for (&self.preview_grants) |*entry| if (entry.*) |grant| {
+            if (!std.mem.eql(u8, &grant.token, token)) continue;
+            self.delivery.validateConnection(grant.generation, window_id) catch return null;
+            if (grant.window_id != window_id) return null;
+            return control.filePreviewCopy(grant.media.id, path_buffer) catch {
+                _ = control.releaseFilePreview(grant.media.id);
+                entry.* = null;
+                return null;
+            };
+        };
+        return null;
+    }
+
+    /// One request, one answer, in the shape it asked for. Whether a preview's
+    /// answer went out.
+    fn answerPreview(self: *const Dispatcher, pending: *const PreviewInFlight, state: product_control.FilePreviewState, result: product_control.FilePreviewResult, media: ?PreviewMedia) bool {
         const request_id = pending.request_id_storage[0..pending.request_id_len];
         switch (pending.answer) {
-            .preview => respondFilePreview(pending.responder, request_id, state, result.content, result.truncated, result.redacted, media),
+            .preview => return respondFilePreview(self.preview_address_base, pending.responder, request_id, state, result.content, result.truncated, result.redacted, media),
             .directory => respondDirectory(pending.responder, request_id, state, result.entries, result.truncated, result.redacted),
             .description => respondFileDescription(pending.responder, request_id, state, result.description),
+            .thumbnail => respondThumbnail(pending.responder, request_id, state, result.thumbnail),
         }
+        return true;
     }
     fn respondPreviewRelease(responder: native_sdk.bridge.AsyncResponder, id: []const u8, generation: u64, preview_id: u64) void {
         var buffer: [180]u8 = undefined;
@@ -2356,56 +2678,114 @@ pub const Dispatcher = struct {
             // its message persisted. Product decides the latter, so a target
             // that names nothing is an ordinary `missing` from there.
             .message_attachment => return .{ .target = target.product().? },
+            // The picture the Account projection named: Product asks Account
+            // whether that revision is still the one shown.
+            .account_avatar => return .{ .target = target.product().? },
         }
     }
 
-    /// The thumbnail tier is a single synchronous answer: Product holds the
-    /// derived pixels already, so there is no queue, no grant and no chunk
-    /// reader, and nothing stays reserved after the response is written.
-    fn mediaThumbnail(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
+    /// The thumbnail tier answers once, with the whole image: no grant, no
+    /// chunk reader, and nothing held once the answer is written. An
+    /// attachment's chip was derived when it was staged and is answered at
+    /// once. A Workspace file's thumbnail is derived from its current content
+    /// on the File Preview lane, which it shares with previews and
+    /// descriptions: the same in-flight table, ids, release and deadline.
+    fn beginMediaThumbnail(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.MediaThumbnailRequest, invocation.request.payload);
         defer parsed.deinit();
-        const generation = try handlers.parseWireId(parsed.value.generation);
-        try self.delivery.validateConnection(generation, invocation.source.window_id);
+        const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
+        // A thumbnail released or replaced before its request arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
+        self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
-        const resolution = try self.resolveMediaTarget(generation, invocation.source.window_id, parsed.value.target);
-        const target = switch (resolution) {
-            .target => |value| value,
-            .missing => return std.fmt.bufPrint(output, "{{\"state\":\"missing\"}}", .{}),
-        };
-        // A Task-owned chip is one bounded read of an already derived item;
-        // this frame lends that read its buffer, and nothing is held once the
-        // response is written.
-        var derivative: [product_control.max_attachment_thumbnail_bytes]u8 = undefined;
-        return switch (control.mediaThumbnail(target, &derivative)) {
-            .ready => |thumbnail| writeMediaThumbnail(output, thumbnail),
-            .unavailable => |state| std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{filePreviewStateName(state)}),
-        };
+        switch (parsed.value.target) {
+            .media => |media| {
+                const resolution = try self.resolveMediaTarget(key.generation, invocation.source.window_id, media);
+                const target = switch (resolution) {
+                    .target => |value| value,
+                    .missing => return respondThumbnail(responder, invocation.request.id, .missing, null),
+                };
+                // A Task-owned chip is one bounded read of an already derived
+                // item; this frame lends that read its buffer.
+                var derivative: [product_control.max_attachment_thumbnail_bytes]u8 = undefined;
+                switch (control.mediaThumbnail(target, &derivative)) {
+                    .ready => |thumbnail| respondThumbnail(responder, invocation.request.id, .ready, thumbnail),
+                    .unavailable => |state| respondThumbnail(responder, invocation.request.id, state, null),
+                }
+            },
+            .file => |target| {
+                const id = self.reserveFilePreview(responder, invocation.request.id) orelse
+                    return respondThumbnail(responder, invocation.request.id, .busy, null);
+                for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
+                    slot.generation = key.generation;
+                    slot.preview_id = key.preview_id;
+                    slot.window_id = invocation.source.window_id;
+                    slot.answer = .thumbnail;
+                    break;
+                };
+                switch (control.beginFileThumbnail(id, target)) {
+                    .queued => self.updatePreviewTimer(),
+                    .immediate => |state| self.completeFilePreview(.{ .completion_id = id, .state = state, .content = "", .truncated = false, .redacted = false }),
+                }
+            },
+        }
     }
 
-    fn writeMediaThumbnail(output: []u8, thumbnail: product_control.MediaThumbnail) ![]const u8 {
-        const prefix = try std.fmt.bufPrint(
-            output,
-            "{{\"state\":\"ready\",\"thumbnail\":{{\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"width\":{d},\"height\":{d},\"securityEpoch\":\"{d}\",\"dataBase64\":\"",
-            .{ thumbnail.media_type, thumbnail.bytes.len, thumbnail.width, thumbnail.height, thumbnail.security_epoch },
-        );
+    /// `ready` carries the image whole; every other answer is its state, and
+    /// an image past the limits a Host decodes also says why.
+    fn respondThumbnail(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, thumbnail: ?product_control.MediaThumbnail) void {
+        var buffer: [native_sdk.bridge.max_result_bytes]u8 = undefined;
+        const response = writeMediaThumbnail(&buffer, state, thumbnail) catch {
+            responder.fail(request_id, .internal_error, "Thumbnail encoding failed") catch {};
+            return;
+        };
+        responder.success(request_id, response) catch {};
+    }
+
+    fn writeMediaThumbnail(output: []u8, state: product_control.FilePreviewState, thumbnail: ?product_control.MediaThumbnail) ![]const u8 {
+        const ready = if (state == .ready) thumbnail else null;
+        const value = ready orelse return switch (state) {
+            .image_limit, .animated_image => std.fmt.bufPrint(output, "{{\"state\":\"unsupported\",\"reason\":\"{s}\"}}", .{@tagName(state)}),
+            else => std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{thumbnailStateName(if (state == .ready) .failed else state)}),
+        };
+        var writer = std.Io.Writer.fixed(output);
+        try writer.print("{{\"state\":\"ready\",\"thumbnail\":{{\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"width\":{d},\"height\":{d},", .{ value.media_type, value.bytes.len, value.width, value.height });
+        if (value.source) |source|
+            try writer.print("\"sourceWidth\":{d},\"sourceHeight\":{d},", .{ source.width, source.height })
+        else
+            try writer.writeAll("\"sourceWidth\":null,\"sourceHeight\":null,");
+        try writer.print("\"securityEpoch\":\"{d}\",\"dataBase64\":\"", .{value.security_epoch});
+        const prefix = writer.buffered().len;
         const suffix = "\"}}";
-        const encoded_len = std.base64.standard.Encoder.calcSize(thumbnail.bytes.len);
-        if (encoded_len > output.len - prefix.len - suffix.len) return error.InvalidBridgePayload;
-        const encoded = std.base64.standard.Encoder.encode(output[prefix.len..][0..encoded_len], thumbnail.bytes);
-        @memcpy(output[prefix.len + encoded.len ..][0..suffix.len], suffix);
-        return output[0 .. prefix.len + encoded.len + suffix.len];
+        const encoded_len = std.base64.standard.Encoder.calcSize(value.bytes.len);
+        if (encoded_len > output.len - prefix - suffix.len) return error.InvalidBridgePayload;
+        const encoded = std.base64.standard.Encoder.encode(output[prefix..][0..encoded_len], value.bytes);
+        @memcpy(output[prefix + encoded.len ..][0..suffix.len], suffix);
+        return output[0 .. prefix + encoded.len + suffix.len];
+    }
+
+    /// A thumbnail has no grant to re-authorize, so a stale security epoch is
+    /// an error like any other the Renderer asks again after.
+    fn thumbnailStateName(state: product_control.FilePreviewState) []const u8 {
+        return switch (state) {
+            .ready => "ready",
+            .busy => "busy",
+            .missing => "missing",
+            .restricted => "restricted",
+            .unsupported, .image_limit, .animated_image, .document_limit => "unsupported",
+            .changing => "changing",
+            .stale_security, .capacity, .failed => "error",
+        };
     }
 
     fn mediaPreview(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginMediaPreview(invocation, responder) catch {
-            respondFilePreview(responder, invocation.request.id, .failed, "", false, false, null);
+        self.beginMediaPreview(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.media_preview), err);
+            _ = respondFilePreview(null, responder, invocation.request.id, .failed, "", false, false, null);
         };
     }
 
@@ -2418,19 +2798,22 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.MediaPreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // The viewer tier takes the two attachment targets only.
+        if (parsed.value.target == .account_avatar) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const resolution = try self.resolveMediaTarget(key.generation, invocation.source.window_id, parsed.value.target);
         const target = switch (resolution) {
             .target => |value| value,
             .missing => {
-                respondFilePreview(responder, invocation.request.id, .missing, "", false, false, null);
+                _ = respondFilePreview(null, responder, invocation.request.id, .missing, "", false, false, null);
                 return;
             },
         };
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
-            respondFilePreview(responder, invocation.request.id, .busy, "", false, false, null);
+            _ = respondFilePreview(null, responder, invocation.request.id, .busy, "", false, false, null);
             return;
         };
         for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
@@ -2445,51 +2828,20 @@ pub const Dispatcher = struct {
         }
     }
 
-    fn readPreviewImage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, false);
-    }
-    fn readPreviewVideo(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, true);
-    }
-    fn readPreviewMedia(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, video: bool) ![]const u8 {
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        var parsed = try handlers.parsePayload(handlers.FilePreviewChunkRequest, invocation.request.payload);
-        defer parsed.deinit();
-        const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        const offset = std.math.cast(usize, try handlers.parseWireId(parsed.value.offset)) orelse return error.InvalidBridgePayload;
-        const control = try self.requireProductControl();
-        if (try handlers.parseWireId(parsed.value.securityEpoch) != control.projectionSecurityEpoch())
-            return std.fmt.bufPrint(output, "{{\"state\":\"stale_security\"}}", .{});
-        for (&self.preview_grants) |*entry| if (entry.*) |*grant| {
-            if (grant.generation != key.generation or grant.preview_id != key.preview_id or grant.window_id != invocation.source.window_id or !std.mem.eql(u8, &grant.token, parsed.value.token)) continue;
-            if (video != std.mem.eql(u8, grant.media.media_type, "video/mp4")) break;
-            if (grant.media.security_epoch != control.projectionSecurityEpoch()) {
-                _ = control.releaseFilePreview(grant.media.id);
-                entry.* = null;
-                return std.fmt.bufPrint(output, "{{\"state\":\"stale_security\"}}", .{});
-            }
-            const bytes = control.readFilePreviewMedia(grant.media.id, offset) catch |err| {
-                _ = control.releaseFilePreview(grant.media.id);
-                entry.* = null;
-                return std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{switch (err) {
-                    error.StaleSecurityEpoch => "stale_security",
-                    error.RestrictedPreview => "restricted",
-                    error.MissingPreview => "expired",
-                    else => "error",
-                }});
-            };
-            var writer = std.Io.Writer.fixed(output);
-            try writer.print("{{\"state\":\"ready\",\"token\":\"{s}\",\"offset\":\"{d}\",\"bytes\":\"{d}\",\"dataBase64\":\"", .{ grant.token, offset, bytes.len });
-            const encoded = try writer.writableSlice(std.base64.standard.Encoder.calcSize(bytes.len));
-            _ = std.base64.standard.Encoder.encode(encoded, bytes);
-            try writer.writeAll("\"}");
-            return writer.buffered();
-        };
-        return std.fmt.bufPrint(output, "{{\"state\":\"expired\"}}", .{});
-    }
+    /// What a preview hands over, as its answer names it.
+    const PreviewMediaKind = enum {
+        image,
+        video,
+        audio,
+        document,
+
+        fn of(media_type: []const u8) PreviewMediaKind {
+            if (std.mem.startsWith(u8, media_type, "video/")) return .video;
+            if (std.mem.startsWith(u8, media_type, "application/")) return .document;
+            return if (std.mem.startsWith(u8, media_type, "audio/")) .audio else .image;
+        }
+    };
+
     fn updatePreviewTimer(self: *Dispatcher) void {
         const active = if (self.control) |control| control.hasFilePreviews() else false;
         if (active and !self.preview_timer_armed) {
@@ -2523,7 +2875,7 @@ pub const Dispatcher = struct {
             if (!slot.active) continue;
             const pending = slot.*;
             slot.* = .{};
-            answerPreview(&pending, .failed, .{ .completion_id = pending.completion_id, .state = .failed, .content = "", .truncated = false, .redacted = false }, null);
+            _ = self.answerPreview(&pending, .failed, .{ .completion_id = pending.completion_id, .state = .failed, .content = "", .truncated = false, .redacted = false }, null);
             if (pending.release_waiter) |waiter| respondPreviewRelease(waiter.responder, waiter.request_id[0..waiter.request_len], pending.generation, pending.preview_id);
         }
     }
@@ -2555,9 +2907,9 @@ pub const Dispatcher = struct {
             .stale_security => "stale_security",
             .missing => "missing",
             .restricted => "restricted",
-            .unsupported, .image_limit, .animated_image => "unsupported",
+            .unsupported, .image_limit, .animated_image, .document_limit => "unsupported",
             .changing => "changing",
-            .failed => "error",
+            .capacity, .failed => "error",
         };
     }
 
@@ -2577,7 +2929,7 @@ pub const Dispatcher = struct {
             try writer.print("{{\"kind\":\"{s}\",\"sizeBytes\":\"{d}\"", .{ @tagName(file.kind), file.size_bytes });
             switch (file.kind) {
                 .image => |image| try writer.print(",\"width\":{d},\"height\":{d}", .{ image.width, image.height }),
-                .video => {},
+                .video, .audio => {},
                 .file => |value| try writer.print(",\"previewable\":{}", .{value.previewable}),
             }
             try writer.writeAll("}}");
@@ -2591,47 +2943,47 @@ pub const Dispatcher = struct {
             .ready => "ready",
             .busy => "busy",
             .missing => "missing",
-            .restricted, .unsupported, .image_limit, .animated_image => "restricted",
+            .restricted, .unsupported, .image_limit, .animated_image, .document_limit => "restricted",
             .changing => "changing",
-            .stale_security, .failed => "error",
+            .stale_security, .capacity, .failed => "error",
         };
     }
 
-    fn respondFilePreview(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, content: []const u8, truncated: bool, redacted: bool, media: ?PreviewMedia) void {
+    /// Whether the answer went out.
+    fn respondFilePreview(address_base: ?[]const u8, responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, content: []const u8, truncated: bool, redacted: bool, media: ?PreviewMedia) bool {
         var buffer: [native_sdk.bridge.max_result_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        writer.print("{{\"state\":\"{s}\",\"content\":", .{filePreviewStateName(state)}) catch {
+        writeFilePreview(address_base, &writer, state, content, truncated, redacted, media) catch {
             responder.fail(request_id, .internal_error, "Preview encoding failed") catch {};
-            return;
+            return false;
         };
-        std.json.Stringify.value(if (state == .ready) content else "", .{}, &writer) catch {
-            responder.fail(request_id, .internal_error, "Preview encoding failed") catch {};
-            return;
-        };
-        if (state == .image_limit or state == .animated_image) {
-            writer.print(",\"reason\":\"{s}\"", .{if (state == .image_limit) "image_limit" else "animated_image"}) catch {
-                responder.fail(request_id, .internal_error, "Preview encoding failed") catch {};
-                return;
-            };
-        }
-        if (state == .ready) if (media) |descriptor| {
-            writePreviewMedia(&writer, descriptor) catch {
-                responder.fail(request_id, .internal_error, "Preview encoding failed") catch {};
-                return;
-            };
-        };
-        writer.print(",\"truncated\":{},\"redacted\":{}}}", .{ state == .ready and truncated, state == .ready and redacted }) catch {
-            responder.fail(request_id, .internal_error, "Preview encoding failed") catch {};
-            return;
-        };
-        responder.success(request_id, writer.buffered()) catch {};
+        responder.success(request_id, writer.buffered()) catch return false;
+        return true;
     }
 
-    fn writePreviewMedia(writer: *std.Io.Writer, descriptor: PreviewMedia) !void {
+    fn writeFilePreview(address_base: ?[]const u8, writer: *std.Io.Writer, state: product_control.FilePreviewState, content: []const u8, truncated: bool, redacted: bool, media: ?PreviewMedia) !void {
+        try writer.print("{{\"state\":\"{s}\",\"content\":", .{filePreviewStateName(state)});
+        try std.json.Stringify.value(if (state == .ready) content else "", .{}, writer);
+        switch (state) {
+            .image_limit, .animated_image, .document_limit, .capacity => try writer.print(",\"reason\":\"{s}\"", .{@tagName(state)}),
+            else => {},
+        }
+        if (state == .ready) if (media) |descriptor| try writePreviewMedia(address_base, writer, descriptor);
+        try writer.print(",\"truncated\":{},\"redacted\":{}}}", .{ state == .ready and truncated, state == .ready and redacted });
+    }
+
+    fn writePreviewMedia(address_base: ?[]const u8, writer: *std.Io.Writer, descriptor: PreviewMedia) !void {
         const info = descriptor.media;
-        const video = std.mem.eql(u8, info.media_type, "video/mp4");
-        try writer.print(",\"{s}\":{{\"token\":\"{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"chunkBytes\":\"{d}\",\"securityEpoch\":\"{d}\"", .{ if (video) "video" else "image", descriptor.token, info.media_type, info.size_bytes, product_control.file_preview_chunk_bytes, info.security_epoch });
-        if (!video) try writer.print(",\"width\":{d},\"height\":{d}", .{ info.width, info.height });
+        const kind = PreviewMediaKind.of(info.media_type);
+        const base = address_base orelse return error.PreviewAddressUnavailable;
+        try writer.print(",\"{s}\":{{\"address\":\"{s}{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"version\":\"{x:0>16}\",\"securityEpoch\":\"{d}\"", .{ @tagName(kind), base, descriptor.token, info.media_type, info.size_bytes, info.version, info.security_epoch });
+        if (kind == .image) {
+            try writer.print(",\"width\":{d},\"height\":{d},\"original\":", .{ info.width, info.height });
+            if (info.original) |original|
+                try writer.print("{{\"width\":{d},\"height\":{d}}}", .{ original.width, original.height })
+            else
+                try writer.writeAll("null");
+        }
         try writer.writeByte('}');
     }
 
@@ -2787,22 +3139,12 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(generation, invocation.source.window_id);
         return .{ .generation = generation, .batch_id = batch_id };
     }
-    fn respondAddError(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, err: anyerror) void {
+    /// Answers an add with a reason. Product decides what its own errors mean
+    /// (`refuseAttachmentAdd`); the Bridge only names the transfers it
+    /// refuses itself.
+    fn respondAddRejection(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, reason: product_control.AttachmentStagingRejection) void {
         var buffer: [256]u8 = undefined;
-        const reason: []const u8 = switch (err) {
-            error.InputBusy => "input_busy",
-            error.CleanupFailed, error.DeleteFailed => "cleanup_failed",
-            error.StaleTransfer => "stale_transfer",
-            error.InvalidTransfer => "invalid_transfer",
-            error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => "unsupported_type",
-            error.FileTooLarge => "file_too_large",
-            error.FileChanged => "file_changed",
-            error.TooManyFiles, error.EmptyBatch => "too_many_files",
-            error.StagingCapacity, error.Capacity, error.OutOfMemory, error.IdentityExhausted => "staging_capacity",
-            error.ShuttingDown, error.ExecutorShuttingDown => "shutting_down",
-            else => "read_failed",
-        };
-        const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"rejected\",\"reason\":\"{s}\"}}", .{reason}) catch unreachable;
+        const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"rejected\",\"reason\":\"{s}\"}}", .{@tagName(reason)}) catch unreachable;
         responder.success(request_id, value) catch {};
     }
     fn addSlot(self: *Dispatcher, responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, generation: u64, window: native_sdk.platform.WindowId, batch: u64) ?u64 {
@@ -2840,46 +3182,46 @@ pub const Dispatcher = struct {
         const source = value.source;
         if (source == .native_paths and self.platform.attachment_input != .native_paths) return error.InvalidBridgePayload;
         if (key.batch_id <= self.receive_high_water) {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         }
         self.receive_high_water = key.batch_id;
         if (self.receive_active != null or self.add_cancel != null) {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         }
         const max_files = @min(attachment_grant.max_batch_files, value.remainingFiles.value);
         if (max_files == 0 or (source == .native_paths and source.native_paths.len > max_files)) {
-            respondAddError(responder, invocation.request.id, error.TooManyFiles);
+            respondAddRejection(responder, invocation.request.id, .too_many_files);
             return;
         }
         const control = try self.requireProductControl();
         if (source == .file_bytes) {
             const files = source.file_bytes;
             if (files.len == 0 or files.len > max_files) {
-                respondAddError(responder, invocation.request.id, error.TooManyFiles);
+                respondAddRejection(responder, invocation.request.id, .too_many_files);
                 return;
             }
             var metadata: [attachment_grant.max_batch_files]product_control.AttachmentReceiveFile = undefined;
             for (files, 0..) |file, index| {
                 const size = try handlers.parseWireId(file.sizeBytes);
                 metadata[index] = .{ .display_name = file.name, .size_bytes = std.math.cast(usize, size) orelse {
-                    respondAddError(responder, invocation.request.id, error.FileTooLarge);
+                    respondAddRejection(responder, invocation.request.id, .file_too_large);
                     return;
                 } };
             }
             const product_id = control.prepareAttachmentAdd() catch |err| {
-                respondAddError(responder, invocation.request.id, err);
+                respondAddRejection(responder, invocation.request.id, control.refuseAttachmentAdd(null, .admission, err));
                 return;
             };
             const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
                 _ = control.cancelAttachmentPreparation(product_id);
-                respondAddError(responder, invocation.request.id, error.InputBusy);
+                respondAddRejection(responder, invocation.request.id, .input_busy);
                 return;
             };
             self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = true };
             control.beginPreparedAttachmentBytes(completion, product_id, metadata[0..files.len]) catch |err| {
-                self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+                self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
                 return;
             };
             return;
@@ -2887,16 +3229,16 @@ pub const Dispatcher = struct {
         var path_storage: [native_sdk.platform.max_drop_paths_bytes]u8 = undefined;
         const paths = if (source == .native_paths) addPaths(source.native_paths, &path_storage) catch |err| {
             if (err != error.TooManyFiles) return err;
-            respondAddError(responder, invocation.request.id, err);
+            respondAddRejection(responder, invocation.request.id, .too_many_files);
             return;
         } else &.{};
         const product_id = control.prepareAttachmentAdd() catch |err| {
-            respondAddError(responder, invocation.request.id, err);
+            respondAddRejection(responder, invocation.request.id, control.refuseAttachmentAdd(null, .admission, err));
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
             _ = control.cancelAttachmentPreparation(product_id);
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
         self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = false };
@@ -2906,24 +3248,24 @@ pub const Dispatcher = struct {
         if (source == .workspace_file or source == .message_file) {
             control.beginAttachmentReference(completion, product_id, if (source == .workspace_file) .{ .file = source.workspace_file } else .{ .message = source.message_file }) catch |err| {
                 _ = control.cancelAttachmentPreparation(product_id);
-                self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+                self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
             };
         } else if (source == .native_paths) {
-            self.attachmentDialogResult(completion, .{ .files = .{ .paths = paths, .count = source.native_paths.len } });
+            self.attachmentDialogResult(completion, .{ .files = .{ .paths = paths, .count = source.native_paths.len } }, error.DialogFailed);
         } else if (self.automation.active()) {
             const selected_paths = self.automation.attachmentPaths() orelse {
-                self.attachmentDialogResult(completion, .failed);
+                self.attachmentDialogResult(completion, .failed, error.AutomationPathsUnavailable);
                 return;
             };
             const count = countAutomationAttachmentPaths(selected_paths) orelse {
-                self.attachmentDialogResult(completion, .failed);
+                self.attachmentDialogResult(completion, .failed, error.AutomationPathsUnavailable);
                 return;
             };
-            self.attachmentDialogResult(completion, .{ .files = .{ .paths = selected_paths, .count = count } });
+            self.attachmentDialogResult(completion, .{ .files = .{ .paths = selected_paths, .count = count } }, error.DialogFailed);
         } else {
             self.attachment_dialog_completion = .{ .context = self, .result_fn = attachmentDialogCallback };
-            const handle = self.platform.request_dialog_fn(self.platform.context, completion, invocation.source.window_id, .{ .open = .{ .title = "Choose files", .allow_multiple = true } }, &self.attachment_dialog_completion) catch {
-                self.attachmentDialogResult(completion, .failed);
+            const handle = self.platform.request_dialog_fn(self.platform.context, completion, invocation.source.window_id, .{ .open = .{ .title = "Choose files", .allow_multiple = true } }, &self.attachment_dialog_completion) catch |err| {
+                self.attachmentDialogResult(completion, .failed, err);
                 return;
             };
             for (&self.attachment_in_flight) |*slot| if (slot.active and slot.completion_id == completion) {
@@ -2934,10 +3276,12 @@ pub const Dispatcher = struct {
 
     fn attachmentDialogCallback(context: *anyopaque, id: u64, result: Dialog.Result) void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.attachmentDialogResult(id, result);
+        self.attachmentDialogResult(id, result, error.DialogFailed);
     }
 
-    fn attachmentDialogResult(self: *Dispatcher, id: u64, result: Dialog.Result) void {
+    /// `dialog_error` is what a `.failed` dialog returned, if it said; a
+    /// dialog that answered `.failed` itself said nothing more.
+    fn attachmentDialogResult(self: *Dispatcher, id: u64, result: Dialog.Result, dialog_error: anyerror) void {
         const slot = for (&self.attachment_in_flight) |*item| {
             if (item.active and item.completion_id == id) break item;
         } else return;
@@ -2959,7 +3303,7 @@ pub const Dispatcher = struct {
             .files => |files| files,
             else => {
                 _ = control.cancelAttachmentPreparation(active.product_id);
-                self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = .read_failed });
+                self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = control.refuseAttachmentAdd(id, .dialog, dialog_error) });
                 return;
             },
         };
@@ -2970,23 +3314,7 @@ pub const Dispatcher = struct {
         }
         control.beginPreparedAttachmentStaging(id, active.product_id, selected.count, selected.paths) catch |err| {
             _ = control.cancelAttachmentPreparation(active.product_id);
-            self.completeAttachmentStaging(id, .{ .rejected = addRejection(err) });
-        };
-    }
-
-    fn addRejection(err: anyerror) product_control.AttachmentStagingRejection {
-        return switch (err) {
-            error.InvalidTransfer => .invalid_transfer,
-            error.StaleTransfer => .stale_transfer,
-            error.InputBusy => .input_busy,
-            error.CleanupFailed, error.DeleteFailed => .cleanup_failed,
-            error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => .unsupported_type,
-            error.TooManyFiles, error.EmptyBatch => .too_many_files,
-            error.FileTooLarge => .file_too_large,
-            error.FileChanged => .file_changed,
-            error.StagingCapacity, error.OutOfMemory, error.Capacity, error.IdentityExhausted => .staging_capacity,
-            error.ShuttingDown, error.ExecutorShuttingDown => .shutting_down,
-            else => .read_failed,
+            self.completeAttachmentStaging(id, .{ .rejected = control.refuseAttachmentAdd(id, .admission, err) });
         };
     }
     fn appendAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -2998,11 +3326,11 @@ pub const Dispatcher = struct {
         const value = parsed.value;
         const key = try self.requireAddKey(invocation, value.generation, value.batchId);
         const active = self.receive_active orelse {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         };
         if (!active.unified or !active.bytes or active.batch_id != key.batch_id) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         if (self.add_cancel != null) {
@@ -3013,27 +3341,28 @@ pub const Dispatcher = struct {
         defer std.crypto.secureZero(u8, &bytes);
         const decoder = std.base64.standard.Decoder;
         const size = decoder.calcSizeForSlice(value.dataBase64) catch {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         if (size == 0 or size > bytes.len) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         decoder.decode(bytes[0..size], value.dataBase64) catch {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         const offset = std.math.cast(usize, try handlers.parseWireId(value.offset)) orelse {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
-        (try self.requireProductControl()).appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
-            self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+        const control = try self.requireProductControl();
+        control.appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
+            self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
         };
     }
     fn finishAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -3044,11 +3373,11 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const key = try self.requireAddKey(invocation, parsed.value.generation, parsed.value.batchId);
         const active = self.receive_active orelse {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         };
         if (!active.unified or !active.bytes or active.batch_id != key.batch_id) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         if (self.add_cancel != null) {
@@ -3056,11 +3385,12 @@ pub const Dispatcher = struct {
             return;
         }
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
-        (try self.requireProductControl()).finishAttachmentBytes(completion, active.product_id) catch |err| {
-            self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+        const control = try self.requireProductControl();
+        control.finishAttachmentBytes(completion, active.product_id) catch |err| {
+            self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
         };
     }
     // A failed unpublished batch owns records that have no grants. Once a
@@ -3163,12 +3493,14 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder,
     ) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = self.callbacks.enter() catch {
+        var callback = self.callbacks.enter() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .shutting_down);
             return;
         };
         defer callback.deinit();
-        self.requireWindow(invocation.source.window_id) catch {
+        self.requireWindow(invocation.source.window_id) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .shutting_down);
             return;
         };
@@ -3176,7 +3508,8 @@ pub const Dispatcher = struct {
             handlers.AttachmentPaths,
             invocation.request.payload,
             native_sdk.platform.max_drop_paths_bytes * 2,
-        ) catch {
+        ) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .read_failed);
             return;
         };
@@ -3239,17 +3572,12 @@ pub const Dispatcher = struct {
             respondAttachmentRejected(responder, request_id, .staging_capacity);
             return;
         };
-        (self.requireProductControl() catch {
+        const control = self.requireProductControl() catch {
             self.completeAttachmentRejected(completion_id, .shutting_down);
             return;
-        }).beginAttachmentStaging(completion_id, path_count, paths) catch |err| {
-            self.completeAttachmentRejected(completion_id, switch (err) {
-                error.ShuttingDown => .shutting_down,
-                error.Capacity, error.OutOfMemory => .staging_capacity,
-                error.InputBusy => .input_busy,
-                error.CleanupFailed => .cleanup_failed,
-                else => .read_failed,
-            });
+        };
+        control.beginAttachmentStaging(completion_id, path_count, paths) catch |err| {
+            self.completeAttachmentRejected(completion_id, control.refuseAttachmentAdd(completion_id, .admission, err));
         };
     }
 
@@ -3323,7 +3651,7 @@ pub const Dispatcher = struct {
                 .cancelled => {
                     if (batch_id) |batch| {
                         _ = self.cleanAdd(generation, window_id, batch) catch {
-                            respondAddError(responder, request_id, error.CleanupFailed);
+                            respondAddRejection(responder, request_id, .cleanup_failed);
                             return;
                         };
                     }
@@ -3349,7 +3677,7 @@ pub const Dispatcher = struct {
                         self.releaseAttachmentDescriptors(descriptors);
                         if (batch_id) |batch| {
                             _ = self.cleanAdd(generation, window_id, batch) catch {
-                                respondAddError(responder, request_id, error.CleanupFailed);
+                                respondAddRejection(responder, request_id, .cleanup_failed);
                                 return;
                             };
                         }
@@ -3480,19 +3808,22 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder,
     ) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = self.callbacks.enter() catch {
+        var callback = self.callbacks.enter() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
         defer callback.deinit();
-        self.requireWindow(invocation.source.window_id) catch {
+        self.requireWindow(invocation.source.window_id) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
         var parsed = handlers.parsePayload(
             handlers.FileChangeDiffRequest,
             invocation.request.payload,
-        ) catch {
+        ) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
@@ -3501,15 +3832,18 @@ pub const Dispatcher = struct {
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         }
-        const task_id = handlers.parseWireId(parsed.value.taskId) catch {
+        const task_id = handlers.parseWireId(parsed.value.taskId) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const run_id = handlers.parseWireId(parsed.value.runId) catch {
+        const run_id = handlers.parseWireId(parsed.value.runId) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const control = self.requireProductControl() catch {
+        const control = self.requireProductControl() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
@@ -3715,6 +4049,32 @@ pub const Dispatcher = struct {
         );
     }
 
+    fn accountOpenAccountPage(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        return submitEmptyAccountCommand(
+            context,
+            invocation,
+            output,
+            .open_account_page,
+        );
+    }
+
+    fn accountOpenMembership(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        return submitEmptyAccountCommand(
+            context,
+            invocation,
+            output,
+            .open_membership,
+        );
+    }
+
     fn accountLogout(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -3765,26 +4125,52 @@ pub const Dispatcher = struct {
         return encodeExecutionResult(output, host.refreshCatalog());
     }
 
-    fn modelsResetStore(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(
-            handlers.ModelsResetStore,
-            invocation.request.payload,
-        );
-        defer parsed.deinit();
-        const host = self.models_host orelse
-            return encodeExecutionResult(output, .rejected(.persistence_unavailable));
-        return encodeExecutionResult(
-            output,
-            host.resetStore(try handlers.parseWireId(parsed.value.expectedRevision)),
-        );
+    /// The two reads of the model menu, each with its own command and answer.
+    fn MenuReader(comptime fact: models_contract.MenuFact) type {
+        return struct {
+            fn begin(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+                var callback = try self.callbacks.enter();
+                defer callback.deinit();
+                try self.requireManagementAuthority(invocation.source.window_id);
+                var parsed = try handlers.parsePayload(handlers.ModelsMenuRead, invocation.request.payload);
+                defer parsed.deinit();
+                try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+                const request_id = try handlers.parseWireId(parsed.value.requestId);
+                if (request_id == 0) return error.InvalidBridgePayload;
+                finish(self, .superseded, &.{});
+                @field(self.menu_reads, @tagName(fact)) = .{ .reply = .init(responder, invocation.request.id), .request_id = request_id };
+                const host = self.models_host orelse return finish(self, .unavailable, &.{});
+                const read = switch (fact) {
+                    .load => host.read_load_fn,
+                    .ratio => host.read_ratios_fn,
+                };
+                read(host.context, .{ .context = self, .answer_fn = answer });
+            }
+
+            fn answer(context: *anyopaque, models: ?[]const fact.Model()) void {
+                finish(@ptrCast(@alignCast(context)), if (models == null) .unavailable else .ready, models orelse &.{});
+            }
+
+            fn finish(self: *Dispatcher, state: MenuReadState, models: []const fact.Model()) void {
+                const slot = &@field(self.menu_reads, @tagName(fact));
+                const read = slot.* orelse return;
+                slot.* = null;
+                var response: std.Io.Writer.Allocating = .init(self.allocator);
+                defer response.deinit();
+                if (read.write(&response.writer, state, models)) |_| return read.reply.success(response.written()) else |err| {
+                    self.recordCommandFailure(@field(commands.Name, @TypeOf(read).command), err);
+                }
+                var buffer: [128]u8 = undefined;
+                var fixed: std.Io.Writer = .fixed(&buffer);
+                read.write(&fixed, .unavailable, &.{}) catch unreachable;
+                read.reply.success(fixed.buffered());
+            }
+        };
+    }
+
+    /// Nobody can answer a read of the model menu any more.
+    fn settleMenuReads(self: *Dispatcher) void {
+        inline for (comptime std.enums.values(models_contract.MenuFact)) |fact| MenuReader(fact).finish(self, .unavailable, &.{});
     }
 
     fn modelsSetReasoningEffort(
@@ -3807,6 +4193,7 @@ pub const Dispatcher = struct {
         const error_code: []const u8 = switch (control.setModelReasoningEffort(target, parsed.value.reasoningEffort)) {
             .accepted => "none",
             .unavailable => "unavailable",
+            .read_failed => "read_failed",
             .persistence_failed => "persistence_failed",
         };
         var writer = std.Io.Writer.fixed(output);
@@ -3849,10 +4236,9 @@ pub const Dispatcher = struct {
         models_contract.validateCustomProviderSpec(spec) catch
             return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        return encodeExecutionResult(
-            output,
-            control.createCustomProviderWithCredential(parsed.value.apiKey, spec),
-        );
+        const result = control.createCustomProviderWithCredential(parsed.value.apiKey, spec);
+        // Read after Control published the create, in this same call.
+        return encodeProviderCreateResult(output, result, control.projectionSecurityEpoch());
     }
 
     fn builtinProviderCreate(
@@ -3878,15 +4264,14 @@ pub const Dispatcher = struct {
             !models_contract.validProviderBaseUrl(parsed.value.baseUrl))
             return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        return encodeExecutionResult(
-            output,
-            control.createBuiltinProviderWithCredential(
-                parsed.value.apiKey,
-                provider_id,
-                parsed.value.baseUrl,
-                if (parsed.value.model) |model| try parseCustomModel(model) else null,
-            ),
+        const result = control.createBuiltinProviderWithCredential(
+            parsed.value.apiKey,
+            provider_id,
+            parsed.value.baseUrl,
+            if (parsed.value.model) |model| try parseCustomModel(model) else null,
         );
+        // Read after Control published the create, in this same call.
+        return encodeProviderCreateResult(output, result, control.projectionSecurityEpoch());
     }
 
     fn builtinProviderUpdateBaseUrl(
@@ -4338,15 +4723,21 @@ pub const Dispatcher = struct {
         };
         return switch (self.platform.open_directory_fn(self.platform.context, directory)) {
             .opened => "{\"opened\":true}",
-            .directory_unavailable => self.workspaceOpenFailed("directory_unavailable", directory),
-            .system_open_failed => self.workspaceOpenFailed("system_open_failed", directory),
+            .directory_unavailable => |err| self.workspaceOpenFailed("directory_unavailable", directory, err),
+            .system_open_failed => |err| self.workspaceOpenFailed("system_open_failed", directory, err),
         };
     }
 
-    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8) []const u8 {
+    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8, err: anyerror) []const u8 {
         if (self.log_sink) |sink| sink.record(.@"error", .@"workspace.open_failed", .{
-            .origin = log.Origin.environment,
+            // The Host had no runtime or was asked off its thread; anything else
+            // is the folder or the system that opens it.
+            .origin = switch (err) {
+                error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                else => .environment,
+            },
             .reason = log.literal(reason),
+            .@"error" = err,
             .path = log.PathFeatures.init(directory, .workspace, directory.len >= std.Io.Dir.max_path_bytes),
         });
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
@@ -4541,6 +4932,43 @@ pub const Dispatcher = struct {
         return writer.buffered();
     }
 
+    /// Whether memory is on, for Settings' switch. No note crosses here:
+    /// the person reviews and changes notes by telling MetaWork in a Task.
+    fn readMemory(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.MemoryRead, invocation.request.payload);
+        parsed.deinit();
+        const control = try self.requireProductControl();
+        var writer = std.Io.Writer.fixed(output);
+        try writeMemorySwitch(&writer, control.memoryEnabled());
+        return writer.buffered();
+    }
+
+    fn setMemoryEnabled(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.MemorySetEnabled, invocation.request.payload);
+        defer parsed.deinit();
+        const control = try self.requireProductControl();
+        const outcome = try control.setMemoryEnabled(parsed.value.enabled);
+        var writer = std.Io.Writer.fixed(output);
+        try writer.print("{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)});
+        return writer.buffered();
+    }
+
     fn parseAutomaticWorkspaceRootMutation(payload: []const u8) !u64 {
         var parsed = try handlers.parsePayload(
             handlers.AutomaticWorkspaceRootMutation,
@@ -4675,7 +5103,7 @@ pub const Dispatcher = struct {
         } else control.createTaskForWorkspace(workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, .{ .interactive = approval_mode });
         const task_id = creation catch |err| {
             if (err == error.TaskBusy and parsed.value.handoff != null) return encodeTaskCreateResult(output, false, null, null, null, "history_unavailable", null, null);
-            if (taskCreateRejection(err)) |reason|
+            if (product_control.taskCreateRejection(err)) |reason|
                 return encodeTaskCreateResult(output, false, null, null, null, reason, if (err == error.SessionReleaseFailed) control.sessionReleaseFailureTaskId() else null, null);
             return err;
         };
@@ -4708,10 +5136,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             .skill => |skill| skill_input: {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0)
@@ -4721,6 +5152,7 @@ pub const Dispatcher = struct {
                     .catalog_revision = skill.catalog_revision,
                     .selection_revision = skill.selection_revision,
                     .argument_values = skill.argument_values,
+                    .quotes = input.quotes,
                 } };
             },
             .multimodal => |multimodal| multimodal_input: {
@@ -4746,6 +5178,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -4758,7 +5191,7 @@ pub const Dispatcher = struct {
             binding_epoch,
             control_input,
         ) catch |err| {
-            if (taskRunRejection(err)) |reason|
+            if (product_control.taskRunRejection(err)) |reason|
                 return encodeTaskRunResult(output, false, task_id, null, reason);
             return err;
         };
@@ -4791,10 +5224,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             .skill => |skill| skill_input: {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0)
@@ -4804,6 +5240,7 @@ pub const Dispatcher = struct {
                     .catalog_revision = skill.catalog_revision,
                     .selection_revision = skill.selection_revision,
                     .argument_values = skill.argument_values,
+                    .quotes = input.quotes,
                 } };
             },
             .multimodal => |multimodal| multimodal_input: {
@@ -4829,6 +5266,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -4846,6 +5284,11 @@ pub const Dispatcher = struct {
             }
             return err;
         };
+        // Sending and inserting at once is the insert command right after
+        // acceptance. An insert the Run cannot take leaves the message
+        // queued; the send itself stands either way.
+        if (parsed.value.delivery == .current_run and result.outcome == .accepted)
+            _ = control.insertTaskInput(task_id, parsed.value.operationId);
         self.notifyCommitted();
         return encodeSendInputResult(output, control, result);
     }
@@ -4875,10 +5318,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             // A Skill invocation is not free text, so there is nothing to edit
             // in it; the entry is never offered for one, with or without
@@ -4908,6 +5354,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -4953,6 +5400,160 @@ pub const Dispatcher = struct {
         };
         self.notifyCommitted();
         return encodeSendInputResult(output, control, result);
+    }
+
+    fn insertInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const reason: ?[]const u8 = switch (control.insertTaskInput(task_id, request.operationId)) {
+            .accepted => null,
+            .blocked => |blocker| @tagName(blocker),
+            .task_unavailable => "task_unavailable",
+        };
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "accepted", reason);
+    }
+
+    fn interruptWithInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskInterruptInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        const run_id = try handlers.parseWireId(request.runId);
+        if (task_id == 0 or run_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const reason = interruptReason(try control.interruptWithTaskInput(task_id, run_id, request.operationId));
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "accepted", reason);
+    }
+
+    fn withdrawInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const outcome = control.withdrawTaskInput(task_id, request.operationId);
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "withdrawn", if (outcome == .withdrawn) null else @tagName(outcome));
+    }
+
+    fn stopInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskInputRef, invocation.request.payload);
+        defer parsed.deinit();
+        const task_text = parsed.value.taskId.value;
+        const operation_id = parsed.value.operationId.value;
+        const task_id = try handlers.parseWireId(task_text);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(operation_id);
+        const control = try self.requireProductControl();
+        const outcome = control.stopTaskInput(task_id, operation_id);
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, operation_id, "stopped", if (outcome == .stopped) null else @tagName(outcome));
+    }
+
+    fn answerTurnStart(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskTurnStartAnswer, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        const revision = try handlers.parseWireId(request.revision);
+        if (task_id == 0 or revision == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const answer: product_control.Runtime.TurnStartAnswer = if (std.mem.eql(u8, request.answer, "retry"))
+            .retry
+        else if (std.mem.eql(u8, request.answer, "continue_without"))
+            .continue_without
+        else
+            return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const accepted = control.answerTurnStart(task_id, request.operationId, revision, answer);
+        if (accepted) self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "answered", if (accepted) null else "stale");
+    }
+
+    fn deleteInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskDeleteInput, invocation.request.payload);
+        defer parsed.deinit();
+        const task_text = parsed.value.taskId.value;
+        const operation_id = parsed.value.operationId.value;
+        const task_id = try handlers.parseWireId(task_text);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(operation_id);
+        const control = try self.requireProductControl();
+        const outcome = if (parsed.value.returnedToDraft)
+            control.deleteReturnedTaskInput(task_id, operation_id)
+        else
+            control.deleteTaskInput(task_id, operation_id);
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, operation_id, "deleted", if (outcome == .deleted) null else @tagName(outcome));
+    }
+
+    fn recoverRun(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parseTaskRecover(invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId.value);
+        const source_run_id = try handlers.parseWireId(request.sourceRunId.value);
+        if (task_id == 0 or source_run_id == 0) return error.InvalidBridgePayload;
+        // The parser takes a message with a continue and none with a retry.
+        const pressed: product_control.RecoveryRequest = if (request.text) |text| .{ .@"continue" = text.value } else .retry;
+        const control = try self.requireProductControl();
+        const result = control.recoverTaskRun(task_id, source_run_id, request.operationId.value, pressed) catch |err| switch (err) {
+            error.InvalidInput => return error.InvalidBridgePayload,
+            else => return err,
+        };
+        self.notifyCommitted();
+        return encodeSendInputResult(output, control, result);
+    }
+
+    fn restartExecution(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const outcome = (try self.requireProductControl()).restartExecution();
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)});
     }
 
     fn discardInputRetry(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -5026,7 +5627,7 @@ pub const Dispatcher = struct {
         const expected_revision = try handlers.parseWireId(parsed.value.expectedApprovalRevision);
         if (task_id == 0 or epoch == 0 or expected_revision == 0) return error.InvalidBridgeId;
         const revision = (try self.requireProductControl()).setApprovalMode(task_id, parsed.value.targetMode, epoch, expected_revision) catch |err| {
-            if (taskApprovalModeRejection(err)) |reason|
+            if (product_control.taskApprovalModeRejection(err)) |reason|
                 return encodeTaskApprovalModeResult(output, task_id, null, reason);
             return err;
         };
@@ -5034,12 +5635,9 @@ pub const Dispatcher = struct {
         return encodeTaskApprovalModeResult(output, task_id, revision, null);
     }
 
-    fn selectTaskModel(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
+    /// One of a Task's own model or effort, answered once it counts. While the
+    /// history is being written that is a moment later (`deliverModelChoices`).
+    fn selectTaskModel(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
@@ -5068,38 +5666,78 @@ pub const Dispatcher = struct {
         if (task_id == 0 or source_generation == 0 or
             catalog_generation == 0)
             return error.InvalidBridgePayload;
-        const revision = (try self.requireProductControl()).selectTaskModel(
-            task_id,
-            .{
-                .expected_selection_revision = selection_revision,
-                .target = .{
-                    .source_id = parsed.value.targetModelRef.sourceId,
-                    .model_id = parsed.value.targetModelRef.modelId,
-                },
-                .expected_source_generation = source_generation,
-                .expected_catalog_generation = catalog_generation,
+        return self.chooseTaskModel(.select, .init(responder, invocation.request.id), task_id, .{ .model = .{
+            .expected_selection_revision = selection_revision,
+            .target = .{
+                .source_id = parsed.value.targetModelRef.sourceId,
+                .model_id = parsed.value.targetModelRef.modelId,
             },
-        ) catch |err| {
-            if (taskModelSelectionRejection(err)) |reason| {
-                self.notifyCommitted();
-                return encodeTaskModelSelectionResult(
-                    output,
-                    false,
-                    task_id,
-                    null,
-                    reason,
-                );
-            }
-            return err;
+            .expected_source_generation = source_generation,
+            .expected_catalog_generation = catalog_generation,
+        } });
+    }
+
+    fn setTaskReasoningEffort(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskReasoningEffort, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = parsed.value.taskId.value;
+        const target: models_contract.ModelRef = .{
+            .source_id = parsed.value.modelRef.sourceId.value,
+            .model_id = parsed.value.modelRef.modelId.value,
         };
+        if (task_id == 0 or !target.valid()) return error.InvalidBridgePayload;
+        return self.chooseTaskModel(.effort, .init(responder, invocation.request.id), task_id, .{ .effort = .{ .target = target, .effort = parsed.value.reasoningEffort } });
+    }
+
+    fn chooseTaskModel(self: *Dispatcher, command: ModelChoiceCommand, reply: PendingReply, task_id: u64, choice: product_control.ModelChoice) !void {
+        const control = try self.requireProductControl();
+        // Room first: nobody else can be told of a choice that waits.
+        try self.model_choices.ensureUnusedCapacity(self.allocator, 1);
+        const outcome = control.chooseTaskModel(task_id, choice) catch |err|
+            return self.answerModelChoice(command, &reply, task_id, err);
+        switch (outcome) {
+            .done => |revision| try self.answerModelChoice(command, &reply, task_id, revision),
+            .waiting => |ticket| self.model_choices.appendAssumeCapacity(.{ .ticket = ticket, .task_id = task_id, .command = command, .reply = reply }),
+        }
+    }
+
+    fn answerModelChoice(self: *Dispatcher, command: ModelChoiceCommand, reply: *const PendingReply, task_id: u64, result: product_control.Error!u64) !void {
+        const revision: ?u64 = result catch |err| refused: {
+            if (product_control.taskModelSelectionRejection(err) == null) return err;
+            break :refused null;
+        };
+        const reason = if (result) |_| null else |err| product_control.taskModelSelectionRejection(err).?;
         self.notifyCommitted();
-        return encodeTaskModelSelectionResult(
-            output,
-            true,
-            task_id,
-            revision,
-            null,
-        );
+        var output: [512]u8 = undefined;
+        reply.success(switch (command) {
+            .select => try encodeTaskModelSelectionResult(&output, reason == null, task_id, revision, reason),
+            .effort => try encodeEffortResult(&output, task_id, reason),
+        });
+    }
+
+    /// Answers what waited and is over now. After Product Control's pass.
+    pub fn deliverModelChoices(self: *Dispatcher) void {
+        const control = self.control orelse return;
+        while (control.takeModelChoiceAnswer()) |answer| {
+            // Nobody waits for it any more: the view tells it.
+            const index = for (self.model_choices.items, 0..) |*pending, index| {
+                if (pending.ticket == answer.ticket) break index;
+            } else continue;
+            const pending = self.model_choices.orderedRemove(index);
+            self.answerModelChoice(pending.command, &pending.reply, answer.task_id, answer.result) catch |err|
+                self.failAsync(pending.command.name(), pending.reply.responder, pending.reply.request_id[0..pending.reply.request_len], err, null);
+        }
+    }
+
+    /// Whoever asked goes away. The choices go on: a view that comes back shows
+    /// what became of them.
+    fn settleModelChoices(self: *Dispatcher) void {
+        for (self.model_choices.items) |*pending|
+            self.answerModelChoice(pending.command, &pending.reply, pending.task_id, error.ExecutorShuttingDown) catch {};
+        self.model_choices.clearRetainingCapacity();
     }
 
     fn compactTask(
@@ -5124,7 +5762,7 @@ pub const Dispatcher = struct {
             task_id,
             binding_epoch,
         ) catch |err| {
-            if (taskCompactRejection(err)) |reason|
+            if (product_control.taskCompactRejection(err)) |reason|
                 return encodeTaskCompactResult(
                     output,
                     false,
@@ -5167,7 +5805,7 @@ pub const Dispatcher = struct {
             task_id,
             binding_epoch,
         ) catch |err| {
-            if (taskRestoreRejection(err)) |reason|
+            if (product_control.taskRestoreRejection(err)) |reason|
                 return encodeTaskRestoreResult(
                     output,
                     false,
@@ -5381,11 +6019,11 @@ pub const Dispatcher = struct {
                 parsed.value.expectedSelectionRevision,
             ),
         }) catch |err| {
-            const reason = skillMutationRejection(err) orelse return err;
+            const reason = product_control.skillMutationReason(err) orelse return err;
             return std.fmt.bufPrint(
                 output,
                 "{{\"applied\":false,\"selectionRevision\":null,\"reason\":\"{s}\"}}",
-                .{reason},
+                .{@tagName(reason)},
             );
         };
         self.notifyCommitted();
@@ -5540,14 +6178,14 @@ pub const Dispatcher = struct {
                     control.retrySkillVerification(install_id);
             },
         } catch |err| {
-            if (skillMutationRejection(err)) |reason| {
-                if (skillMutationMayHaveCommitted(err)) self.notifyCommitted();
+            if (product_control.skillMutationReason(err)) |reason| {
+                if (product_control.skillMutationMayHaveCommitted(err)) self.notifyCommitted();
                 return encodeSkillMutationResult(
                     output,
                     false,
                     null,
                     false,
-                    reason,
+                    @tagName(reason),
                 );
             }
             return err;
@@ -5593,7 +6231,7 @@ pub const Dispatcher = struct {
             install_id,
         ) catch |err| return encodeSkillDetailUnavailable(
             output,
-            skillMutationRejection(err) orelse "detail_unavailable",
+            @tagName(product_control.skillDetailReason(err)),
         );
         defer detail.deinit();
         return encodeSkillDetail(output, &detail);
@@ -5609,6 +6247,27 @@ pub const Dispatcher = struct {
         const revision = try handlers.parseWireId(parsed.value.installationRevision);
         const control = try self.requireProductControl();
         return self.finishMcpMutation(control, output, try control.cancelMcpInstallation(parsed.value.serverId, revision));
+    }
+
+    /// The Office card's answer. The continuation's sentence is the
+    /// Renderer's, in the interface language; the Host checks it as a sent
+    /// message, never its words.
+    fn answerOfficeRequest(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parsePayload(handlers.OfficeAnswerRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const run_id = try handlers.parseWireId(parsed.value.runId);
+        const action = std.meta.stringToEnum(product_control.Runtime.OfficeAction, parsed.value.action) orelse return error.InvalidBridgePayload;
+        if (task_id == 0 or run_id == 0 or (action == .@"continue") != (parsed.value.text != null)) return error.InvalidBridgePayload;
+        if (parsed.value.text) |text| if (text.len == 0 or text.len > 1024) return error.InvalidBridgePayload;
+        const accepted = try (try self.requireProductControl()).answerOfficeRequest(task_id, run_id, parsed.value.revision, action, parsed.value.text);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"accepted\":{}}}", .{accepted});
     }
 
     fn createMcpStdioServer(
@@ -5713,7 +6372,7 @@ pub const Dispatcher = struct {
         var preparation = (try control.prepareMcpHttpDraft(expected, parsed.value.displayName, parsed.value.endpoint)) orelse
             return responder.success(id, "{\"outcome\":\"rejected\"}");
         defer preparation.deinit();
-        self.mcp_draft_probe = McpDraftReply.init(responder, id);
+        self.mcp_draft_probe = PendingReply.init(responder, id);
         errdefer self.mcp_draft_probe = null;
         if (!try host.probe_http_draft_fn(host.context, &preparation, self, mcpHttpDraftFinished))
             self.finishMcpHttpDraft("unavailable");
@@ -5727,7 +6386,12 @@ pub const Dispatcher = struct {
         const pending = self.mcp_draft_probe orelse return;
         var buffer: [32 * 1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch return self.finishMcpHttpDraft("failed");
+        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch |err| {
+            // The probe itself is recorded with its result; answering it
+            // failed here.
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_probe_http_draft), err);
+            return self.finishMcpHttpDraft("failed");
+        };
         self.mcp_draft_probe = null;
         pending.success(writer.buffered());
     }
@@ -5759,7 +6423,7 @@ pub const Dispatcher = struct {
             var buffer: [256]u8 = undefined;
             return responder.success(id, try self.finishMcpCreate(control, &buffer, .{ .outcome = .rejected }));
         }
-        self.mcp_draft_add = McpDraftReply.init(responder, id);
+        self.mcp_draft_add = PendingReply.init(responder, id);
         errdefer self.mcp_draft_add = null;
         if (!try host.verify_http_draft_fn(host.context, &mutation, generation, self, mcpDraftAddActive, mcpDraftAddFinished))
             self.cancelMcpDraftAdd();
@@ -5777,7 +6441,10 @@ pub const Dispatcher = struct {
         const saved = result orelse return reply.success("{\"outcome\":\"failed\"}");
         const control = self.control orelse return reply.success("{\"outcome\":\"unavailable\"}");
         var buffer: [256]u8 = undefined;
-        const response = self.finishMcpCreate(control, &buffer, saved) catch return reply.success("{\"outcome\":\"unavailable\"}");
+        const response = self.finishMcpCreate(control, &buffer, saved) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_verify_add_http_draft), err);
+            return reply.success("{\"outcome\":\"unavailable\"}");
+        };
         reply.success(response);
     }
 
@@ -6445,13 +7112,31 @@ pub const Dispatcher = struct {
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
         _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
-        var parsed = try handlers.parsePayload(handlers.TaskStop, invocation.request.payload);
+        var parsed = try handlers.parseTaskStop(invocation.request.payload);
         defer parsed.deinit();
-        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const task_id = try handlers.parseWireId(parsed.value.taskId.value);
         if (task_id == 0) return error.InvalidBridgePayload;
         try (try self.requireProductControl()).stopTask(task_id);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"stopRequested\":true}}", .{task_id});
+    }
+
+    fn controlGoal(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parseTaskGoalControl(invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId.value);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        const accepted = (try self.requireProductControl()).controlTaskGoal(task_id, switch (parsed.value.action) {
+            .@"resume" => .@"resume",
+            .end => .end,
+        });
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"accepted\":{}}}", .{ task_id, accepted });
     }
 
     fn cancelTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -6568,6 +7253,7 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.TaskArchive, invocation.request.payload);
         defer parsed.deinit();
         const task_id = try handlers.parseWireId(parsed.value.taskId);
+        // A shared Task follows its copy, in a later view.
         try (try self.requireProductControl()).setTaskArchived(task_id, parsed.value.archived);
         self.notifyCommitted();
         return std.fmt.bufPrint(
@@ -6596,6 +7282,49 @@ pub const Dispatcher = struct {
         );
     }
 
+    fn watchSharedTasks(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.SharedAttention, invocation.request.payload, 8 * 1024);
+        defer parsed.deinit();
+        const screen: ?u64 = if (parsed.value.taskId) |text| try handlers.parseWireId(text) else null;
+        if (screen == 0) return error.InvalidBridgeId;
+        var rows: [handlers.max_shared_rows]u64 = undefined;
+        if (parsed.value.rows.len > rows.len) return error.InvalidBridgePayload;
+        for (parsed.value.rows, rows[0..parsed.value.rows.len]) |text, *row| {
+            row.* = try handlers.parseWireId(text);
+            if (row.* == 0) return error.InvalidBridgeId;
+        }
+        const control = try self.requireProductControl();
+        const revision = control.revision;
+        try control.watchShared(screen, rows[0..parsed.value.rows.len]);
+        if (control.revision != revision) self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"watching\":true}}", .{});
+    }
+
+    fn actOnSharedTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.SharedTaskAction, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const accepted = (try self.requireProductControl()).actOnShared(task_id, switch (parsed.value.action) {
+            .take_over => .take_over,
+            .confirm => .confirm,
+            .cancel => .cancel,
+            .retry => .retry,
+            .open_from_copy => .open_from_copy,
+            .dismiss => .dismiss,
+        });
+        if (accepted) self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"accepted\":{}}}", .{ task_id, accepted });
+    }
+
     fn deleteTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -6607,6 +7336,34 @@ pub const Dispatcher = struct {
         try (try self.requireProductControl()).deleteTask(task_id);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"deleting\":true}}", .{task_id});
+    }
+
+    fn retrySharedDeletion(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskDelete, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        try (try self.requireProductControl()).retrySharedDeletion(task_id);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"retried\":true}}", .{task_id});
+    }
+
+    fn keepTaskUnshared(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskDelete, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const kept = (try self.requireProductControl()).keepTaskUnshared(task_id);
+        // One that is refused may have found why, which the next view says.
+        self.notifyCommitted();
+        try kept;
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"kept\":true}}", .{task_id});
     }
 
     fn recoverTaskHistory(
@@ -6654,6 +7411,7 @@ pub const Dispatcher = struct {
         const definition = try scheduledTaskDefinition(
             parsed.value.title,
             parsed.value.modelSelection,
+            parsed.value.reasoningEffort,
             parsed.value.approvalMode,
             instruction,
             parsed.value.recurrence,
@@ -6693,6 +7451,7 @@ pub const Dispatcher = struct {
         const definition = try scheduledTaskDefinition(
             parsed.value.title,
             parsed.value.modelSelection,
+            parsed.value.reasoningEffort,
             parsed.value.approvalMode,
             instruction,
             parsed.value.recurrence,
@@ -6950,7 +7709,44 @@ fn encodeExecutionResult(
     output: []u8,
     result: models_contract.CommandResult,
 ) ![]const u8 {
-    const error_code: []const u8 = if (result.accepted)
+    var writer = std.Io.Writer.fixed(output);
+    writer.print(
+        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null}}",
+        .{ result.accepted, executionErrorCode(result) },
+    ) catch return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+/// A provider create's receipt: the Execution command result, the source an
+/// accepted create committed (null otherwise), and the security epoch the
+/// projection is in once Control has published the command.
+fn encodeProviderCreateResult(
+    output: []u8,
+    result: models_contract.CommandResult,
+    security_epoch: u64,
+) ![]const u8 {
+    if (result.accepted != (result.created != null) or security_epoch == 0)
+        return error.InvalidModelsCommandResult;
+    var writer = std.Io.Writer.fixed(output);
+    writer.print(
+        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null,\"provider\":",
+        .{ result.accepted, executionErrorCode(result) },
+    ) catch return error.NoSpaceLeft;
+    if (result.created) |*created| {
+        writer.writeAll("{\"id\":") catch return error.NoSpaceLeft;
+        std.json.Stringify.value(created.id(), .{}, &writer) catch return error.NoSpaceLeft;
+        writer.print(
+            ",\"providerRevision\":\"{d}\",\"sourceGeneration\":\"{d}\",\"catalogGeneration\":\"{d}\"}}",
+            .{ created.provider_revision, created.source_generation, created.catalog_generation },
+        ) catch return error.NoSpaceLeft;
+    } else writer.writeAll("null") catch return error.NoSpaceLeft;
+    writer.print(",\"securityEpoch\":\"{d}\"}}", .{security_epoch}) catch
+        return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+fn executionErrorCode(result: models_contract.CommandResult) []const u8 {
+    return if (result.accepted)
         "none"
     else switch (result.error_code.?) {
         .authorization_unavailable => "authorization_unavailable",
@@ -6967,12 +7763,6 @@ fn encodeExecutionResult(
         .operation_in_progress => "operation_in_progress",
         .user_cancelled => "user_cancelled",
     };
-    var writer = std.Io.Writer.fixed(output);
-    writer.print(
-        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null}}",
-        .{ result.accepted, error_code },
-    ) catch return error.NoSpaceLeft;
-    return writer.buffered();
 }
 
 /// Some public commands deliver domain outcomes through the SDK's
@@ -7007,17 +7797,32 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceCapacity,
             error.SessionCapacity,
             error.RunCapacity,
-            error.ScheduleTimerUnavailable,
             error.WorkspaceUnavailable,
             error.InvalidWorkspace,
             error.UnknownWorkspace,
             error.WorkspaceIdentityUntrusted,
             error.WorkspaceRemovalInProgress,
             error.ScheduledTaskPersistenceUnavailable,
+            error.TaskPersistenceUnavailable,
             error.ScheduledTaskEpochMismatch,
             error.UnknownScheduledTask,
             error.ScheduledTaskNeedsAttention,
             => null,
+            // The Host clock the schedule reads was not there: the run the
+            // person asked for could not start.
+            error.ScheduleTimerUnavailable => .environment,
+            else => .internal,
+        },
+        // Product records a Task deletion that failed, with where it stopped
+        // and why; these are the names the command answers it with.
+        @field(commands.Name, commands.delete_task) => switch (err) {
+            error.TaskPersistenceFailed, error.TaskPersistenceOutcomeUnknown => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.feedback_stage) => switch (err) {
+            // A session too large to send is the person's own.
+            error.FeedbackTooLarge => null,
+            // The Renderer named a key or an offset the Host did not give it.
             else => .internal,
         },
         @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
@@ -7028,144 +7833,84 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
         },
         @field(commands.Name, commands.update_scheduled_task), @field(commands.Name, commands.delete_scheduled_task), @field(commands.Name, commands.set_scheduled_task_enabled) => switch (err) {
             error.ScheduledTaskEpochMismatch, error.UnknownScheduledTask, error.ScheduledTaskNeedsAttention => null,
+            // A schedule the person wrote that does not validate.
+            error.InvalidSchedule, error.InvalidScheduledTaskInput => .user,
+            else => .internal,
+        },
+        @field(commands.Name, commands.create_scheduled_task) => switch (err) {
+            error.InvalidSchedule, error.InvalidScheduledTaskInput => .user,
+            else => .internal,
+        },
+        // The Task or Run the person acted on has ended or moved on.
+        @field(commands.Name, commands.stop), @field(commands.Name, commands.cancel), @field(commands.Name, commands.interrupt_with_input) => switch (err) {
+            error.UnknownTask, error.TaskClosing, error.NoSuchRun => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.respond_ui) => switch (err) {
+            // The request was answered, withdrawn or replaced meanwhile.
+            error.UnknownTask, error.TaskClosing, error.NoSuchRun, error.NoPendingUiRequest, error.StaleUiResponse => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.cancel_compact) => switch (err) {
+            error.UnknownTask, error.NoSuchCompact => null,
+            else => .internal,
+        },
+        // Without a reason of their own, these still answer the request:
+        // a restore or a renewal under way, history whose last write is
+        // not known yet, or a Session still closing or none free.
+        @field(commands.Name, commands.run), @field(commands.Name, commands.restore_task) => switch (err) {
+            error.RestoreBusy,
+            error.TaskPersistenceOutcomeUnknown,
+            error.RecoveryUnavailable,
+            error.SessionReleasing,
+            error.SessionCapacity,
+            error.TaskClosing,
+            => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.cancel_attachment_add) => switch (err) {
+            // The add is between steps; the Renderer asks again.
+            error.AttachmentCancelBusy => null,
+            else => .internal,
+        },
+        // Attachments records a staged file it could not remove where the
+        // removal failed.
+        @field(commands.Name, commands.release_attachment), @field(commands.Name, commands.cancel_attachment_receive), @field(commands.Name, commands.finish_attachment_receive) => switch (err) {
+            error.CleanupFailed => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.choose_automatic_workspace_root), @field(commands.Name, commands.reset_automatic_workspace_root), @field(commands.Name, commands.retry_automatic_workspace_root) => switch (err) {
+            // Another change of the root came first.
+            error.AutomaticWorkspaceRootGenerationMismatch => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.preview_file), @field(commands.Name, commands.describe_file), @field(commands.Name, commands.list_directory), @field(commands.Name, commands.media_preview), @field(commands.Name, commands.media_thumbnail) => switch (err) {
+            // A preview released or replaced before its open arrived.
+            error.StalePreviewRequest => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.window_chrome_refresh), @field(commands.Name, commands.window_chrome_control), @field(commands.Name, commands.window_chrome_disconnect) => switch (err) {
+            // The page asked for a document the window has since replaced.
+            error.StaleWindowChromeDocument => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.read_shared_messages) => switch (err) {
+            // Read before the first projection was published.
+            error.InvalidViewRequest => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.snapshot) => switch (err) {
+            // Read before the first projection was published, or while what it
+            // reads was replaced: the Renderer reads again.
+            error.InvalidViewRequest, error.StaleSnapshot => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.identity_legacy_credentials), @field(commands.Name, commands.settings_describe), @field(commands.Name, commands.config_recovery_describe), @field(commands.Name, commands.read_global_instructions) => switch (err) {
+            // A reloaded page asks once before it connects again.
+            error.NoConnection => null,
             else => .internal,
         },
         else => .internal,
-    };
-}
-
-fn taskCreateRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.SessionReleasing => "session_releasing",
-        error.SessionReleaseFailed => "session_close_failed",
-        error.SessionCapacity => "session_capacity",
-        error.ExecutionUnavailable, error.ExecutionInUse => "execution_unavailable",
-        error.ScheduledTaskPersistenceUnavailable => "schedule_persistence_unavailable",
-        error.ScheduledTaskPersistenceFailed => "schedule_persistence_failed",
-        error.ScheduledTaskPersistenceOutcomeUnknown => "schedule_persistence_outcome_unknown",
-        error.HandoffConflict => "handoff_changed",
-        error.TaskPersistenceUnavailable, error.TaskPersistenceFailed => "history_unavailable",
-        error.InvalidWorkspace => "workspace_unavailable",
-        error.ProjectUnavailable => "project_unavailable",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.WorkspaceRemovalInProgress => "workspace_removing",
-        error.CatalogLoading => "catalog_loading",
-        error.CatalogUnavailable => "catalog_unavailable",
-        error.ModelSelectionChanged => "model_selection_changed",
-        error.StaleCatalog => "stale_catalog",
-        error.TaskCapacity, error.ProjectionCapacity => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskRunRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.BindingEpochMismatch => "binding_changed",
-        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => "binding_unavailable",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.TaskBusy => "task_busy",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.WorkspaceRemovalInProgress => "workspace_removing",
-        error.CatalogLoading => "catalog_loading",
-        error.CatalogUnavailable => "catalog_unavailable",
-        error.StaleCatalog => "stale_catalog",
-        error.SkillNotFound => "skill_not_found",
-        error.SkillUnavailable => "skill_unavailable",
-        error.InvalidSkillArguments => "invalid_skill_arguments",
-        error.MissingInstruction => "missing_instruction",
-        error.UnsupportedType => "unsupported_attachment",
-        error.McpSelectionUpdateFailed => "mcp_update_failed",
-        error.RunCapacity, error.QueueFull, error.ProjectionCapacity => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskApprovalModeRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.UnknownTask => "task_not_found",
-        error.BindingEpochMismatch => "stale_binding",
-        error.ApprovalRevisionMismatch => "stale_revision",
-        error.TaskBusy => "busy",
-        error.TaskClosing => "task_closed",
-        error.UnsupportedPermissionProfile => "unsupported_interaction",
-        error.ApprovalUnavailable => "unavailable",
-        error.ApprovalRevisionExhausted => "revision_exhausted",
-        error.ReviewGenerationExhausted => "review_exhausted",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskModelSelectionRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.TaskPersistenceUnavailable => "persistence_unavailable",
-        error.TaskPersistenceFailed => "persistence_failed",
-        error.TaskPersistenceOutcomeUnknown => "persistence_outcome_unknown",
-        error.InvalidTaskModel, error.ModelSelectionChanged => "model_selection_changed",
-        error.TaskModelMismatch => "model_changed",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.TaskBusy, error.SessionNotIdle => "task_busy",
-        error.ExecutorShuttingDown => "shutting_down",
-        error.ProjectionCapacity, error.OutOfMemory => "capacity_reached",
-        else => null,
-    };
-}
-
-fn taskCompactRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.BindingEpochMismatch => "binding_changed",
-        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => "binding_unavailable",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.UnknownWorkspace,
-        error.WorkspaceUnavailable,
-        error.WorkspaceIdentityUntrusted,
-        error.WorkspaceEpochMismatch,
-        error.WorkspaceRemovalInProgress,
-        => "task_unavailable",
-        // Admitting the model for a compaction can defer a credential renewal
-        // or start the rebind an installed source change requires.
-        error.TaskBusy,
-        error.TaskPersistenceOutcomeUnknown,
-        error.RestoreBusy,
-        error.McpRestoreBusy,
-        => "task_busy",
-        error.RecoveryUnavailable,
-        error.SessionReleasing,
-        error.SessionCapacity,
-        error.SessionReleaseFailed,
-        => "binding_unavailable",
-        error.NoSuchRun => "no_history",
-        error.CompactCapacity,
-        error.CompactIdExhausted,
-        error.RestoreAttemptExhausted,
-        error.QueueFull,
-        error.ProjectionCapacity,
-        error.OutOfMemory,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskRestoreRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.SessionReleasing => "session_releasing",
-        error.SessionReleaseFailed => "session_close_failed",
-        error.SessionCapacity => "session_capacity",
-        error.BindingEpochMismatch => "binding_changed",
-        error.UnknownTask => "task_unavailable",
-        error.RecoveryUnavailable, error.TaskBusy => "recovery_unavailable",
-        error.RestoreAttemptExhausted,
-        error.QueueFull,
-        error.ProjectionCapacity,
-        error.OutOfMemory,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
     };
 }
 
@@ -7255,66 +8000,15 @@ fn parseSkillInstallId(value: []const u8) !skill_management.InstallId {
     return result;
 }
 
-fn skillMutationRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.InvalidAsset,
-        error.InvalidDefinition,
-        error.SkillDefinitionMissing,
-        error.SourceUnavailable,
-        error.ArchiveCorrupt,
-        error.InvalidSkillId,
-        => "source_changed",
-        error.AssetNotFound, error.SkillNotFound => "asset_unavailable",
-        error.TransactionAlreadyActive,
-        error.TransactionMissing,
-        error.InvalidTransaction,
-        error.RevisionMismatch,
-        error.StaleCatalog,
-        error.CatalogUnavailable,
-        => "state_changed",
-        error.TargetAlreadyExists, error.DuplicateTarget => "target_exists",
-        error.TaskBusy => "busy",
-        error.CatalogLoading => "catalog_loading",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.ProjectionCapacity,
-        error.QueueFull,
-        error.WorkspaceCapacity,
-        error.RevisionExhausted,
-        error.StoreTooLarge,
-        error.StoreEncodeFailed,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        error.PersistenceFailed,
-        error.PersistenceOutcomeUnknown,
-        error.WriteFailed,
-        error.FileTransactionFailed,
-        error.CandidateUnavailable,
-        error.TargetUnavailable,
-        error.RootUnavailable,
-        error.RecoveryUnavailable,
-        => "local_storage_failed",
-        else => null,
-    };
-}
-
-fn skillMutationMayHaveCommitted(err: anyerror) bool {
-    return switch (err) {
-        error.PersistenceFailed,
-        error.PersistenceOutcomeUnknown,
-        error.FileTransactionFailed,
-        error.CandidateUnavailable,
-        error.TargetUnavailable,
-        => true,
-        else => false,
-    };
-}
-
 fn validSessionBlocker(accepted: bool, reason: ?[]const u8, task_id: ?u64) bool {
     const failed = if (reason) |value| std.mem.eql(u8, value, "session_close_failed") else false;
     return if (failed) !accepted and task_id != null and task_id.? != 0 else task_id == null;
 }
 
+/// An accepted Task may have no MCP authority yet: one that shares its
+/// conversation gets its Session with its first message, and one from before a
+/// restart with its next. Null says that nothing is known, as the Task's view
+/// does.
 fn encodeTaskCreateResult(
     output: []u8,
     accepted: bool,
@@ -7327,8 +8021,7 @@ fn encodeTaskCreateResult(
 ) ![]const u8 {
     const valid = if (accepted)
         task_id != null and task_id.? != 0 and
-            binding_epoch != null and binding_epoch.? != 0 and
-            mcp_authority != null and reason == null
+            binding_epoch != null and binding_epoch.? != 0 and reason == null
     else
         project_id == null and task_id == null and binding_epoch == null and
             mcp_authority == null and reason != null;
@@ -7374,6 +8067,7 @@ fn encodeTaskCreateResult(
 fn scheduledTaskDefinition(
     title: []const u8,
     selection: ?handlers.NewTaskModelSelection,
+    reasoning_effort: ?models_contract.ReasoningEffort,
     approval_mode_wire: []const u8,
     instruction: []const u8,
     recurrence_value: std.json.Value,
@@ -7386,12 +8080,25 @@ fn scheduledTaskDefinition(
             .expected_source_generation = try handlers.parseWireId(value.expectedSourceGeneration),
             .expected_catalog_generation = try handlers.parseWireId(value.expectedCatalogGeneration),
         } else null,
+        .reasoning_effort = if (reasoning_effort) |effort| .{ .picked = effort } else .unsaid,
         .approval_mode = handlers.approvalMode(approval_mode_wire) orelse
             return error.InvalidBridgePayload,
         .input = instruction,
         .recurrence = if (timing == .absolute) timing.absolute else null,
         .local_recurrence = if (timing == .local) timing.local else null,
     };
+}
+
+/// `{ taskId, operationId, <done>, reason }`: what an insert or withdraw
+/// command did with a queued message, and why not when it did nothing.
+fn encodeQueuedInputResult(output: []u8, task_id: u64, operation_id: []const u8, done: []const u8, reason: ?[]const u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(output);
+    try writer.print("{{\"taskId\":\"{d}\",\"operationId\":", .{task_id});
+    try std.json.Stringify.value(operation_id, .{}, &writer);
+    try writer.print(",\"{s}\":{},\"reason\":", .{ done, reason == null });
+    if (reason) |value| try writer.print("\"{s}\"", .{value}) else try writer.writeAll("null");
+    try writer.writeByte('}');
+    return writer.buffered();
 }
 
 fn encodeSendInputResult(output: []u8, control: *const product_control.Runtime, result: product_control.SendInputResult) ![]const u8 {
@@ -7439,6 +8146,24 @@ fn encodeTaskApprovalModeResult(output: []u8, task_id: u64, revision: ?u64, reas
     if (revision) |value| writer.print("\"{d}\"", .{value}) catch return error.NoSpaceLeft else writer.writeAll("null") catch return error.NoSpaceLeft;
     writer.writeAll(",\"reason\":") catch return error.NoSpaceLeft;
     if (reason) |value| std.json.Stringify.value(value, .{}, &writer) catch return error.NoSpaceLeft else writer.writeAll("null") catch return error.NoSpaceLeft;
+    writer.writeByte('}') catch return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+fn interruptReason(outcome: product_control.Runtime.InterruptOutcome) ?[]const u8 {
+    return switch (outcome) {
+        .accepted => null,
+        .blocked => |blocker| @tagName(blocker),
+        .run_changed => "run_changed",
+        .history_unconfirmed => "history_unconfirmed",
+        .task_unavailable => "task_unavailable",
+    };
+}
+
+fn encodeEffortResult(output: []u8, task_id: u64, reason: ?[]const u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(output);
+    writer.print("{{\"accepted\":{},\"taskId\":\"{d}\",\"reason\":", .{ reason == null, task_id }) catch return error.NoSpaceLeft;
+    std.json.Stringify.value(reason, .{}, &writer) catch return error.NoSpaceLeft;
     writer.writeByte('}') catch return error.NoSpaceLeft;
     return writer.buffered();
 }
@@ -7845,10 +8570,216 @@ test "attachment media commands bind the draft grant to this connection and wind
     defer std.testing.allocator.free(root);
     var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: product_control.TestSupport.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
     try product_control.TestSupport.attachmentMediaFixture(control, &store);
     defer control.deinit();
+    product_control.TestSupport.setPreviewCopies(control, copies.copies());
+    var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer boundary.deinit();
+    boundary.setPreviewAddresses("https://native-sdk-app.localhost/preview/");
+    _ = try boundary.delivery.connect(3, boundary.transport());
+    const native = boundary.register(@import("policy.zig").product(.release));
+
+    var staged: [1]product_control.AttachmentDescriptor = undefined;
+    const ready = try control.stageAttachments(&.{.{ .display_name = "shot.jpg", .bytes = jpeg }}, &staged);
+    var issued: [1]attachment_grant.Issued = undefined;
+    const grants = try boundary.attachment_grants.issueBatch(1, 3, &.{ready[0].id}, &issued, null, Host.random);
+    // An issued token is borrowed from the grant table, so keep an owned copy:
+    // this test still formats requests after the grant is consumed.
+    var token_storage: [attachment_grant.token_text_bytes]u8 = undefined;
+    @memcpy(&token_storage, grants[0].token);
+    const token: []const u8 = &token_storage;
+
+    // The thumbnail tier is asynchronous like the viewer tier and shares its
+    // preview ids; an attachment's chip is answered within the request.
+    var thumbs: Capture = .{ .control = control };
+    defer thumbs.deinit();
+    const Answer = struct {
+        fn of(capture: *Capture) !std.json.Parsed(std.json.Value) {
+            return std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+        }
+        fn state(capture: *Capture) ![]const u8 {
+            var parsed = try of(capture);
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result") orelse return "rejected";
+            const value = result.object.get("state").?.string;
+            inline for (.{ "ready", "missing", "error", "unsupported" }) |name| if (std.mem.eql(u8, value, name)) return name;
+            return error.TestUnexpectedResult;
+        }
+        fn foreign(native_value: native_sdk.bridge.Dispatcher, capture: *Capture, payload_text: []const u8) !void {
+            const handler = native_value.async_registry.find(commands.media_thumbnail).?;
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 4 };
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = payload_text }, .source = source }, .{ .context = capture, .source = source, .respond_fn = Capture.receive });
+        }
+    };
+    try std.testing.expect(native.registry.find(commands.media_thumbnail) == null);
+    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"10\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(payload);
+    try Answer.foreign(native, &thumbs, payload);
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+    const before = thumbs.calls;
+    try thumbs.invoke(native, commands.media_thumbnail, "{\"generation\":\"1\",\"previewId\":\"11\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ "b" ** 48 ++ "\"}}");
+    try std.testing.expectEqual(before + 1, thumbs.calls);
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    const draft_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"12\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(draft_payload);
+    try thumbs.invoke(native, commands.media_thumbnail, draft_payload);
+    {
+        var decoded_result = try Answer.of(&thumbs);
+        defer decoded_result.deinit();
+        const result = decoded_result.value.object.get("result").?.object;
+        const item = result.get("thumbnail").?.object;
+        try std.testing.expectEqualStrings("ready", result.get("state").?.string);
+        try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
+        try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
+        // A chip's derivative does not record the original's size.
+        try std.testing.expect(item.get("sourceWidth").? == .null and item.get("sourceHeight").? == .null);
+        const encoded = item.get("dataBase64").?.string;
+        const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+        defer std.testing.allocator.free(decoded);
+        try std.base64.standard.Decoder.decode(decoded, encoded);
+        // The chip receives the derived PNG, never the staged original's identity.
+        try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
+    }
+    // An id at or below the last one seen is a request already released.
+    try thumbs.invoke(native, commands.media_thumbnail, draft_payload);
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+
+    // An unregistered kind or a malformed token fails closed.
+    for ([_][]const u8{
+        "{\"generation\":\"1\",\"previewId\":\"20\",\"target\":{\"kind\":\"inputAttachment\",\"token\":\"" ++ "a" ** 48 ++ "\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"21\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"nothex\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"22\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"0\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}",
+        "{\"generation\":\"1\",\"previewId\":\"23\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":0}}",
+    }) |invalid| {
+        try thumbs.invoke(native, commands.media_thumbnail, invalid);
+        try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+    }
+
+    // A Task-owned target needs no grant: the Bridge proves the shape and the
+    // window, and Product answers for the message. This Task's message has no
+    // image attachment, so it is an ordinary missing state rather than an
+    // error, and another window cannot ask at all.
+    try thumbs.invoke(native, commands.media_thumbnail, "{\"generation\":\"1\",\"previewId\":\"30\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    try Answer.foreign(native, &thumbs, "{\"generation\":\"1\",\"previewId\":\"31\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+
+    // The viewer tier shares the File Preview address and release.
+    var opened: Capture = .{ .control = control };
+    defer opened.deinit();
+    const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(preview_payload);
+    try opened.invoke(native, commands.media_preview, preview_payload);
+    try opened.wait(&boundary, 1);
+    var response = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, opened.response.?, .{});
+    defer response.deinit();
+    const image = response.value.object.get("result").?.object.get("image").?.object;
+    try std.testing.expectEqualStrings("image/jpeg", image.get("mediaType").?.string);
+    // Within the WebView limits the viewer gets the original itself.
+    try std.testing.expect(image.get("original").? == .null);
+    const address = image.get("address").?.string;
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = boundary.previewCopy(3, address[address.len - 48 ..], &path).?;
+    try std.testing.expectEqualStrings("image/jpeg", copy.media_type);
+    const original = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(original);
+    try std.testing.expectEqualStrings(jpeg, original);
+    var released: Capture = .{ .control = control };
+    defer released.deinit();
+    try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"40\"}");
+    try std.testing.expect(!control.hasFilePreviews());
+
+    // A consumed grant takes both tiers with it: the draft no longer owns it.
+    boundary.attachment_grants.consume(&.{token}, 1, 3);
+    const consumed_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"41\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(consumed_payload);
+    try thumbs.invoke(native, commands.media_thumbnail, consumed_payload);
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    const retry_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"42\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(retry_payload);
+    try opened.invoke(native, commands.media_preview, retry_payload);
+    try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"missing\"") != null);
+    try std.testing.expect(control.releaseAttachment(ready[0].id));
+}
+
+test "file preview addresses name one copy for the window that asked, until it is released or the answer is lost" {
+    const Host = struct {
+        var next: u8 = 1;
+        fn wake(_: ?*anyopaque) !void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) !void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) !void {}
+        fn cancel(_: ?*anyopaque, _: u64) !void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, bytes: []u8) bool {
+            @memset(bytes, next);
+            next += 1;
+            return true;
+        }
+    };
+    const Capture = struct {
+        response: ?[]u8 = null,
+        lose: bool = false,
+        calls: usize = 0,
+
+        fn receive(context: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (self.lose) return error.WindowNotFound;
+            if (self.response) |old| std.testing.allocator.free(old);
+            self.response = try std.testing.allocator.dupe(u8, bytes);
+        }
+        fn open(self: *@This(), native: native_sdk.bridge.Dispatcher, boundary: *Dispatcher, id: []const u8) !void {
+            const handler = native.async_registry.find(commands.preview_file).?;
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+            var payload: [256]u8 = undefined;
+            const before = self.calls;
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "open", .command = commands.preview_file, .payload = try std.fmt.bufPrint(&payload, "{{\"generation\":\"1\",\"previewId\":\"{s}\",\"target\":{{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}}}", .{id}) }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+            for (0..5000) |_| {
+                boundary.control.?.drainFilePreviewCompletions(boundary.filePreviewSink());
+                if (self.calls != before) return;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.PreviewDidNotComplete;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = jpeg });
+    var copies: product_control.TestSupport.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    try product_control.TestSupport.filePreviewFixture(control, root);
+    defer control.deinit();
+    product_control.TestSupport.setPreviewCopies(control, copies.copies());
     var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{
         .context = null,
         .wake_fn = Host.wake,
@@ -7866,124 +8797,44 @@ test "attachment media commands bind the draft grant to this connection and wind
     defer boundary.deinit();
     _ = try boundary.delivery.connect(3, boundary.transport());
     const native = boundary.register(@import("policy.zig").product(.release));
+    var opened: Capture = .{};
+    defer if (opened.response) |bytes| std.testing.allocator.free(bytes);
 
-    var staged: [1]product_control.AttachmentDescriptor = undefined;
-    const ready = try control.stageAttachments(&.{.{ .display_name = "shot.jpg", .bytes = jpeg }}, &staged);
-    var issued: [1]attachment_grant.Issued = undefined;
-    const grants = try boundary.attachment_grants.issueBatch(1, 3, &.{ready[0].id}, &issued, null, Host.random);
-    // An issued token is borrowed from the grant table, so keep an owned copy:
-    // this test still formats requests after the grant is consumed.
-    var token_storage: [attachment_grant.token_text_bytes]u8 = undefined;
-    @memcpy(&token_storage, grants[0].token);
-    const token: []const u8 = &token_storage;
+    // Where nobody answers for an address, none is given and nothing kept.
+    try opened.open(native, &boundary, "1");
+    try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "image.jpg") == null);
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
+    boundary.setPreviewAddresses("zero://app/preview/");
 
-    const output = try std.testing.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
-    defer std.testing.allocator.free(output);
-    const thumbnail = native.registry.find(commands.media_thumbnail).?;
-    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
-    defer std.testing.allocator.free(payload);
-    const request: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = payload },
-        .source = .{ .origin = "zero://app", .window_id = 3 },
-    };
-    const foreign: native_sdk.bridge.Invocation = .{ .request = request.request, .source = .{ .origin = "zero://app", .window_id = 4 } };
-    if (thumbnail.invoke_fn(thumbnail.context, foreign, output)) |_| return error.ForeignWindowThumbnailAllowed else |_| {}
-    const result = try thumbnail.invoke_fn(thumbnail.context, request, output);
-    var decoded_result = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
-    defer decoded_result.deinit();
-    const item = decoded_result.value.object.get("thumbnail").?.object;
-    try std.testing.expectEqualStrings("ready", decoded_result.value.object.get("state").?.string);
-    try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
-    try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
-    try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
-    const encoded = item.get("dataBase64").?.string;
-    const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
-    defer std.testing.allocator.free(decoded);
-    try std.base64.standard.Decoder.decode(decoded, encoded);
-    // The chip receives the derived PNG, never the staged original's identity.
-    try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
-    try std.testing.expect(result.len < native_sdk.bridge.max_result_bytes);
+    try opened.open(native, &boundary, "2");
+    var answer = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, opened.response.?, .{});
+    defer answer.deinit();
+    const image = answer.value.object.get("result").?.object.get("image").?.object;
+    try std.testing.expectEqual(@as(usize, 16), image.get("version").?.string.len);
+    const address = image.get("address").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, address, "zero://app/preview/"));
+    const token = address["zero://app/preview/".len..];
+    try std.testing.expectEqual(@as(usize, 48), token.len);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = boundary.previewCopy(3, token, &path).?;
+    try std.testing.expectEqualStrings("image/jpeg", copy.media_type);
+    // Another window's page, another token and a longer one name nothing.
+    try std.testing.expect(boundary.previewCopy(4, token, &path) == null);
+    try std.testing.expect(boundary.previewCopy(3, "0" ** 48, &path) == null);
+    try std.testing.expect(boundary.previewCopy(3, address, &path) == null);
+    try std.testing.expect(boundary.previewCopy(3, token, &path) != null);
 
-    // An unregistered kind or a malformed token fails closed; a token this
-    // connection does not hold is an ordinary missing state.
-    for ([_][]const u8{
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"inputAttachment\",\"token\":\"" ++ "a" ** 48 ++ "\"}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"nothex\"}}",
-    }) |invalid| {
-        const rejected: native_sdk.bridge.Invocation = .{
-            .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = invalid },
-            .source = request.source,
-        };
-        if (thumbnail.invoke_fn(thumbnail.context, rejected, output)) |_| return error.InvalidTargetAccepted else |_| {}
-    }
-    const unknown_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ "b" ** 48 ++ "\"}}";
-    const unknown: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = unknown_payload },
-        .source = request.source,
-    };
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, unknown, output));
+    // The answer that never reached the interface gives its copy back.
+    opened.lose = true;
+    try opened.open(native, &boundary, "3");
+    opened.lose = false;
+    try std.testing.expectEqual(@as(usize, 1), try copies.count());
 
-    // A Task-owned target needs no grant: the Bridge proves the shape and the
-    // window, and Product answers for the message. This Task's message has no
-    // image attachment, so it is an ordinary missing state rather than an
-    // error, and another window cannot ask at all.
-    const sent_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}";
-    const sent: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = sent_payload },
-        .source = request.source,
-    };
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, sent, output));
-    const sent_foreign: native_sdk.bridge.Invocation = .{ .request = sent.request, .source = .{ .origin = "zero://app", .window_id = 4 } };
-    if (thumbnail.invoke_fn(thumbnail.context, sent_foreign, output)) |_| return error.ForeignWindowThumbnailAllowed else |_| {}
-    for ([_][]const u8{
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"0\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"0\"},\"index\":0}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":0}}",
-    }) |invalid| {
-        const rejected: native_sdk.bridge.Invocation = .{
-            .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = invalid },
-            .source = request.source,
-        };
-        if (thumbnail.invoke_fn(thumbnail.context, rejected, output)) |_| return error.InvalidTargetAccepted else |_| {}
-    }
-
-    // The viewer tier shares the File Preview grant, chunk reader and release.
-    var opened: Capture = .{ .control = control };
-    defer opened.deinit();
-    const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"1\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
-    defer std.testing.allocator.free(preview_payload);
-    try opened.invoke(native, commands.media_preview, preview_payload);
-    try opened.wait(&boundary, 1);
-    var response = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, opened.response.?, .{});
-    defer response.deinit();
-    const image = response.value.object.get("result").?.object.get("image").?.object;
-    try std.testing.expectEqualStrings("image/jpeg", image.get("mediaType").?.string);
-    const chunk_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"1\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
-    defer std.testing.allocator.free(chunk_payload);
-    const reader = native.registry.find(commands.read_preview_image).?;
-    const chunk_result = try reader.invoke_fn(reader.context, .{
-        .request = .{ .id = "read", .command = commands.read_preview_image, .payload = chunk_payload },
-        .source = request.source,
-    }, output);
-    var chunk = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chunk_result, .{});
-    defer chunk.deinit();
-    const original = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(chunk.value.object.get("dataBase64").?.string));
-    defer std.testing.allocator.free(original);
-    try std.base64.standard.Decoder.decode(original, chunk.value.object.get("dataBase64").?.string);
-    try std.testing.expectEqualStrings(jpeg, original);
-    var released: Capture = .{ .control = control };
-    defer released.deinit();
-    try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"1\"}");
-    try std.testing.expect(!control.hasFilePreviews());
-
-    // A consumed grant takes both tiers with it: the draft no longer owns it.
-    boundary.attachment_grants.consume(&.{token}, 1, 3);
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, request, output));
-    const retry_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
-    defer std.testing.allocator.free(retry_payload);
-    try opened.invoke(native, commands.media_preview, retry_payload);
-    try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"missing\"") != null);
-    try std.testing.expect(control.releaseAttachment(ready[0].id));
+    // A new connection ends every address of the last one.
+    _ = try boundary.delivery.connect(3, boundary.transport());
+    try std.testing.expect(boundary.previewCopy(3, token, &path) == null);
+    boundary.settleFilePreviewsForShutdown();
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
 }
 
 test "file preview native grants bind authority and cancellation and expire without trapping capacity" {
@@ -8037,16 +8888,16 @@ test "file preview native grants bind authority and cancellation and expire with
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    const bytes = try std.testing.allocator.alloc(u8, product_control.file_preview_chunk_bytes + 17);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, 'a');
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
-    @memcpy(bytes[0..jpeg.len], jpeg);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = jpeg });
+    var copies: product_control.TestSupport.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
     try product_control.TestSupport.filePreviewFixture(control, root);
     defer control.deinit();
+    product_control.TestSupport.setPreviewCopies(control, copies.copies());
     var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{
         .context = null,
         .wake_fn = Host.wake,
@@ -8062,6 +8913,7 @@ test "file preview native grants bind authority and cancellation and expire with
         .window_chrome_control_fn = undefined,
     }, .{}, 3);
     defer boundary.deinit();
+    boundary.setPreviewAddresses("https://native-sdk-app.localhost/preview/");
     _ = try boundary.delivery.connect(3, boundary.transport());
     const native = boundary.register(@import("policy.zig").product(.release));
     var opened: Capture = .{ .control = control };
@@ -8069,32 +8921,23 @@ test "file preview native grants bind authority and cancellation and expire with
     var released: Capture = .{ .control = control, .released_check = true };
     defer released.deinit();
     try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"1\"}");
+    // A preview released before its open is answered, and is not a failure;
+    // a request the Bridge cannot read is recorded.
+    var records: log.testing.Records = .{ .only = .@"bridge.command_failed" };
+    boundary.log_sink = records.sink();
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"1\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"error\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    var malformed: Capture = .{ .control = control };
+    defer malformed.deinit();
+    try malformed.invoke(native, commands.preview_file, "{}");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "internal", .command = commands.preview_file, .@"error" = "InvalidBridgePayload" });
+    boundary.log_sink = null;
     try std.testing.expect(!control.hasFilePreviews());
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try opened.wait(&boundary, 2);
-    var descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, opened.response.?, .{});
-    defer descriptor.deinit();
-    const image = descriptor.value.object.get("result").?.object.get("image").?.object;
-    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"2\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
-    defer std.testing.allocator.free(payload);
-    const output = try std.testing.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
-    defer std.testing.allocator.free(output);
-    const reader = native.registry.find(commands.read_preview_image).?;
-    if (reader.invoke_fn(reader.context, .{ .request = .{ .id = "read", .command = commands.read_preview_image, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 4 } }, output)) |_| return error.ForeignWindowReadAllowed else |_| {}
-    const result = try reader.invoke_fn(reader.context, .{ .request = .{ .id = "read", .command = commands.read_preview_image, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, output);
-    var chunk = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
-    defer chunk.deinit();
-    const encoded = chunk.value.object.get("dataBase64").?.string;
-    const decoded = try std.testing.allocator.alloc(u8, product_control.file_preview_chunk_bytes);
-    defer std.testing.allocator.free(decoded);
-    try std.base64.standard.Decoder.decode(decoded, encoded);
-    try std.testing.expectEqualSlices(u8, bytes[0..decoded.len], decoded);
-    try std.testing.expect(result.len < native_sdk.bridge.max_result_bytes);
-    product_control.TestSupport.invalidatePreviewSecurity(control);
-    const stale = try reader.invoke_fn(reader.context, .{ .request = .{ .id = "read", .command = commands.read_preview_image, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, output);
-    try std.testing.expectEqualStrings("{\"state\":\"stale_security\"}", stale);
+    try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"image\"") != null);
     try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"2\"}");
     try std.testing.expect(!control.hasFilePreviews());
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
@@ -8289,7 +9132,8 @@ test "file preview async response preserves the exact bounded wire shape" {
         .respond_fn = Capture.receive,
     };
 
-    Dispatcher.respondFilePreview(
+    _ = Dispatcher.respondFilePreview(
+        null,
         responder,
         "preview-1",
         .ready,
@@ -8319,7 +9163,8 @@ test "file preview async response preserves the exact bounded wire shape" {
     try std.testing.expect(ready_result.get("redacted").?.bool);
 
     capture.reset();
-    Dispatcher.respondFilePreview(
+    _ = Dispatcher.respondFilePreview(
+        null,
         responder,
         "preview-2",
         .restricted,
@@ -8347,9 +9192,10 @@ test "file preview async response preserves the exact bounded wire shape" {
     );
     try std.testing.expect(!restricted_result.get("truncated").?.bool);
     try std.testing.expect(!restricted_result.get("redacted").?.bool);
-    const descriptor: Dispatcher.PreviewMedia = .{ .token = "000000000000000000000000000000000000000000000000", .media = .{ .id = 1, .size_bytes = 10 * 1024 * 1024, .width = 1600, .height = 1600, .media_type = "image/png", .security_epoch = 1 } };
+    const preview_base = "https://native-sdk-app.localhost/preview/";
+    const descriptor: Dispatcher.PreviewMedia = .{ .token = "000000000000000000000000000000000000000000000000", .media = .{ .id = 1, .size_bytes = 10 * 1024 * 1024, .width = 1600, .height = 1600, .media_type = "image/png", .security_epoch = 1, .version = 0xa1 } };
     capture.reset();
-    Dispatcher.respondFilePreview(responder, "preview-image", .ready, "", false, false, descriptor);
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-image", .ready, "", false, false, descriptor);
     var image = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer image.deinit();
     const result = image.value.object.get("result").?.object;
@@ -8357,12 +9203,30 @@ test "file preview async response preserves the exact bounded wire shape" {
     try std.testing.expectEqualStrings("image/png", result.get("image").?.object.get("mediaType").?.string);
     try std.testing.expectEqualStrings("", result.get("content").?.string);
     try std.testing.expect(result.get("image").?.object.get("dataBase64") == null);
-    const fixture = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_preview_image.fixture"), .{});
-    defer fixture.deinit();
-    try std.testing.expectEqualStrings(fixture.value.object.get("image").?.object.get("token").?.string, result.get("image").?.object.get("token").?.string);
+    const image_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, image.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(image_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_image.fixture"), "\r\n"), image_encoded);
     try std.testing.expect(capture.response.?.len < native_sdk.bridge.max_result_bytes);
+    // An original past the WebView limits is delivered as the Host's fit of
+    // it, and says the original's size.
     capture.reset();
-    Dispatcher.respondFilePreview(responder, "preview-busy", .busy, "must not appear", true, true, descriptor);
+    var fitted_descriptor = descriptor;
+    fitted_descriptor.media = .{ .id = 3, .size_bytes = 1024 * 1024, .width = 2880, .height = 2880, .media_type = "image/jpeg", .security_epoch = 1, .version = 0xa2, .original = .{ .width = 6016, .height = 6016 } };
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-fitted", .ready, "", false, false, fitted_descriptor);
+    var fitted = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer fitted.deinit();
+    const fitted_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, fitted.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(fitted_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_fitted.fixture"), "\r\n"), fitted_encoded);
+    // A thumbnail arrives whole in its answer, in the shape the Renderer
+    // decodes; past the derivation limits it says why it is a file.
+    var thumbnail_output: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("media_thumbnail.fixture"), "\r\n"), try Dispatcher.writeMediaThumbnail(&thumbnail_output, .ready, .{ .bytes = "\x00\x00\x00", .width = 1024, .height = 576, .media_type = "image/jpeg", .security_epoch = 1, .source = .{ .width = 3840, .height = 2160 } }));
+    try std.testing.expectEqualStrings("{\"state\":\"unsupported\",\"reason\":\"image_limit\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .image_limit, null));
+    try std.testing.expectEqualStrings("{\"state\":\"error\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .stale_security, null));
+    try std.testing.expectEqualStrings("{\"state\":\"error\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .ready, null));
+    capture.reset();
+    _ = Dispatcher.respondFilePreview(null, responder, "preview-busy", .busy, "must not appear", true, true, descriptor);
     var busy = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer busy.deinit();
     const busy_result = busy.value.object.get("result").?.object;
@@ -8370,13 +9234,31 @@ test "file preview async response preserves the exact bounded wire shape" {
     try std.testing.expect(busy_result.get("image") == null);
     try std.testing.expectEqualStrings("", busy_result.get("content").?.string);
     capture.reset();
-    const video_descriptor: Dispatcher.PreviewMedia = .{ .token = descriptor.token, .media = .{ .id = 2, .size_bytes = 1546, .media_type = "video/mp4", .security_epoch = 1 } };
-    Dispatcher.respondFilePreview(responder, "preview-video", .ready, "", false, false, video_descriptor);
+    const video_descriptor: Dispatcher.PreviewMedia = .{ .token = descriptor.token, .media = .{ .id = 2, .size_bytes = 1546, .media_type = "video/mp4", .security_epoch = 1, .version = 0xa3 } };
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-video", .ready, "", false, false, video_descriptor);
     var video = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer video.deinit();
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, video.value.object.get("result").?, .{});
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_video.fixture"), "\r\n"), encoded);
+    capture.reset();
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-audio", .ready, "", false, false, .{ .token = descriptor.token, .media = .{ .id = 4, .size_bytes = 417, .media_type = "audio/mpeg", .security_epoch = 1, .version = 0xa4 } });
+    var audio = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer audio.deinit();
+    const audio_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, audio.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(audio_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_audio.fixture"), "\r\n"), audio_encoded);
+    capture.reset();
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-document", .ready, "", false, false, .{ .token = descriptor.token, .media = .{ .id = 5, .size_bytes = 51712, .media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document", .security_epoch = 1, .version = 0xa5 } });
+    var document = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer document.deinit();
+    const document_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, document.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(document_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_document.fixture"), "\r\n"), document_encoded);
+    // One too large is a file, with its reason and nothing of it.
+    capture.reset();
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-large", .document_limit, "", false, false, null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "{\"state\":\"unsupported\",\"content\":\"\",\"reason\":\"document_limit\",\"truncated\":false,\"redacted\":false}") != null);
 
     const described = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_description.fixture"), .{});
     defer described.deinit();
@@ -8385,6 +9267,7 @@ test "file preview async response preserves the exact bounded wire shape" {
     for ([_]Described{
         .{ .name = "image", .state = .ready, .description = .{ .size_bytes = 10 * 1024 * 1024, .kind = .{ .image = .{ .width = 1600, .height = 1200 } } } },
         .{ .name = "video", .state = .ready, .description = .{ .size_bytes = 1546, .kind = .video } },
+        .{ .name = "audio", .state = .ready, .description = .{ .size_bytes = 417, .kind = .audio } },
         .{ .name = "text", .state = .ready, .description = .{ .size_bytes = 0, .kind = .{ .file = .{ .previewable = true } } } },
         .{ .name = "opaque", .state = .ready, .description = .{ .size_bytes = std.math.maxInt(u64), .kind = .{ .file = .{ .previewable = false } } } },
         // Only a ready answer carries a file, whatever came with another one.
@@ -8528,6 +9411,153 @@ test "Account command response encoding rejects inconsistent attempt metadata" {
     );
 }
 
+test "a provider create's receipt names the committed source only when accepted" {
+    var output: [512]u8 = undefined;
+    const created: models_contract.CreatedProvider = .of(.{
+        .id = "custom-provider-0123456789abcdef0123456789abcdef",
+        .display_name = "Provider",
+        .protocol = .openai_chat_completions,
+        .normalized_base_url = "https://example.com/v1/chat/completions",
+        .state = .configuring,
+        .credential_status = .ready,
+        .enabled = true,
+        .provider_revision = 7,
+        .source_generation = 11,
+        .catalog_generation = 13,
+    });
+    try std.testing.expectEqualStrings(
+        std.mem.trimEnd(u8, @embedFile("provider_create.fixture"), "\r\n"),
+        try encodeProviderCreateResult(&output, .{ .accepted = true, .created = created }, 2),
+    );
+    // A refusal names no source, and still says which epoch it answered in.
+    try std.testing.expectEqualStrings(
+        "{\"accepted\":false,\"errorCode\":\"custom_provider_persistence_unavailable\",\"attemptId\":null,\"provider\":null,\"securityEpoch\":\"3\"}",
+        try encodeProviderCreateResult(&output, .rejected(.persistence_unavailable), 3),
+    );
+    // Neither half a receipt nor one without an epoch goes out.
+    var named_refusal: models_contract.CommandResult = .rejected(.invalid_provider);
+    named_refusal.created = created;
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, named_refusal, 3));
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, .acceptedResult(), 3));
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, .{ .accepted = true, .created = created }, 0));
+}
+
+test "a provider create answers with the source it committed and the epoch Control published it in" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"q\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, .{ .origin = "zero://app", .window_id = 3 }, output);
+        }
+    };
+    // Each create gets its own slot; keys are kept per slot.
+    const Vault = struct {
+        const prefix = "custom-provider-" ++ "0" ** 31;
+        slots: u8 = 0,
+        secrets: [4][64]u8 = undefined,
+        lengths: [4]usize = @splat(0),
+
+        fn index(slot: []const u8) usize {
+            return slot[slot.len - 1] - '0';
+        }
+        fn generate(context: *anyopaque, output: *[fixture.models_ports.credential_slot_bytes]u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(output[0..prefix.len], prefix);
+            output[output.len - 1] = '0' + self.slots;
+            self.slots += 1;
+        }
+        fn store(context: *anyopaque, slot: []const u8, value: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(self.secrets[index(slot)][0..value.len], value);
+            self.lengths[index(slot)] = value.len;
+        }
+        fn get(context: *anyopaque, slot: []const u8, output: []u8) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const len = self.lengths[index(slot)];
+            if (len == 0) return null;
+            @memcpy(output[0..len], self.secrets[index(slot)][0..len]);
+            return output[0..len];
+        }
+        fn delete(context: *anyopaque, slot: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.lengths[index(slot)] = 0;
+        }
+        fn port(self: *@This()) fixture.models_ports.CredentialVault {
+            return .{ .context = self, .generate_slot_fn = generate, .store_fn = store, .get_fn = get, .delete_fn = delete };
+        }
+    };
+    var control = try product_control.TestSupport.viewFixture();
+    defer control.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var vault: Vault = .{};
+    control.stopCustomProviders();
+    try control.startCustomProviders(fixture.models_ports.testing.files(root[0..try tmp.dir.realPath(std.testing.io, &root)]), vault.port());
+    defer control.stopCustomProviders();
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    var output: [4096]u8 = undefined;
+    _ = Host.dispatch(native, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+
+    const Receipt = struct {
+        fn expect(owner: *product_control.Runtime, response: []const u8, index: usize, epoch: u64) !void {
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{});
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result").?.object;
+            try std.testing.expect(result.get("accepted").?.bool);
+            const provider = result.get("provider").?.object;
+            const source = owner.modelsView().custom_providers[index];
+            var digits: [20]u8 = undefined;
+            try std.testing.expectEqualStrings(source.id, provider.get("id").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.provider_revision}), provider.get("providerRevision").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.source_generation}), provider.get("sourceGeneration").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.catalog_generation}), provider.get("catalogGeneration").?.string);
+            try std.testing.expectEqual(epoch, owner.projectionSecurityEpoch());
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{epoch}), result.get("securityEpoch").?.string);
+        }
+    };
+    // A key nothing knew advances the epoch inside the create: the receipt
+    // carries the advanced one.
+    const first = control.projectionSecurityEpoch();
+    try Receipt.expect(&control, Host.dispatch(native, &output, commands.custom_provider_create, "{\"displayName\":\"Local\",\"protocol\":\"openai_chat_completions\",\"normalizedBaseUrl\":\"http://127.0.0.1:11434/v1/chat/completions\",\"apiKey\":\"first-configured-key-0001\",\"model\":{\"id\":\"model-a\"}}"), 0, first + 1);
+    // A placeholder key is never held, so the epoch stays.
+    try Receipt.expect(&control, Host.dispatch(native, &output, commands.builtin_provider_create, "{\"providerId\":\"deepseek\",\"baseUrl\":\"https://api.deepseek.com\",\"apiKey\":\"ollama\",\"model\":{\"id\":\"deepseek-flash\"}}"), 1, first + 1);
+    // A refusal names no source and answers in the epoch it was refused in.
+    control.stopCustomProviders();
+    var refused = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, Host.dispatch(native, &output, commands.custom_provider_create, "{\"displayName\":\"Local\",\"protocol\":\"openai_chat_completions\",\"normalizedBaseUrl\":\"http://127.0.0.1:11434/v1/chat/completions\",\"apiKey\":\"second-configured-key-02\"}"), .{});
+    defer refused.deinit();
+    const result = refused.value.object.get("result").?.object;
+    try std.testing.expect(!result.get("accepted").?.bool);
+    try std.testing.expect(result.get("provider").? == .null);
+    var digits: [20]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{control.projectionSecurityEpoch()}), result.get("securityEpoch").?.string);
+}
+
 test "Execution command responses preserve the existing Bridge error vocabulary" {
     var output: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -8573,13 +9603,32 @@ test "Task model selection result acknowledges intent revision and preserves typ
     );
     try std.testing.expectEqualStrings(
         "{\"accepted\":false,\"taskId\":\"3\",\"selectionRevision\":null,\"reason\":\"persistence_outcome_unknown\"}",
-        try encodeTaskModelSelectionResult(&output, false, 3, null, taskModelSelectionRejection(error.TaskPersistenceOutcomeUnknown)),
+        try encodeTaskModelSelectionResult(&output, false, 3, null, product_control.taskModelSelectionRejection(error.TaskPersistenceOutcomeUnknown)),
     );
     // A choice the model list no longer offers reads as a changed list.
-    for ([_]anyerror{ error.ModelSelectionChanged, error.InvalidTaskModel }) |err| try std.testing.expectEqualStrings("model_selection_changed", taskModelSelectionRejection(err).?);
+    for ([_]anyerror{ error.ModelSelectionChanged, error.InvalidTaskModel }) |err| try std.testing.expectEqualStrings("model_selection_changed", product_control.taskModelSelectionRejection(err).?);
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 0, 7, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 3, 0, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, false, 3, 7, "persistence_failed"));
+}
+
+test "what is refused while the history or the approval mode is in the way is told as the independent Renderer fixture has it" {
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    var output: [512]u8 = undefined;
+    const refusals = [_]anyerror{ error.HistoryBusy, error.HistoryUnconfirmed, error.ApprovalModeChanging };
+    try writer.writeAll("{\"model\":[");
+    for (refusals, 0..) |err, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.writeAll(try encodeTaskModelSelectionResult(&output, false, 3, null, product_control.taskModelSelectionRejection(err).?));
+    }
+    try writer.writeAll("],\"effort\":[");
+    for (refusals, 0..) |err, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.writeAll(try encodeEffortResult(&output, 3, product_control.taskModelSelectionRejection(err).?));
+    }
+    try writer.print("],\"interrupt\":{s}}}", .{try encodeQueuedInputResult(&output, 3, "queued-2", "accepted", interruptReason(.history_unconfirmed))});
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("contract_fixture").refused_meanwhile, "\r\n"), writer.buffered());
 }
 
 test "mutation response encoders reject every inconsistent success and rejection shape" {
@@ -8606,7 +9655,20 @@ test "mutation response encoders reject every inconsistent success and rejection
     );
     try std.testing.expectError(
         error.InvalidTaskCreateResult,
-        encodeTaskCreateResult(&output, true, 1, 1, null, null, null, null),
+        encodeTaskCreateResult(&output, true, null, 1, null, null, null, null),
+    );
+    try std.testing.expectError(
+        error.InvalidTaskCreateResult,
+        encodeTaskCreateResult(&output, true, 1, null, null, null, null, null),
+    );
+    try std.testing.expectError(
+        error.InvalidTaskCreateResult,
+        encodeTaskCreateResult(&output, true, 1, 1, null, "unexpected", null, null),
+    );
+    // Nothing is known of the MCP servers of a Task without a Session.
+    try std.testing.expectEqualStrings(
+        "{\"accepted\":true,\"taskId\":\"1\",\"projectId\":null,\"bindingEpoch\":\"1\",\"mcpAuthority\":null,\"reason\":null}",
+        try encodeTaskCreateResult(&output, true, 1, 1, null, null, null, null),
     );
     const task_create = try encodeTaskCreateResult(&output, true, 1, 1, .unavailable, null, null, null);
     try std.testing.expectEqualStrings(
@@ -8681,18 +9743,27 @@ fn validExternalLink(value: []const u8) bool {
     for (value) |byte| if (byte <= 0x20 or byte == 0x7f or byte == '\\')
         return false;
     const uri = std.Uri.parse(value) catch return false;
-    if (std.ascii.eqlIgnoreCase(uri.scheme, "http") or
-        std.ascii.eqlIgnoreCase(uri.scheme, "https"))
-    {
+    if (isWebScheme(uri.scheme))
         return uri.host != null and !uri.host.?.isEmpty() and
             uri.user == null and uri.password == null;
-    }
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "mailto")) return false;
     if (uri.host != null or uri.user != null or uri.password != null or
         uri.port != null or uri.path.isEmpty() or uri.fragment != null)
         return false;
     return std.ascii.indexOfIgnoreCase(value, "%0d") == null and
         std.ascii.indexOfIgnoreCase(value, "%0a") == null;
+}
+
+fn isWebScheme(scheme: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https");
+}
+
+/// An address a page in the Task panel may open: an external link that is
+/// not mail.
+pub fn validWebAddress(value: []const u8) bool {
+    if (!validExternalLink(value)) return false;
+    const uri = std.Uri.parse(value) catch return false;
+    return isWebScheme(uri.scheme);
 }
 
 test "external link validation accepts only bounded credential-free web and mail targets" {
@@ -8877,6 +9948,146 @@ const DialogTestDispatch = struct {
     }
 };
 
+test "a model or an effort chosen while the history is being written is answered once it counts, or when the connection ends" {
+    const fixture = @import("lifecycle_fixture");
+    const Lane = struct {
+        released: std.Io.Event = .unset,
+        main_thread: std.Thread.Id,
+
+        fn commit(_: ?*anyopaque, _: *fixture.product_task.history.Candidate) fixture.product_task.history.Commit {
+            return .committed;
+        }
+        /// What the approval lane writes does not come back before `released`.
+        fn confirm(context: ?*anyopaque, _: *fixture.product_task.history.Candidate) fixture.product_task.history.Commit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.Thread.getCurrentId() != self.main_thread) self.released.waitUncancelable(std.testing.io);
+            return .committed;
+        }
+    };
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+    };
+    // The Renderer's end of one command.
+    const Asked = struct {
+        bytes: [1024]u8 = undefined,
+        len: usize = 0,
+        answers: usize = 0,
+
+        fn receive(raw: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (bytes.len > self.bytes.len) return error.NoSpaceLeft;
+            @memcpy(self.bytes[0..bytes.len], bytes);
+            self.len = bytes.len;
+            self.answers += 1;
+        }
+        fn ask(self: *@This(), native: native_sdk.bridge.Dispatcher, command: []const u8, payload: []const u8) !void {
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+            const handler = native.async_registry.find(command).?;
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "choose", .command = command, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+        }
+        fn expect(self: *const @This(), expected: []const u8) !void {
+            try std.testing.expectEqual(@as(usize, 1), self.answers);
+            errdefer std.debug.print("answered: {s}\n", .{self.bytes[0..self.len]});
+            try std.testing.expect(std.mem.indexOf(u8, self.bytes[0..self.len], expected) != null);
+        }
+    };
+    for ([_]bool{ false, true }) |connection_ends| {
+        errdefer std.debug.print("the connection ends: {}\n", .{connection_ends});
+        fixture.fake_core.reset();
+        const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            fixture.shutdownTestComposition(runtime) catch unreachable;
+            fixture.deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+        defer control.deinit();
+        var lane: Lane = .{ .main_thread = std.Thread.getCurrentId() };
+        defer lane.released.set(std.testing.io);
+        try fixture.installProductControlExecution(&control);
+        try product_control.TestSupport.replaceMetaskCatalog(&control, &.{
+            .{ .id = "fixture-model", .display_name = "Fixture model" },
+            .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
+        }, "fixture-model");
+        const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+            .context = null,
+            .wake_fn = Host.wake,
+            .emit_fn = Host.emit,
+            .start_timer_fn = Host.timer,
+            .cancel_timer_fn = Host.cancel,
+            .random_fn = Host.random,
+            .now_fn = Host.now,
+            .on_main_thread_fn = Host.main,
+            .canonicalize_directory_fn = undefined,
+            .window_chrome_connect_fn = undefined,
+            .window_chrome_refresh_fn = undefined,
+            .window_chrome_control_fn = undefined,
+        }, .{}, 3);
+        defer dispatcher.deinit();
+        const native = dispatcher.register(@import("policy.zig").product(.release));
+        var output: [4096]u8 = undefined;
+        _ = native.dispatch("{\"id\":\"connect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", .{ .origin = "zero://app", .window_id = 3 }, &output);
+
+        var wait = fixture.beginControlWait(&control);
+        while (control.task_runtime.approvalHistoryWorkerActive()) : (try wait.next()) control.syncLifecycle();
+        control.task_persistence = .{ .context = &lane, .enabled = true, .commit_fn = Lane.commit, .confirmed_commit_fn = Lane.confirm };
+        control.history_writer.health = .ready;
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+
+        const provider = control.modelsView().providers[0];
+        var payload_storage: [512]u8 = undefined;
+        var first: Asked = .{};
+        const payload = try std.fmt.bufPrint(&payload_storage, "{{\"taskId\":\"{d}\",\"expectedSelectionRevision\":\"1\",\"targetModelRef\":{{\"sourceId\":\"metask\",\"modelId\":\"fixture-model-2\"}},\"expectedSourceGeneration\":\"{d}\",\"expectedCatalogGeneration\":\"{d}\"}}", .{ task_id, provider.source_generation, provider.catalog_generation });
+        try first.ask(native, commands.select_task_model, payload);
+        dispatcher.deliverModelChoices();
+        try std.testing.expectEqual(@as(usize, 0), first.answers);
+        if (connection_ends) {
+            dispatcher.breakConnection();
+            try first.expect("\"accepted\":false");
+            try first.expect("\"reason\":\"shutting_down\"");
+            try std.testing.expectEqual(@as(usize, 0), dispatcher.model_choices.items.len);
+        }
+        lane.released.set(std.testing.io);
+        wait = fixture.beginControlWait(&control);
+        while (std.mem.eql(u8, control.testTask(task_id).?.durable.model_intent.?.model_id, "fixture-model")) : (try wait.next()) control.syncLifecycle();
+        dispatcher.deliverModelChoices();
+        if (connection_ends) {
+            // The choice went on. Nobody is told a second time.
+            try std.testing.expectEqual(@as(usize, 1), first.answers);
+            try std.testing.expect(control.takeModelChoiceAnswer() == null);
+            continue;
+        }
+        try first.expect("\"accepted\":true");
+        try first.expect("\"selectionRevision\":\"2\"");
+        // The effort goes the same way. The model just left has none to set.
+        var effort: Asked = .{};
+        try effort.ask(native, commands.set_task_reasoning_effort, try std.fmt.bufPrint(&payload_storage, "{{\"taskId\":\"{d}\",\"modelRef\":{{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"}},\"reasoningEffort\":\"high\"}}", .{task_id}));
+        wait = fixture.beginControlWait(&control);
+        while (effort.answers == 0) : (try wait.next()) {
+            control.syncLifecycle();
+            dispatcher.deliverModelChoices();
+        }
+        try effort.expect("\"accepted\":false");
+        try effort.expect("\"reason\":\"model_changed\"");
+        try std.testing.expectEqual(@as(usize, 0), dispatcher.model_choices.items.len);
+    }
+}
+
 test "global instructions cross the Bridge only as the editor's own load and revision-bound save" {
     const fixture = @import("lifecycle_fixture");
     const Harness = struct {
@@ -9044,10 +10255,8 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
     const default_root = default_storage[0..default_len];
     const custom_root = custom_storage[0..custom_len];
-    var store: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{
-        .io = std.testing.io,
-        .dir = tmp.dir,
-    };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
 
     fixture.fake_core.reset();
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
@@ -9173,8 +10382,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     const fixture = @import("lifecycle_fixture");
     const Harness = struct {
         workspace_path: []const u8,
-        update_calls: usize = 0,
-        update_cancels: usize = 0,
         inbox_calls: usize = 0,
         inbox_cancels: usize = 0,
         inbox_retries: usize = 0,
@@ -9201,11 +10408,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
         completion: ?*const Dialog.Completion = null,
         token: u64 = 0,
 
-        fn checkUpdates(context: *anyopaque) update.CommandOutcome {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.update_calls += 1;
-            return .accepted;
-        }
         fn retryInbox(context: *anyopaque, binding: u64) inbox.CommandOutcome {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
@@ -9259,7 +10461,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
-        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
+        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) anyerror!u64 {
             return offset + text.len;
         }
         fn describeFeedback(_: *anyopaque) FeedbackDescription {
@@ -9279,17 +10481,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
             if (read.binding != 4) return false;
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
-        }
-        fn downloadUpdate(context: *anyopaque, version: []const u8) update.CommandOutcome {
-            std.testing.expectEqualStrings("0.2.8", version) catch return .rejected;
-            return checkUpdates(context);
-        }
-        fn updateWebsite(context: *anyopaque) bool {
-            return checkUpdates(context) == .accepted;
-        }
-        fn cancelUpdate(context: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.update_cancels += 1;
         }
         fn wake(context: ?*anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
@@ -9410,6 +10601,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
                 .retry_refresh,
                 .refresh_summary,
                 .open_recharge,
+                .open_account_page,
+                .open_membership,
                 .logout,
                 => {},
             }
@@ -9434,11 +10627,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             return self.models_result;
         }
 
-        fn resetModels(
-            context: *anyopaque,
-            _: u64,
-        ) models_contract.CommandResult {
-            return refreshModels(context);
+        fn readModelLoad(_: *anyopaque, _: models_contract.MenuSink(.load)) void {
+            unreachable;
+        }
+        fn readModelRatios(_: *anyopaque, _: models_contract.MenuSink(.ratio)) void {
+            unreachable;
         }
     };
 
@@ -9499,9 +10692,9 @@ test "Dispatcher validates authority before domain calls and preserves committed
     dispatcher.setModelsHost(.{
         .context = &harness,
         .refresh_catalog_fn = Harness.refreshModels,
-        .reset_store_fn = Harness.resetModels,
+        .read_load_fn = Harness.readModelLoad,
+        .read_ratios_fn = Harness.readModelRatios,
     });
-    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .cancel_install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .describe_fn = Harness.describeFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
@@ -9722,32 +10915,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
         &response,
     );
     try std.testing.expectEqualSlices(notification_text.Locale, &.{ .@"zh-CN", .@"en-US", .@"en-US" }, harness.reported_locales.items);
-    for ([_][]const u8{
-        "{\"id\":\"update-extra\",\"command\":\"metawork.updates.check\",\"payload\":{\"url\":\"https://evil.test\"}}",
-        "{\"id\":\"update-url\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"url\":\"https://evil.test\"}}",
-        "{\"id\":\"update-invalid\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"latest\"}}",
-        "{\"id\":\"update-website-extra\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{\"url\":\"https://evil.test\"}}",
-        "{\"id\":\"update-install-path\",\"command\":\"metawork.updates.prepareInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"path\":\"C:\\\\evil.exe\"}}",
-        "{\"id\":\"update-restart-invalid\",\"command\":\"metawork.updates.restartToInstall\",\"payload\":{\"expectedVersion\":\"latest\"}}",
-    }) |request| {
-        const denied = native_dispatcher.dispatch(request, source, &response);
-        try std.testing.expect(std.mem.indexOf(u8, denied, "\"handler_failed\"") != null);
-    }
-    const wrong_update = native_dispatcher.dispatch("{\"id\":\"update-wrong-window\",\"command\":\"metawork.updates.check\",\"payload\":{}}", .{ .origin = "zero://app", .window_id = 99 }, &response);
-    try std.testing.expect(std.mem.indexOf(u8, wrong_update, "\"handler_failed\"") != null);
-    try std.testing.expectEqual(@as(usize, 0), harness.update_calls);
-    for ([_][]const u8{
-        "{\"id\":\"update-check\",\"command\":\"metawork.updates.check\",\"payload\":{}}",
-        "{\"id\":\"update-download\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
-        "{\"id\":\"update-install\",\"command\":\"metawork.updates.prepareInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
-        "{\"id\":\"update-restart\",\"command\":\"metawork.updates.restartToInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
-    }) |request| {
-        const accepted = native_dispatcher.dispatch(request, source, &response);
-        try std.testing.expect(std.mem.indexOf(u8, accepted, "\"outcome\":\"accepted\"") != null);
-    }
-    const website = native_dispatcher.dispatch("{\"id\":\"update-website\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{}}", source, &response);
-    try std.testing.expect(std.mem.indexOf(u8, website, "\"outcome\":\"opened\"") != null);
-    try std.testing.expectEqual(@as(usize, 5), harness.update_calls);
 
     // Inbox commands carry identities only: a binding, a request, a member
     // or a task. Anything else in the payload is refused before the Host.
@@ -9898,6 +11065,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             view: SettingsView = .{ .display_language = null, .automatic_error_reports = true, .model_setup_introduced = false, .available = true },
             accept: bool = true,
             imported: ?SettingsChange = null,
+            shares: ?bool = null,
 
             fn describe(context: *anyopaque) SettingsView {
                 const self: *@This() = @ptrCast(@alignCast(context));
@@ -9909,6 +11077,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
                 if (change.display_language) |value| self.view.display_language = value;
                 if (change.automatic_error_reports) |value| self.view.automatic_error_reports = value;
                 if (change.model_setup_introduced) |value| self.view.model_setup_introduced = value;
+                if (change.share_new_tasks) |value| self.shares = value;
                 return true;
             }
             fn importLegacy(context: *anyopaque, change: SettingsChange) bool {
@@ -9932,13 +11101,46 @@ test "Dispatcher validates authority before domain calls and preserves committed
             "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":\"false\"}}",
             "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"theme\":\"dark\"}}",
             "{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{\"shareNewTasks\":false}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"shareNewTasks\":false,\"modelSetupIntroduced\":true}}",
         }) |request| try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"accepted\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{\"automaticErrorReports\":false,\"modelSetupIntroduced\":true}}", source, &response), "\"accepted\":true") != null);
         try std.testing.expectEqual(false, settings_harness.imported.?.automatic_error_reports.?);
         try std.testing.expectEqual(true, settings_harness.imported.?.model_setup_introduced.?);
         try std.testing.expect(settings_harness.imported.?.display_language == null);
+        try std.testing.expect(settings_harness.shares == null);
+        for ([_]bool{ false, true }) |shares| {
+            const request = if (shares) "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"shareNewTasks\":true}}" else "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"shareNewTasks\":false}}";
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"accepted\":true") != null);
+            try std.testing.expectEqual(shares, settings_harness.shares.?);
+        }
         settings_harness.accept = false;
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        const ConfigRecoveryHarness = struct {
+            pending: std.EnumSet(config_file.Config) = .initMany(&.{ .scheduled_tasks, .settings }),
+
+            fn describe(context: *anyopaque) std.EnumSet(config_file.Config) {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                return self.pending;
+            }
+            fn acknowledge(context: *anyopaque, seen: std.EnumSet(config_file.Config)) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.pending = self.pending.differenceWith(seen);
+            }
+        };
+        var config_recovery_harness: ConfigRecoveryHarness = .{};
+        dispatcher.setConfigRecoveryHost(.{ .context = &config_recovery_harness, .pending_fn = ConfigRecoveryHarness.describe, .acknowledge_fn = ConfigRecoveryHarness.acknowledge });
+        defer dispatcher.setConfigRecoveryHost(null);
+        for ([_][2][]const u8{
+            .{ "describe\",\"payload\":{}}", "{\"configs\":[\"scheduled_tasks\",\"settings\"]}" },
+            .{ "acknowledge\",\"payload\":{\"configs\":[\"settings\"]}}", "{\"configs\":[\"scheduled_tasks\"]}" },
+            .{ "acknowledge\",\"payload\":{\"configs\":[\"scheduled_tasks\"]}}", "{\"configs\":[]}" },
+        }) |case| {
+            var request: [256]u8 = undefined;
+            const text = try std.fmt.bufPrint(&request, "{{\"id\":\"recovery\",\"command\":\"metawork.configRecovery.{s}", .{case[0]});
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(text, source, &response), case[1]) != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"recovery\",\"command\":\"metawork.configRecovery.acknowledge\",\"payload\":{\"configs\":[\"history\"]}}", source, &response), "configs") == null);
         // Transition T4: without a host there is nothing to import; with one,
         // each action reaches it and its answer comes back as recorded.
         const describe_legacy = "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"describe\"}}";
@@ -10034,11 +11236,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
         }
         try std.testing.expectEqual(@as(usize, 3), drafts_harness.reads);
         for ([_]struct { []const u8, bool }{
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"quotes\":[],\"attachmentsReloadRequired\":false}}}", true },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":null}", true },
             // A New task value in a Task slot, an unknown key, a missing flag.
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"quotes\":[],\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\"}}}", false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
         }) |case| {
@@ -10074,14 +11276,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
         }
     }
-    const cancels = harness.update_cancels;
     const inbox_breaks = harness.inbox_cancels;
     dispatcher.breakConnection();
-    try std.testing.expectEqual(cancels + 1, harness.update_cancels);
     try std.testing.expectEqual(inbox_breaks + 1, harness.inbox_cancels);
-    const disconnected_update = native_dispatcher.dispatch("{\"id\":\"update-after-disconnect\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{}}", source, &response);
-    try std.testing.expect(std.mem.indexOf(u8, disconnected_update, "\"handler_failed\"") != null);
-    try std.testing.expectEqual(@as(usize, 5), harness.update_calls);
+    const disconnected_link = native_dispatcher.dispatch("{\"id\":\"link-after-disconnect\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com/\"}}", source, &response);
+    try std.testing.expect(std.mem.indexOf(u8, disconnected_link, "\"handler_failed\"") != null);
     _ = native_dispatcher.dispatch("{\"id\":\"update-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
     for ([_][]const u8{
         "{\"id\":\"open-https\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com/a?q=1#result\"}}",
@@ -10103,14 +11302,110 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }
     try std.testing.expectEqual(@as(usize, 3), harness.external_link_calls);
     harness.external_link_error = error.SystemHandlerUnavailable;
+    var link_records: log.testing.Records = .{};
+    const previous_sink = dispatcher.log_sink;
+    dispatcher.log_sink = link_records.sink();
     const unavailable_link = native_dispatcher.dispatch(
         "{\"id\":\"unavailable-link\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com\"}}",
         source,
         &response,
     );
+    dispatcher.log_sink = previous_sink;
     try std.testing.expect(std.mem.indexOf(u8, unavailable_link, "\"outcome\":\"unavailable\"") != null);
     try std.testing.expectEqual(@as(usize, 4), harness.external_link_calls);
+    // The answer is `unavailable`; the one record says why, never the address.
+    try std.testing.expectEqual(@as(usize, 1), link_records.count);
+    try link_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.open_external_link, .@"error" = "SystemHandlerUnavailable" });
     harness.external_link_error = null;
+    {
+        const WebPages = struct {
+            opened: usize = 0,
+            placed: usize = 0,
+            hidden: usize = 0,
+            acted: ?web_page.Action = null,
+            closed: usize = 0,
+            resets: usize = 0,
+            failure: ?anyerror = null,
+
+            fn from(context: *anyopaque) *@This() {
+                return @ptrCast(@alignCast(context));
+            }
+            fn open(context: *anyopaque, page: u64, url: []const u8, bounds: web_page.Bounds) anyerror!web_page.Outcome {
+                const self = from(context);
+                try std.testing.expectEqual(@as(u64, 7), page);
+                try std.testing.expect(validWebAddress(url));
+                try std.testing.expectEqual(@as(f64, 1.5), bounds.scale);
+                self.opened += 1;
+                return self.failure orelse .accepted;
+            }
+            fn place(context: *anyopaque, _: u64, bounds: ?web_page.Bounds) anyerror!web_page.Outcome {
+                if (bounds == null) from(context).hidden += 1 else from(context).placed += 1;
+                return .missing;
+            }
+            fn act(context: *anyopaque, _: u64, action: web_page.Action) anyerror!web_page.Outcome {
+                from(context).acted = action;
+                return .accepted;
+            }
+            fn close(context: *anyopaque, _: u64) void {
+                from(context).closed += 1;
+            }
+            fn reset(context: *anyopaque) void {
+                from(context).resets += 1;
+            }
+        };
+        var pages: WebPages = .{};
+        dispatcher.setWebPageHost(.{ .context = &pages, .open_fn = WebPages.open, .place_fn = WebPages.place, .act_fn = WebPages.act, .close_fn = WebPages.close, .reset_fn = WebPages.reset });
+        defer dispatcher.setWebPageHost(null);
+        const connected = dispatcher.productDelivery().connectedGeneration().?;
+        const bounds = "{\"x\":700,\"y\":90.5,\"width\":400,\"height\":600,\"scale\":1.5}";
+        const Case = struct { command: []const u8, rest: []const u8, reply: []const u8, stale: bool = false };
+        for ([_]Case{
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"https://example.com/a?b=1\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"accepted\"" },
+            // The Host judges the address again, whatever the Renderer did.
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"https://user:secret@example.com/\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"rejected\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"mailto:test@example.com\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"rejected\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"file:///C:/a.html\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"rejected\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"0\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"" },
+            // A request names a tab, never a view.
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"main\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"label\":\"main\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"", .stale = true },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"missing\"" },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\",\"bounds\":null", .reply = "\"outcome\":\"missing\"" },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\"", .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\",\"bounds\":{\"x\":-1,\"y\":0,\"width\":1,\"height\":1,\"scale\":1}", .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_act, .rest = "\"pageId\":\"7\",\"action\":\"reload\"", .reply = "\"outcome\":\"accepted\"" },
+            .{ .command = commands.web_page_act, .rest = "\"pageId\":\"7\",\"action\":\"print\"", .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_close, .rest = "\"pageId\":\"7\"", .reply = "\"outcome\":\"accepted\"" },
+        }) |case| {
+            var request_storage: [512]u8 = undefined;
+            const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"web-page\",\"command\":\"{s}\",\"payload\":{{\"generation\":\"{d}\",{s}}}}}", .{ case.command, connected + @intFromBool(case.stale), case.rest });
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), case.reply) != null);
+        }
+        try std.testing.expectEqual(WebPages{ .opened = 1, .placed = 1, .hidden = 1, .acted = .reload, .closed = 1 }, pages);
+
+        pages.failure = error.CreateFailed;
+        var page_records: log.testing.Records = .{};
+        dispatcher.log_sink = page_records.sink();
+        var request_storage: [512]u8 = undefined;
+        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"web-page\",\"command\":\"" ++ commands.web_page_open ++ "\",\"payload\":{{\"generation\":\"{d}\",\"pageId\":\"7\",\"url\":\"https://example.com/private\",\"bounds\":{s}}}}}", .{ connected, bounds });
+        const failed = native_dispatcher.dispatch(request, source, &response);
+        dispatcher.log_sink = previous_sink;
+        try std.testing.expect(std.mem.indexOf(u8, failed, "\"outcome\":\"unavailable\"") != null);
+        try std.testing.expectEqual(@as(usize, 1), page_records.count);
+        try page_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.web_page_open, .@"error" = "CreateFailed" });
+
+        // A document that starts over leaves no page, before it connects.
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-document\",\"command\":\"metawork.host.windowChrome.connect\",\"payload\":{}}", source, &response);
+        try std.testing.expectEqual(@as(usize, 1), pages.resets);
+        pages.resets = 0;
+        // Nor does a connection that is replaced or ends.
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
+        try std.testing.expectEqual(@as(usize, 1), pages.resets);
+        dispatcher.breakConnection();
+        try std.testing.expectEqual(@as(usize, 2), pages.resets);
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
+    }
     var recovery_request_storage: [256]u8 = undefined;
     const task_recovery_request = try std.fmt.bufPrint(
         &recovery_request_storage,
@@ -10239,25 +11534,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     ) != null);
     try std.testing.expectEqual(@as(usize, 2), harness.account_calls);
     try std.testing.expectEqual(@as(usize, 1), harness.models_calls);
-    var reset_request_storage: [256]u8 = undefined;
-    const reset_request = try std.fmt.bufPrint(
-        &reset_request_storage,
-        "{{\"id\":\"reset-models\",\"command\":\"metawork.models.resetStore\",\"payload\":{{\"expectedRevision\":\"{d}\"}}}}",
-        .{control.currentRevision()},
-    );
-    const reset_response = native_dispatcher.dispatch(
-        reset_request,
-        source,
-        &response,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, reset_response, "\"accepted\":true") != null);
-    try std.testing.expectEqual(@as(usize, 2), harness.models_calls);
-    const malformed_reset = native_dispatcher.dispatch(
-        "{\"id\":\"bad-reset\",\"command\":\"metawork.models.resetStore\",\"payload\":{\"expectedRevision\":\"1\",\"extra\":true}}",
-        source,
-        &response,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, malformed_reset, "\"handler_failed\"") != null);
     // A model's effort: an exact payload, and one answer per refusal.
     var effort_request_storage: [256]u8 = undefined;
     for ([_]struct { effort: []const u8, answer: []const u8 }{
@@ -10274,6 +11550,19 @@ test "Dispatcher validates authority before domain calls and preserves committed
         );
         const answer = native_dispatcher.dispatch(effort_request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, answer, case.answer) != null);
+    }
+    // The same for one Task's own: a refusal names the Task and why.
+    for ([_]struct { payload: []const u8, answer: []const u8 }{
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":\"high\"}", .answer = "{\"accepted\":false,\"taskId\":\"99\",\"reason\":\"task_unavailable\"}" },
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":\"none\"}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":null}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"0\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":\"high\"}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"\"},\"reasoningEffort\":\"high\"}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"99\",\"reasoningEffort\":\"high\"}", .answer = "\"handler_failed\"" },
+    }) |case| {
+        var request_storage: [256]u8 = undefined;
+        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"task-effort\",\"command\":\"metawork.tasks.setReasoningEffort\",\"payload\":{s}}}", .{case.payload});
+        try std.testing.expect(std.mem.indexOf(u8, try DialogTestDispatch.run(&harness, native_dispatcher, request, source, &response), case.answer) != null);
     }
     harness.on_main_thread = false;
     _ = native_dispatcher.dispatch(
@@ -10437,7 +11726,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // Models commands are routed through the Models host and never manufacture
     // an Account attempt identity.
     try std.testing.expectEqual(@as(usize, 4), harness.account_calls);
-    try std.testing.expectEqual(@as(usize, 3), harness.models_calls);
+    try std.testing.expectEqual(@as(usize, 2), harness.models_calls);
     try std.testing.expect(std.mem.indexOf(
         u8,
         metask_default,
@@ -10627,6 +11916,41 @@ test "a dropped path stages a whole original without a byte round trip" {
     try capture.wait(&control_runtime, &dispatcher, 4);
     try capture.expect("\"status\":\"ready\"");
     try capture.expect("\"displayName\":\"pasted.bin\"");
+
+    // A dropped file that is gone when it is read is answered like any
+    // refusal. Product, which held the system's error, records it once; the
+    // Bridge records nothing.
+    var records: log.testing.Records = .{};
+    control_runtime.attachments.log_sink = records.sink();
+    dispatcher.log_sink = records.sink();
+    var sources_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sources_len = try sources.dir.realPath(std.testing.io, &sources_buffer);
+    const missing = try std.fs.path.join(fixture_arena.allocator(), &.{ sources_buffer[0..sources_len], "missing.txt" });
+    const missing_begin = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), .{
+        .generation = "1",
+        .batchId = "3",
+        .source = .{ .kind = "native_paths", .paths = [_][]const u8{missing} },
+    }, .{});
+    try capture.invoke(native, source, commands.begin_attachment_add, missing_begin);
+    try capture.wait(&control_runtime, &dispatcher, 5);
+    try capture.expect("\"status\":\"rejected\",\"reason\":\"read_failed\"");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"attachment.operation_failed", .@"error", .{
+        .operation = "add",
+        .stage = "probe",
+        .reason = "read_failed",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .path = .{
+            .bytes = missing.len,
+            .non_ascii = for (missing) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, missing, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
 }
 
 test "unified add async jobs join cancellation and freeze their protocol producer" {
@@ -10846,7 +12170,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         if (std.mem.eql(u8, entry.display_name, "file9.txt")) {
             // A directory at the original path deterministically denies deletion.
             debt_path = try std.fmt.bufPrint(&debt_path_buffer, "0/{s}.txt", .{entry.file.name});
-            try store.deleteChecked(entry.file);
+            try store.deleteChecked(entry.file, null);
             try store.root.createDir(std.testing.io, debt_path.?, .default_dir);
         }
         if (std.mem.eql(u8, entry.display_name, "file10.txt")) untouched_id = entry.id;
@@ -11003,7 +12327,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             }
             var blocker_buffer: [80]u8 = undefined;
             const blocker = try std.fmt.bufPrint(&blocker_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-            try store.deleteChecked(file);
+            try store.deleteChecked(file, null);
             try store.root.createDir(std.testing.io, blocker, .default_dir);
             // Fault injection deliberately breaks the one-debt-per-record
             // invariant. Keep every injected entry live so pruning cannot hide
@@ -11063,6 +12387,92 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try std.testing.expect(dispatcher.receive_active == null);
 }
 
+test "a handoff asked for again after a restart is answered with its Task, of whose MCP servers nothing is known" {
+    const fixture = @import("lifecycle_fixture");
+    const a = std.testing.allocator;
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn instance(_: ?*anyopaque) ?[32]u8 {
+            return @splat('c');
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"q\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, .{ .origin = "zero://app", .window_id = 3 }, output);
+        }
+    };
+    fixture.fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var file_store = try fixture.product_task.history.FileStore.init(std.testing.io, root);
+    defer file_store.deinit();
+    // The reply to the first request was lost, and so was the application.
+    for ([_][]const u8{
+        "\"mcpAuthority\":{\"kind\":\"unavailable\",\"selection\":null},\"reason\":null}",
+        "\"mcpAuthority\":null,\"reason\":null,\"existing\":true}",
+    }) |known| {
+        const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            fixture.shutdownTestComposition(runtime) catch unreachable;
+            fixture.deinitTestComposition(runtime);
+        }
+        const persisted = try file_store.loadAlloc(a);
+        defer if (persisted) |bytes| a.free(bytes);
+        var history: fixture.TypedHistory = .{ .file_store = &file_store, .fixture_restore = persisted };
+        defer history.deinit();
+        var configuration = fixture.productControlConfiguration();
+        configuration.task_persistence = history.capability();
+        configuration.task_persistence.instance_fn = Host.instance;
+        var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1 }, configuration);
+        defer control.deinit();
+        try fixture.installProductControlExecution(&control);
+        const workspace = try control.openWorkspace(fixture.productControlTaskInput());
+        control.inbox.start(true);
+        _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
+        _ = try control.inbox.confirmMember(control.inbox.binding, try .init("member"));
+        try std.testing.expect(control.inbox.recordDetail(control.inbox.binding, try .init("101"), try .init("104")));
+        const model = try product_control.TestSupport.fixtureModelSelection(&control);
+        const payload = try std.fmt.allocPrint(
+            a,
+            "{{\"handoff\":{{\"source\":{{\"binding\":\"{d}\",\"account\":\"{s}\",\"referenced\":\"101\",\"canonical\":\"104\"}},\"operationId\":\"create-1\",\"storeId\":\"{s}\"}},\"projectId\":null,\"workspace\":{{\"kind\":\"manual\",\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\"}},\"modelSelection\":{{\"targetModelRef\":{{\"sourceId\":\"{s}\",\"modelId\":\"{s}\"}},\"expectedSourceGeneration\":\"{d}\",\"expectedCatalogGeneration\":\"{d}\"}},\"expectedSkillCatalogRevision\":null,\"expectedSkillSelectionRevision\":null,\"approvalMode\":\"manual\"}}",
+            .{ control.inbox.binding, &control.inbox.account_scope.?, &(try control.handoffInstance()), workspace, try control.workspaceEpoch(workspace), model.target.source_id, model.target.model_id, model.expected_source_generation, model.expected_catalog_generation },
+        );
+        defer a.free(payload);
+        var dispatcher = try Dispatcher.init(a, &control, undefined, undefined, .{
+            .context = null,
+            .wake_fn = Host.wake,
+            .emit_fn = Host.emit,
+            .start_timer_fn = Host.timer,
+            .cancel_timer_fn = Host.cancel,
+            .now_fn = Host.now,
+            .on_main_thread_fn = Host.main,
+            .canonicalize_directory_fn = undefined,
+            .window_chrome_connect_fn = undefined,
+            .window_chrome_refresh_fn = undefined,
+            .window_chrome_control_fn = undefined,
+        }, .{}, 3);
+        defer dispatcher.deinit();
+        const native = dispatcher.register(@import("policy.zig").product(.release));
+        var output: [4096]u8 = undefined;
+        _ = Host.dispatch(native, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+        const reply = Host.dispatch(native, &output, commands.create_task, payload);
+        errdefer std.debug.print("answered: {s}\n", .{reply});
+        try std.testing.expect(std.mem.indexOf(u8, reply, "\"accepted\":true,\"taskId\":\"1\"") != null);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, reply, "}"), std.mem.trimEnd(u8, known, "}")));
+    }
+}
+
 test "active input dispatch accepts FIFO without waiting for responses and scopes identity" {
     const fixture = @import("lifecycle_fixture");
     const Host = struct {
@@ -11100,7 +12510,7 @@ test "active input dispatch accepts FIFO without waiting for responses and scope
     var input = fixture.productControlTaskInput();
     input.approval_mode = .manual;
     const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
-    _ = try control.runTask(task_id, .{ .text = "initial" });
+    _ = try fixture.runPreparedTask(&control, task_id, .{ .text = "initial" });
     try fixture.waitProductControlSnapshot(&control, "\"currentRunPhase\":\"waiting_ui\"");
     var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
         .context = null,
@@ -11150,8 +12560,9 @@ test "active input dispatch accepts FIFO without waiting for responses and scope
     // lost response or B's response before delivering C. Response observation
     // does not gate or reorder the main-thread acceptance transactions.
     var response_b: [4096]u8 = undefined;
-    const b = Host.dispatch(native, source, &response_b, commands.send_input, "{\"operationId\":\"input-2\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"B\"}}");
-    const c = Host.dispatch(native, source, &output, commands.send_input, "{\"operationId\":\"input-3\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"C\"}}");
+    // Each is sent and inserted at once (Ctrl+Enter), as A was.
+    const b = Host.dispatch(native, source, &response_b, commands.send_input, "{\"operationId\":\"input-2\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"B\"},\"delivery\":\"current_run\"}");
+    const c = Host.dispatch(native, source, &output, commands.send_input, "{\"operationId\":\"input-3\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"C\"},\"delivery\":\"current_run\"}");
     try std.testing.expect(std.mem.indexOf(u8, c, "\"outcome\":\"accepted\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, b, "\"outcome\":\"accepted\"") != null);
     const run = task.durable.runs[0].?;
@@ -11192,6 +12603,61 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidBridgePayload, handlers.parseScheduledTaskRecurrence(parsed.value));
     }
+}
+
+test "Bridge diagnostics record why a feedback part was not staged, but not a session too large" {
+    const stage = @field(commands.Name, commands.feedback_stage);
+    for ([_]anyerror{ error.InvalidFeedbackKey, error.FeedbackOffsetMismatch, error.OutOfMemory }) |err|
+        try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(stage, err));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(stage, error.FeedbackTooLarge));
+}
+
+test "Bridge diagnostics record a run now the schedule's clock could not start" {
+    const run_now = @field(commands.Name, commands.run_scheduled_task_now);
+    try std.testing.expectEqual(@as(?log.Origin, .environment), commandFailureOrigin(run_now, error.ScheduleTimerUnavailable));
+}
+
+test "Bridge diagnostics leave a Task deletion that failed to Product's record" {
+    const delete = @field(commands.Name, commands.delete_task);
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceFailed));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceOutcomeUnknown));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(delete, error.OutOfMemory));
+}
+
+test "Bridge diagnostics skip a command's normal outcomes and what its owner already recorded" {
+    const skipped = .{
+        .{ commands.stop, error.TaskClosing },
+        .{ commands.cancel, error.NoSuchRun },
+        .{ commands.respond_ui, error.StaleUiResponse },
+        .{ commands.cancel_compact, error.NoSuchCompact },
+        .{ commands.run, error.RestoreBusy },
+        .{ commands.restore_task, error.TaskPersistenceOutcomeUnknown },
+        .{ commands.cancel_attachment_add, error.AttachmentCancelBusy },
+        .{ commands.release_attachment, error.CleanupFailed },
+        .{ commands.reset_automatic_workspace_root, error.AutomaticWorkspaceRootGenerationMismatch },
+        .{ commands.window_chrome_refresh, error.StaleWindowChromeDocument },
+        .{ commands.read_run_process, error.InvalidViewRequest },
+        .{ commands.snapshot, error.InvalidViewRequest },
+        .{ commands.snapshot, error.StaleSnapshot },
+        .{ commands.identity_legacy_credentials, error.NoConnection },
+        .{ commands.settings_describe, error.NoConnection },
+        .{ commands.config_recovery_describe, error.NoConnection },
+        .{ commands.read_global_instructions, error.NoConnection },
+    };
+    inline for (skipped) |case| try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(@field(commands.Name, case[0]), case[1]));
+    try std.testing.expectEqual(@as(?log.Origin, .user), commandFailureOrigin(@field(commands.Name, commands.create_scheduled_task), error.InvalidSchedule));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.respond_ui), error.UiRequestIdentityCollision));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.run), error.OutOfMemory));
+    // The same errors elsewhere, and other errors of the same commands, are
+    // still failures.
+    const recorded = .{
+        .{ commands.snapshot, error.OutOfMemory },
+        .{ commands.snapshot, error.NoConnection },
+        .{ commands.snapshot_chunk, error.StaleSnapshot },
+        .{ commands.settings_describe, error.OutOfMemory },
+        .{ commands.settings_update, error.NoConnection },
+    };
+    inline for (recorded) |case| try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, case[0]), case[1]));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
@@ -11280,7 +12746,7 @@ test "Scheduled Task Bridge admits calendars and preserves epoch protection" {
         commands.delete_scheduled_task,
     }) |command| {
         const fields = if (std.mem.eql(u8, command, commands.update_scheduled_task))
-            ",\"title\":\"Overwrite\",\"modelSelection\":null,\"approvalMode\":\"manual\",\"input\":{\"kind\":\"text\",\"text\":\"Inspect\"},\"recurrence\":{\"kind\":\"interval\",\"startAtUnixSeconds\":\"2000\",\"everySeconds\":\"3600\"}"
+            ",\"title\":\"Overwrite\",\"modelSelection\":null,\"reasoningEffort\":null,\"approvalMode\":\"manual\",\"input\":{\"kind\":\"text\",\"text\":\"Inspect\"},\"recurrence\":{\"kind\":\"interval\",\"startAtUnixSeconds\":\"2000\",\"everySeconds\":\"3600\"}"
         else if (std.mem.eql(u8, command, commands.set_scheduled_task_enabled))
             ",\"enabled\":false"
         else
@@ -11540,6 +13006,24 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
     // `check` compares with a delivery, so any other identity is not a request
     // at all; the refused id is not spent either.
     const checked = effect.prepares;
+    // What the Task's Runs changed is listed for the window that shows it,
+    // from the start or after a record it names.
+    const changes = native.registry.find(commands.file_changes).?;
+    for ([_][]const u8{ "null", "{\"runId\":\"7\",\"order\":\"1\"}" }) |after| {
+        var payload_buffer: [128]u8 = undefined;
+        const payload = try std.fmt.bufPrint(&payload_buffer, "{{\"taskId\":\"3\",\"after\":{s}}}", .{after});
+        const list = try changes.invoke_fn(changes.context, .{ .request = .{ .id = "changes", .command = commands.file_changes, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, &output);
+        try std.testing.expectEqualStrings("{\"runs\":[],\"next\":null}", list);
+    }
+    for ([_][]const u8{
+        "{\"taskId\":\"3\"}",
+        "{\"taskId\":\"0\",\"after\":null}",
+        "{\"taskId\":\"3\",\"after\":{\"runId\":\"0\",\"order\":\"1\"}}",
+        "{\"taskId\":\"3\",\"after\":{\"runId\":\"7\"}}",
+        "{\"taskId\":\"3\",\"after\":null,\"path\":\"src\"}",
+    }) |payload| {
+        if (changes.invoke_fn(changes.context, .{ .request = .{ .id = "changes", .command = commands.file_changes, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, &output)) |_| return error.TestUnexpectedResult else |_| {}
+    }
     try capture.invoke(native, "{\"generation\":\"1\",\"operationId\":\"5\",\"target\":{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"results/年度报告.docx\"},\"action\":\"check\"}", 3);
     try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"error\"") != null);
     try std.testing.expectEqual(checked, effect.prepares);
@@ -11566,6 +13050,75 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
         try std.testing.expectEqualStrings("path_copied", fields.get("state").?.string);
         try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "metawork-test") == null);
         try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "报告") == null);
+    }
+    // A file shown in a web page is one more operation, whose request names
+    // the page. The page's next request, or its close, ends it.
+    {
+        const Pages = struct {
+            opened: usize = 0,
+            closed: usize = 0,
+
+            fn open(context: *anyopaque, _: u64, _: []const u8, _: web_page.Bounds) anyerror!web_page.Outcome {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.opened += 1;
+                return .accepted;
+            }
+            fn close(context: *anyopaque, _: u64) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.closed += 1;
+            }
+            fn reset(_: *anyopaque) void {}
+        };
+        var pages: Pages = .{};
+        boundary.setWebPageHost(.{ .context = &pages, .open_fn = Pages.open, .place_fn = undefined, .act_fn = undefined, .close_fn = Pages.close, .reset_fn = Pages.reset });
+        defer boundary.setWebPageHost(null);
+        const show = native.async_registry.find(commands.web_page_open_file).?;
+        const panel: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+        const target = "{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"results/年度报告.docx\"}";
+        const bounds = "{\"x\":700,\"y\":90,\"width\":400,\"height\":600,\"scale\":1.5}";
+        const End = enum { shown, closed, another_address };
+        for ([_]End{ .shown, .closed, .another_address }, 10..) |end, operation| {
+            const before = capture.count;
+            const shown = effect.pages;
+            effect.entered.store(false, .release);
+            effect.blocked.store(end != .shown, .release);
+            var request_buffer: [512]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&request_buffer, "{{\"generation\":\"1\",\"operationId\":\"{d}\",\"pageId\":\"7\",\"target\":{s},\"bounds\":{s}}}", .{ operation, target, bounds });
+            try show.invoke_fn(show.context, .{ .request = .{ .id = "show", .command = commands.web_page_open_file, .payload = payload }, .source = panel }, .{ .context = &capture, .source = panel, .respond_fn = Capture.receive });
+            if (end != .shown) {
+                try effect.waitEntered();
+                const command, const rest = if (end == .closed) .{ commands.web_page_close, "" } else .{ commands.web_page_open, ",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds };
+                const next = native.registry.find(command).?;
+                // Another page's requests leave it alone.
+                for ([_][]const u8{ "8", "7" }) |page| {
+                    try std.testing.expect(!boundary.fileActionSlot(boundary.next_file_action_completion_id - 1).?.cancelled);
+                    var next_buffer: [256]u8 = undefined;
+                    const next_payload = try std.fmt.bufPrint(&next_buffer, "{{\"generation\":\"1\",\"pageId\":\"{s}\"{s}}}", .{ page, rest });
+                    _ = try next.invoke_fn(next.context, .{ .request = .{ .id = "next", .command = command, .payload = next_payload }, .source = panel }, &output);
+                }
+            }
+            try capture.wait(control, &boundary, before + 1);
+            try std.testing.expectEqual(shown + @intFromBool(end == .shown), effect.pages);
+            try std.testing.expect(std.mem.indexOf(u8, capture.response.?, if (end == .shown) "\"state\":\"opened\"" else "\"state\":\"cancelled\"") != null);
+        }
+        effect.blocked.store(false, .release);
+        try std.testing.expectEqual(@as(u64, 7), effect.kind.page.id);
+        try std.testing.expectEqual(@as(f64, 1.5), effect.kind.page.bounds.scale);
+        try std.testing.expectEqual(Pages{ .opened = 2, .closed = 2 }, pages);
+        // It names a page and a file, and says nothing of how it is served.
+        for ([_][]const u8{
+            "\"pageId\":\"0\",\"target\":" ++ target ++ ",\"bounds\":" ++ bounds,
+            "\"pageId\":\"7\",\"target\":" ++ target,
+            "\"pageId\":\"7\",\"url\":\"http://127.0.0.1:40001/\",\"target\":" ++ target ++ ",\"bounds\":" ++ bounds,
+            "\"pageId\":\"7\",\"ownRoot\":true,\"target\":" ++ target ++ ",\"bounds\":" ++ bounds,
+        }) |rest| {
+            const prepares = effect.prepares;
+            var request_buffer: [512]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&request_buffer, "{{\"generation\":\"1\",\"operationId\":\"20\",{s}}}", .{rest});
+            try show.invoke_fn(show.context, .{ .request = .{ .id = "show", .command = commands.web_page_open_file, .payload = payload }, .source = panel }, .{ .context = &capture, .source = panel, .respond_fn = Capture.receive });
+            try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"error\"") != null);
+            try std.testing.expectEqual(prepares, effect.prepares);
+        }
     }
     // Registration spends the same ids: one it already passed is refused.
     const register = native.async_registry.find(commands.register_output).?;
@@ -11601,9 +13154,10 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
     }
     const fourth = "{\"generation\":\"1\",\"operationId\":\"72\",\"target\":{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"7\",\"outputId\":\"03030303030303030303030303030303\"},\"action\":\"reveal\"}";
     effect.blocked.store(true, .release);
+    const before = capture.count;
     try capture.invoke(native, fourth, 3);
     boundary.breakConnection();
-    try capture.wait(control, &boundary, 45);
+    try capture.wait(control, &boundary, before + 1);
     try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"state\":\"cancelled\"") != null);
     try std.testing.expectEqual(@as(usize, 1), effect.reveals);
     try std.testing.expect(!control.hasFileActions());
@@ -11622,13 +13176,13 @@ test "Product view Session pressure rejection fixture preserves exact reason and
     try std.testing.expectEqualStrings(restore, try encodeTaskRestoreResult(&output, false, 3, null, "session_close_failed", 7));
     try std.testing.expectError(error.InvalidSessionPressureResult, encodeTaskCreateResult(&output, false, null, null, null, "session_close_failed", null, null));
     try std.testing.expectError(error.InvalidSessionPressureResult, encodeTaskRestoreResult(&output, false, 3, null, "session_releasing", 7));
-    try std.testing.expectEqualStrings("session_releasing", taskCreateRejection(error.SessionReleasing).?);
-    try std.testing.expectEqualStrings("session_close_failed", taskRestoreRejection(error.SessionReleaseFailed).?);
-    try std.testing.expectEqualStrings("session_capacity", taskCreateRejection(error.SessionCapacity).?);
-    try std.testing.expectEqualStrings("schedule_persistence_failed", taskCreateRejection(error.ScheduledTaskPersistenceFailed).?);
-    try std.testing.expectEqualStrings("schedule_persistence_unavailable", taskCreateRejection(error.ScheduledTaskPersistenceUnavailable).?);
-    try std.testing.expectEqualStrings("schedule_persistence_outcome_unknown", taskCreateRejection(error.ScheduledTaskPersistenceOutcomeUnknown).?);
-    try std.testing.expect(taskCreateRejection(error.TaskBusy) == null);
+    try std.testing.expectEqualStrings("session_releasing", product_control.taskCreateRejection(error.SessionReleasing).?);
+    try std.testing.expectEqualStrings("session_close_failed", product_control.taskRestoreRejection(error.SessionReleaseFailed).?);
+    try std.testing.expectEqualStrings("session_capacity", product_control.taskCreateRejection(error.SessionCapacity).?);
+    try std.testing.expectEqualStrings("schedule_persistence_failed", product_control.taskCreateRejection(error.ScheduledTaskPersistenceFailed).?);
+    try std.testing.expectEqualStrings("schedule_persistence_unavailable", product_control.taskCreateRejection(error.ScheduledTaskPersistenceUnavailable).?);
+    try std.testing.expectEqualStrings("schedule_persistence_outcome_unknown", product_control.taskCreateRejection(error.ScheduledTaskPersistenceOutcomeUnknown).?);
+    try std.testing.expect(product_control.taskCreateRejection(error.TaskBusy) == null);
 }
 
 test "notification navigation retains only a real Task and uses the shared connection fixture" {
@@ -11712,6 +13266,71 @@ test "Skill import preparation matches Renderer fixture and refuses mixed target
     try std.testing.expectError(error.InvalidBridgePayload, parseSkillImportTarget(.{ .kind = "project", .workspaceId = "1", .expectedWorkspaceEpoch = null, .installId = null }));
 }
 
+test "A failed Save As answers normally on the Bridge and leaves the owner's one record" {
+    const Host = struct {
+        fn wake(_: ?*anyopaque) !void {}
+        fn emit(_: ?*anyopaque, _: native_sdk.platform.WindowId, _: []const u8, _: []const u8) !void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) !void {}
+        fn cancel(_: ?*anyopaque, _: u64) !void {}
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    const Capture = struct {
+        response: ?[]u8 = null,
+        count: usize = 0,
+        fn receive(context: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.response) |old| std.testing.allocator.free(old);
+            self.response = try std.testing.allocator.dupe(u8, bytes);
+            self.count += 1;
+        }
+    };
+    var records: log.testing.Records = .{};
+    var capture: Capture = .{};
+    defer if (capture.response) |bytes| std.testing.allocator.free(bytes);
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    try product_control.TestSupport.filePreviewFixture(control, "/tmp/metawork-test");
+    try product_control.TestSupport.recordDeliveredOutputFixture(control);
+    defer control.deinit();
+    control.log_sink = records.sink();
+    var save_effect: product_control.TestSupport.FileSaveEffect = .{ .main_thread_id = std.Thread.getCurrentId(), .stage_failure = error.NoSpaceLeft };
+    product_control.TestSupport.bindFileSaveEffect(control, &save_effect);
+    var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{ .context = null, .wake_fn = Host.wake, .emit_fn = Host.emit, .start_timer_fn = Host.timer, .cancel_timer_fn = Host.cancel, .now_fn = Host.now, .on_main_thread_fn = Host.main, .canonicalize_directory_fn = undefined, .window_chrome_connect_fn = undefined, .window_chrome_refresh_fn = undefined, .window_chrome_control_fn = undefined }, .{}, 3);
+    defer boundary.deinit();
+    defer {
+        control.shutdownFileActions();
+        control.drainFileActions(boundary.fileActionSink());
+        boundary.settleFileActionsForShutdown();
+    }
+    boundary.log_sink = records.sink();
+    _ = try boundary.delivery.connect(3, boundary.transport());
+    const native = boundary.register(@import("policy.zig").product(.release));
+    const handler = native.async_registry.find(commands.file_action).?;
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    const save = "{\"generation\":\"1\",\"operationId\":\"1\",\"target\":{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"7\",\"outputId\":\"03030303030303030303030303030303\"},\"action\":\"save\"}";
+    try handler.invoke_fn(handler.context, .{ .request = .{ .id = "save-fails", .command = commands.file_action, .payload = save }, .source = source }, .{ .context = &capture, .source = source, .respond_fn = Capture.receive });
+    try save_effect.finish();
+    for (0..5000) |_| {
+        _ = boundary.onTimer(file_action_timer_id);
+        if (capture.count != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    // The command succeeded: its result is the state the user is shown.
+    var response = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer response.deinit();
+    const result = try std.json.Stringify.valueAlloc(std.testing.allocator, response.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("{\"generation\":\"1\",\"operationId\":\"1\",\"state\":\"save_failed\"}", result);
+    // Product, which held the error, recorded it; the Bridge did not.
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "stage", .state = "save_failed", .@"error" = "NoSpaceLeft", .origin = "environment", .path = .{ .bytes = "results/年度报告.docx".len, .non_ascii = true, .spaces = false, .location = "workspace", .over_limit = false } });
+}
+
 test "Skill detail dialog projects the author body and matches the Renderer fixture" {
     const front = "---\nname: review\n---\n";
     var definition = (front ++ "# Review\n\nRead the changes.\n").*;
@@ -11791,7 +13410,7 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     const source_path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(source_path);
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "---\nname: demo\ndescription: Demo\n---\nHello.\n" });
-    var store: skill_management.FileStore = .{ .io = std.testing.io, .dir = home.dir };
+    var store: skill_management.FileStore = .{ .file = config_file.testing.file(.skill_installations, home_path) };
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
     try product_control.TestSupport.skillImportFixture(control, home_path, &store);
@@ -12029,6 +13648,233 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(missing, source, &output), accepted) != null);
 }
 
+test "the Office card's answer decodes the Renderer's exact payload and reaches Product Control" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"office\",\"command\":\"{s}\",\"payload\":{s}}}", .{ commands.office_answer_request, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    var buffer: [512]u8 = undefined;
+    // The payload exactly as services/requests/office.ts sends it (pinned
+    // there by scripts/office-request.test.mjs).
+    const install = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}}", .{task_id});
+    // Before the window connects nothing reaches Control.
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "handler_failed"));
+    _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
+    // Decoded and answered by Control: no request stands, so not accepted.
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "{\"accepted\":false}"));
+    var continuation: [512]u8 = undefined;
+    const proceed = try std.fmt.bufPrint(&continuation, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"I approved the Office component download. Continue the Office task.\"}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, proceed), "{\"accepted\":false}"));
+    for ([_][]const u8{
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"reinstall\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":\"go\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"\"}",
+        "{\"taskId\":\"0\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null,\"operationId\":\"x\"}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
+}
+
+test "a menu read answers its own request once, and a newer one of its kind or a lost connection settles it" {
+    const Host = struct {
+        read: ?models_contract.MenuSink(.load) = null,
+        ratios: ?models_contract.MenuSink(.ratio) = null,
+        reads: usize = 0,
+        response: [4096]u8 = undefined,
+        response_len: usize = 0,
+        responses: usize = 0,
+
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn refresh(_: *anyopaque) models_contract.CommandResult {
+            unreachable;
+        }
+        fn load(context: *anyopaque, read: models_contract.MenuSink(.load)) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.read = read;
+            self.reads += 1;
+        }
+        fn readRatios(context: *anyopaque, read: models_contract.MenuSink(.ratio)) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.ratios = read;
+        }
+        fn receive(context: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(self.response[0..bytes.len], bytes);
+            self.response_len = bytes.len;
+            self.responses += 1;
+        }
+        fn invoke(self: *@This(), native: native_sdk.bridge.Dispatcher, window_id: u64, id: []const u8, generation: u64, rest: []const u8) !void {
+            return self.invokeCommand(commands.models_read_load, native, window_id, id, generation, rest);
+        }
+        fn invokeCommand(self: *@This(), command: []const u8, native: native_sdk.bridge.Dispatcher, window_id: u64, id: []const u8, generation: u64, rest: []const u8) !void {
+            var bytes: [256]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&bytes, "{{\"generation\":\"{d}\"{s}}}", .{ generation, rest });
+            const handler = native.async_registry.find(command).?;
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = window_id };
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = id, .command = command, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+        }
+        fn expect(self: *@This(), responses: usize, id: []const u8, needle: []const u8) !void {
+            try std.testing.expectEqual(responses, self.responses);
+            const bytes = self.response[0..self.response_len];
+            try std.testing.expect(std.mem.indexOf(u8, bytes, id) != null);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, needle) != null);
+        }
+    };
+    var harness: Host = .{};
+    // Neither read touches Product Control.
+    var dispatcher = try Dispatcher.init(std.testing.allocator, undefined, undefined, undefined, .{
+        .context = &harness,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    dispatcher.control = null;
+    defer dispatcher.deinit();
+    dispatcher.setModelsHost(.{ .context = &harness, .refresh_catalog_fn = Host.refresh, .read_load_fn = Host.load, .read_ratios_fn = Host.readRatios });
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    const connect = "{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}";
+    var output: [4096]u8 = undefined;
+    _ = native.dispatch(connect, source, &output);
+    const generation = dispatcher.productDelivery().connectedGeneration().?;
+
+    // Another window, another connection and any other payload reach nobody.
+    for ([_]struct { u64, u64, []const u8 }{
+        .{ 4, generation, ",\"requestId\":\"9\"" },
+        .{ 3, generation + 1, ",\"requestId\":\"9\"" },
+        .{ 3, generation, ",\"requestId\":\"0\"" },
+        .{ 3, generation, "" },
+        .{ 3, generation, ",\"requestId\":\"9\",\"modelId\":\"a\"" },
+    }, 1..) |refused, count| {
+        try harness.invoke(native, refused[0], "bad", refused[1], refused[2]);
+        try harness.expect(count, "bad", "handler_failed");
+    }
+    try std.testing.expectEqual(@as(usize, 0), harness.reads);
+
+    // The answer goes to the read that waits, in the shape the Renderer reads.
+    try harness.invoke(native, 3, "first", generation, ",\"requestId\":\"8\"");
+    try std.testing.expectEqual(@as(usize, 5), harness.responses);
+    try harness.invoke(native, 3, "second", generation, ",\"requestId\":\"9\"");
+    try harness.expect(6, "first", "{\"requestId\":\"8\",\"state\":\"superseded\",\"models\":[]}");
+    harness.read.?.answer(&.{
+        .{ .model_id = "glm-5.3-flash", .level = .normal },
+        .{ .model_id = "glm-5.3", .level = .busy },
+        .{ .model_id = "kimi-k3", .level = .congested },
+        .{ .model_id = "qwen-4", .level = .recovering },
+        .{ .model_id = "a \"quoted\" id", .level = .unavailable },
+    });
+    try harness.expect(7, "second", std.mem.trimEnd(u8, @embedFile("model_load.fixture"), "\r\n"));
+    // Answered once: what comes later has nobody to tell.
+    harness.read.?.answer(&.{});
+    try std.testing.expectEqual(@as(usize, 7), harness.responses);
+
+    // The ratios have a command and an answer of their own: neither read
+    // settles the other, and every number goes out as it came.
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "bad ratio", generation, ",\"requestId\":\"0\"");
+    try harness.expect(8, "bad ratio", "handler_failed");
+    try harness.invoke(native, 3, "load", generation, ",\"requestId\":\"20\"");
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "ratio", generation, ",\"requestId\":\"9\"");
+    try std.testing.expectEqual(@as(usize, 8), harness.responses);
+    harness.ratios.?.answer(&.{
+        .{ .model_id = "kimi-k3.1-pro", .ratio = 1.19 },
+        .{ .model_id = "glm-5.3-flash", .ratio = 0.059 },
+        .{ .model_id = "glm-5.3", .ratio = 1 },
+        .{ .model_id = "a \"quoted\" id", .ratio = 12.5 },
+    });
+    try harness.expect(9, "ratio", std.mem.trimEnd(u8, @embedFile("model_ratios.fixture"), "\r\n"));
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "older ratio", generation, ",\"requestId\":\"10\"");
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "newer ratio", generation, ",\"requestId\":\"11\"");
+    try harness.expect(10, "older ratio", "{\"requestId\":\"10\",\"state\":\"superseded\",\"models\":[]}");
+    harness.ratios.?.answer(null);
+    try harness.expect(11, "newer ratio", "{\"requestId\":\"11\",\"state\":\"unavailable\",\"models\":[]}");
+    harness.read.?.answer(&.{});
+    try harness.expect(12, "load", "{\"requestId\":\"20\",\"state\":\"ready\",\"models\":[]}");
+
+    // Not learned, a connection replaced or lost, and no Host all say so.
+    try harness.invoke(native, 3, "third", generation, ",\"requestId\":\"10\"");
+    harness.read.?.answer(null);
+    try harness.expect(13, "third", "{\"requestId\":\"10\",\"state\":\"unavailable\",\"models\":[]}");
+    try harness.invoke(native, 3, "fourth", generation, ",\"requestId\":\"11\"");
+    _ = native.dispatch(connect, source, &output);
+    try harness.expect(14, "fourth", "\"state\":\"unavailable\"");
+    const next = dispatcher.productDelivery().connectedGeneration().?;
+    try harness.invoke(native, 3, "fifth", next, ",\"requestId\":\"12\"");
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "fifth ratio", next, ",\"requestId\":\"12\"");
+    dispatcher.breakConnection();
+    try harness.expect(16, "fifth ratio", "\"state\":\"unavailable\"");
+    _ = native.dispatch(connect, source, &output);
+    dispatcher.setModelsHost(null);
+    try harness.invoke(native, 3, "sixth", dispatcher.productDelivery().connectedGeneration().?, ",\"requestId\":\"13\"");
+    try harness.expect(17, "sixth", "\"state\":\"unavailable\"");
+    try std.testing.expectEqual(@as(usize, 6), harness.reads);
+}
+
 test "Task and project pin Bridge receipts follow the Product owner" {
     const fixture = @import("lifecycle_fixture");
     const Host = struct {
@@ -12147,4 +13993,166 @@ test "add debt stock exceeds a message and saturation preserves existing associa
     }
     try std.testing.expectError(error.CleanupFailed, dispatcher.rememberAddDebt(.{ .generation = 1, .window_id = 3, .batch_id = 999, .attachment_id = 999 }));
     for (dispatcher.add_debt, 0..) |slot, index| try std.testing.expectEqual(@as(?u64, index + 1), slot.?.attachment_id);
+}
+
+/// Settings' memory switch: `null` is a store that is not open.
+fn writeMemorySwitch(writer: *std.Io.Writer, enabled: ?bool) std.Io.Writer.Error!void {
+    const value = enabled orelse return writer.writeAll("{\"state\":\"unavailable\"}");
+    try writer.print("{{\"state\":\"ready\",\"enabled\":{}}}", .{value});
+}
+
+test "memory replies carry the switch and nothing else" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeMemorySwitch(&writer, null);
+    try std.testing.expectEqualStrings("{\"state\":\"unavailable\"}", writer.buffered());
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeMemorySwitch(&writer, true);
+    try std.testing.expectEqualStrings("{\"state\":\"ready\",\"enabled\":true}", writer.buffered());
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeMemorySwitch(&writer, false);
+    try std.testing.expectEqualStrings("{\"state\":\"ready\",\"enabled\":false}", writer.buffered());
+}
+
+test "deleteInput bridge preserves missing-reference notice only when returnedToDraft is true" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"del\",\"command\":\"{s}\",\"payload\":{s}}}", .{ commands.delete_input, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "note" });
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const workspace = try std.fs.path.join(std.testing.allocator, &.{ home, "workspace" });
+    defer std.testing.allocator.free(workspace);
+    const store_root = try std.fs.path.join(std.testing.allocator, &.{ home, "attachments" });
+    defer std.testing.allocator.free(store_root);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+    defer store.deinit();
+    var config = fixture.productControlConfiguration();
+    config.directories.canonical_user_home = home;
+    config.attachment_store = &store;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 2 }, config);
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+    const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
+
+    const stageAndReturn = struct {
+        fn call(ctrl: *product_control.Runtime, dir: std.Io.Dir, tid: u64, wid: u64, wepoch: u64, req_id: u64, op_id: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "note" });
+            const staged_id = try ctrl.prepareAttachmentAdd();
+            try ctrl.beginAttachmentReference(req_id, staged_id, .{ .file = .{ .workspace = .{
+                .task_id = tid,
+                .workspace_id = wid,
+                .workspace_epoch = wepoch,
+                .path = "note.txt",
+            } } });
+            const Capture = struct {
+                done: bool = false,
+                id: u64 = 0,
+                fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                    const self: *@This() = @ptrCast(@alignCast(context));
+                    self.done = true;
+                    if (result == .ready) self.id = result.ready[0].id;
+                }
+            };
+            var capture: Capture = .{};
+            var stage_wakes = fixture.beginControlWait(ctrl);
+            while (!capture.done) {
+                ctrl.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+                if (!capture.done) try stage_wakes.next();
+            }
+            try std.testing.expect(capture.id != 0);
+            try dir.deleteFile(std.testing.io, "workspace/note.txt");
+            try std.testing.expectEqual(.accepted, (try ctrl.sendInput(op_id, tid, .{ .multimodal = .{ .text = "msg", .attachment_ids = &.{capture.id} } })).outcome);
+            const task = ctrl.testTask(tid).?;
+            var wakes = fixture.beginControlWait(ctrl);
+            while (true) {
+                try ctrl.drainAgentEvents();
+                ctrl.syncLifecycle();
+                var cancelled = false;
+                for (task.input_submissions.items) |sub| {
+                    if (std.mem.eql(u8, sub.submission.operation_id[0..sub.submission.operation_id_len], op_id) and sub.state == .cancelled) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                if (cancelled) break;
+                try wakes.next();
+            }
+        }
+    }.call;
+
+    // 1. returnedToDraft=true deletes the record and keeps the returned notice.
+    try stageAndReturn(&control, tmp.dir, task_id, workspace_id, workspace_epoch, 10, "ref-a");
+    var buf: [256]u8 = undefined;
+    const returned_payload = try std.fmt.bufPrint(&buf, "{{\"taskId\":\"{d}\",\"operationId\":\"ref-a\",\"returnedToDraft\":true}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, returned_payload), "\"deleted\":true"));
+    try std.testing.expectEqual(@as(usize, 0), control.testTask(task_id).?.input_submissions.items.len);
+    const kept = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.returned, kept.state);
+    try std.testing.expectEqualStrings("ref-a", kept.operation_id.?);
+
+    // 2. Omitted returnedToDraft deletes the record and clears the returned notice.
+    try stageAndReturn(&control, tmp.dir, task_id, workspace_id, workspace_epoch, 11, "ref-b");
+    const manual_payload = try std.fmt.bufPrint(&buf, "{{\"taskId\":\"{d}\",\"operationId\":\"ref-b\"}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, manual_payload), "\"deleted\":true"));
+    try std.testing.expectEqual(@as(usize, 0), control.testTask(task_id).?.input_submissions.items.len);
+    try std.testing.expect(control.turnStartProjection(task_id) == null);
+
+    // 3. Invalid returnedToDraft values are rejected.
+    for ([_][]const u8{
+        "{\"taskId\":\"1\",\"operationId\":\"ref-a\",\"returnedToDraft\":\"true\"}",
+        "{\"taskId\":\"1\",\"operationId\":\"ref-a\",\"returnedToDraft\":null}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
 }

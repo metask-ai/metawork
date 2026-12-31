@@ -30,10 +30,19 @@ fn validMarker(value: []const u8) bool {
     return true;
 }
 
+/// What a store operation that did not happen says, by operation: `Locked`
+/// when the store is locked and may not ask to be unlocked now, `Denied`
+/// when it or the person refused this program, `Failed` otherwise.
 pub const StoreError = error{
     ReadFailed,
     WriteFailed,
     DeleteFailed,
+    ReadLocked,
+    WriteLocked,
+    DeleteLocked,
+    ReadDenied,
+    WriteDenied,
+    DeleteDenied,
 };
 
 pub const Backend = struct {

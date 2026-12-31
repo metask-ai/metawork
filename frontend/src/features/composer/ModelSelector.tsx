@@ -1,15 +1,76 @@
-import { useEffect, useState, type CSSProperties, type Ref } from "react";
+import { useLayoutEffect, useState, type CSSProperties, type Ref } from "react";
 import type {
   ModelMetadata,
   ReasoningEffort,
   ReasoningEffortChoice,
+  VipLock,
 } from "../../contracts/contracts.ts";
 import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { vipLockText } from "../../stores/new-task-model-selection.ts";
+import {
+  ModelLoad,
+  ModelMetrics,
+  multiplierText,
+  type ModelPresentation,
+} from "./ModelPresentation.tsx";
 
-const MODEL_PICKER_CATALOG_WIDTH = 320;
+const inputTypes = ["text", "image", "audio", "video", "pdf"] as const;
+const detailWidth = 260;
+const detailGap = 4;
+const edgePadding = 12;
+const pickerStyle = {
+  "--model-picker-detail-width": `${detailWidth}px`,
+  "--model-picker-detail-gap": `${detailGap}px`,
+  "--model-picker-padding": `${edgePadding}px`,
+} as CSSProperties;
+
+type Placement = "left" | "right" | "inline";
+
+function useDetailPlacement(positioner: HTMLDivElement | null) {
+  const [placement, setPlacement] = useState<Placement>("inline");
+  const [anchorHidden, setAnchorHidden] = useState(false);
+  useLayoutEffect(() => {
+    if (!positioner) return;
+    const viewport = window.visualViewport;
+    const measure = () => {
+      // The positioner encloses just the catalog and does not scale with its popup.
+      const rect = positioner.getBoundingClientRect();
+      if (!rect.width) return;
+      const left = viewport?.offsetLeft ?? 0;
+      const width = viewport?.width ?? document.documentElement.clientWidth;
+      setAnchorHidden(positioner.hasAttribute("data-anchor-hidden"));
+      const required = detailWidth + detailGap + edgePadding;
+      if (left + width - rect.right >= required) setPlacement("right");
+      else if (rect.left - left >= required) setPlacement("left");
+      else setPlacement("inline");
+    };
+    measure();
+    // Changing the sidebar can move the anchor without changing its size.
+    const movement = new MutationObserver(measure);
+    movement.observe(positioner, {
+      attributeFilter: ["style", "data-anchor-hidden"],
+    });
+    const size =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    size?.observe(positioner);
+    window.addEventListener("resize", measure);
+    viewport?.addEventListener("resize", measure);
+    viewport?.addEventListener("scroll", measure);
+    return () => {
+      movement.disconnect();
+      size?.disconnect();
+      window.removeEventListener("resize", measure);
+      viewport?.removeEventListener("resize", measure);
+      viewport?.removeEventListener("scroll", measure);
+    };
+  }, [positioner]);
+  return { placement, anchorHidden };
+}
 
 export type ModelSelectorOption = {
   selectionId: string;
@@ -19,7 +80,20 @@ export type ModelSelectorOption = {
   group?: "custom";
   vendor?: Brand;
   metadata?: ModelMetadata | null;
+  reasoningEffort?: ReasoningEffortChoice | null;
+  /** Set while the account's VIP level is too low to choose the model. */
+  vipLock?: VipLock | null;
+  /** Optional facts scoped to this source and model. Never inferred from names. */
+  presentation?: ModelPresentation;
 };
+
+export type ModelMenuActions = {
+  add: () => void;
+  manage: () => void;
+};
+
+/** Opens the page that says what each VIP level brings. */
+export type MembershipPage = { disabled: boolean; open: () => void };
 
 export function ModelSelector({
   label,
@@ -31,7 +105,9 @@ export function ModelSelector({
   pending,
   contextTitle,
   onSelect,
-  reasoningEffort = null,
+  onMenuShownChange,
+  modelMenuActions,
+  membership,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
 }: {
@@ -44,46 +120,42 @@ export function ModelSelector({
   pending: boolean;
   contextTitle?: string;
   onSelect: (id: string) => void;
-  /** The selected model's efforts as Host offers them; null offers none. */
-  reasoningEffort?: ReasoningEffortChoice | null;
+  /** The menu opens (true), or has left the screen after closing (false). */
+  onMenuShownChange?: (shown: boolean) => void;
+  modelMenuActions?: ModelMenuActions;
+  membership?: MembershipPage;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [sideDetails, setSideDetails] = useState(false);
-  useEffect(() => {
-    const viewport = window.matchMedia("(min-width: 1101px)");
-    const update = () => {
-      setSideDetails(viewport.matches);
-      setDetailsActive(false);
-    };
-    update();
-    viewport.addEventListener("change", update);
-    return () => viewport.removeEventListener("change", update);
-  }, []);
+  const [positioner, setPositioner] = useState<HTMLDivElement | null>(null);
+  const { placement, anchorHidden } = useDetailPlacement(positioner);
+  const sideDetails = placement !== "inline";
+  const hasLoad = options.some((model) => model.presentation?.load != null);
+  const hasMultiplier = options.some(
+    (model) => model.presentation?.multiplier !== undefined,
+  );
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [detailsActive, setDetailsActive] = useState(false);
+  useLayoutEffect(() => {
+    // A hover preview must never take over the list when the window shrinks.
+    setDetailsActive(false);
+  }, [sideDetails]);
   const selected = options.find((model) => model.selectionId === selectedId);
   const preview =
     options.find((model) => model.selectionId === previewId) ??
     selected ??
     options[0];
+  const reasoningEffort = preview?.reasoningEffort;
+  const selectPreviewEffort =
+    preview?.selectionId === selectedId ? onSelectReasoningEffort : undefined;
   const showDetails = detailsActive || (sideDetails && selected !== undefined);
-  const inputCapabilities = (model: ModelSelectorOption) => {
-    const caps = model.metadata?.capabilities;
-    return (
-      [
-        [caps?.textInput, "model_picker.text"],
-        [caps?.imageInput, "model_picker.image"],
-        [caps?.audioInput, "model_picker.audio"],
-        [caps?.videoInput, "model_picker.video"],
-        [caps?.pdfInput, "model_picker.pdf"],
-      ] as const
-    )
-      .filter(([supported]) => supported === true)
-      .map(([, key]) => t(key));
-  };
+  const lockText = (model: ModelSelectorOption) =>
+    model.vipLock ? vipLockText(model.vipLock, t) : null;
+  const inputs = inputTypes.filter(
+    (type) => preview?.metadata?.capabilities[`${type}Input`] === true,
+  );
   if (!editable)
     return (
       <strong className="composer-model-readonly" title={contextTitle}>
@@ -96,12 +168,17 @@ export function ModelSelector({
       open={open}
       value={selectedId}
       disabled={disabled}
+      readOnly={pending}
       onOpenChange={(open) => {
         setOpen(open);
         if (open) {
           setPreviewId(selectedId);
           setDetailsActive(false);
+          onMenuShownChange?.(true);
         }
+      }}
+      onOpenChangeComplete={(open) => {
+        if (!open) onMenuShownChange?.(false);
       }}
       onValueChange={(id) => {
         if (id !== null) onSelect(id);
@@ -135,23 +212,23 @@ export function ModelSelector({
       </Select.Trigger>
       <Select.Portal>
         <Select.Positioner
+          ref={setPositioner}
+          className="model-picker-positioner"
           side="top"
           align="end"
-          // Align the catalog, rather than the reserved right-hand detail area.
-          alignOffset={({ positioner }) =>
-            -Math.max(0, positioner.width - MODEL_PICKER_CATALOG_WIDTH)
-          }
-          collisionAvoidance={{ side: "flip", align: "shift" }}
+          sticky={anchorHidden}
+          collisionAvoidance={{
+            side: "flip",
+            align: "shift",
+            fallbackAxisSide: "none",
+          }}
           sideOffset={8}
-          collisionPadding={12}
+          collisionPadding={edgePadding}
         >
           <Select.Popup
             className="composer-model-menu model-picker-popup"
-            style={
-              {
-                "--model-picker-catalog-width": `${MODEL_PICKER_CATALOG_WIDTH}px`,
-              } as CSSProperties
-            }
+            style={pickerStyle}
+            data-detail-placement={placement}
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (
@@ -161,13 +238,15 @@ export function ModelSelector({
                 setDetailsActive(true);
             }}
           >
-            <div className="model-picker-layout">
-              <div
-                className="model-picker-catalog"
-                onPointerLeave={() => {
-                  if (sideDetails && selected) setPreviewId(null);
-                }}
-              >
+            {/* The details keep the model in view while the pointer is over
+                them, or their buttons could not be reached. */}
+            <div
+              className="model-picker-layout"
+              onPointerLeave={() => {
+                if (sideDetails && selected) setPreviewId(null);
+              }}
+            >
+              <div className="model-picker-catalog">
                 {contextTitle && (
                   <p className="model-picker-context">{contextTitle}</p>
                 )}
@@ -183,30 +262,71 @@ export function ModelSelector({
                       <Select.Item
                         className="model-picker-row"
                         value={model.selectionId}
+                        disabled={Boolean(model.vipLock)}
                         label={
                           model.menuLabel ||
                           model.displayName ||
                           model.selectionId
                         }
-                        aria-label={
+                        aria-label={[
                           model.menuLabel ||
-                          model.displayName ||
-                          model.selectionId
-                        }
+                            model.displayName ||
+                            model.selectionId,
+                          lockText(model),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                         onPointerEnter={() => {
                           setPreviewId(model.selectionId);
                           if (sideDetails) setDetailsActive(true);
                         }}
                         onFocus={() => setPreviewId(model.selectionId)}
                       >
-                        <Select.ItemText
-                          className="model-picker-name"
-                          title={model.menuLabel || model.displayName}
-                        >
-                          {model.menuLabel ||
-                            model.displayName ||
-                            model.selectionId}
-                        </Select.ItemText>
+                        <span className="model-picker-row-copy">
+                          <BrandIcon brand={model.vendor} />
+                          <Select.ItemText
+                            className="model-picker-name"
+                            title={model.menuLabel || model.displayName}
+                          >
+                            {model.menuLabel ||
+                              model.displayName ||
+                              model.selectionId}
+                          </Select.ItemText>
+                          {model.vipLock && (
+                            <span className="model-picker-tag" data-muted>
+                              {lockText(model)}
+                            </span>
+                          )}
+                          {model.presentation?.recommendation && (
+                            <span className="model-picker-tag">
+                              {model.presentation.recommendation}
+                            </span>
+                          )}
+                        </span>
+                        {hasLoad && (
+                          <span className="model-picker-load-slot">
+                            {model.presentation?.load && (
+                              <ModelLoad
+                                load={model.presentation.load}
+                                compact
+                              />
+                            )}
+                          </span>
+                        )}
+                        {hasMultiplier && (
+                          <span
+                            className="model-picker-multiplier"
+                            title={
+                              typeof model.presentation?.multiplier === "number"
+                                ? t("model_picker.multiplier")
+                                : undefined
+                            }
+                          >
+                            {typeof model.presentation?.multiplier ===
+                              "number" &&
+                              multiplierText(model.presentation.multiplier)}
+                          </span>
+                        )}
                       </Select.Item>
                     </Select.Group>
                   ))}
@@ -218,6 +338,31 @@ export function ModelSelector({
                 >
                   {t("model_picker.details")}
                 </button>
+                {modelMenuActions && (
+                  <div className="model-picker-actions">
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={() => {
+                        setOpen(false);
+                        modelMenuActions.add();
+                      }}
+                    >
+                      <Icon name="edit" />
+                      {t("quick_model.configure")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        modelMenuActions.manage();
+                      }}
+                    >
+                      {t("quick_model.manage")}
+                      <Icon name="arrow-right" />
+                    </button>
+                  </div>
+                )}
               </div>
               {preview && showDetails && (
                 <aside
@@ -231,62 +376,102 @@ export function ModelSelector({
                   >
                     {t("model_picker.back")}
                   </button>
-                  <div className="model-picker-detail-title">
-                    <h3 title={preview.menuLabel || preview.displayName}>
-                      {preview.menuLabel ||
-                        preview.displayName ||
-                        preview.selectionId}
-                    </h3>
-                    <button
-                      type="button"
-                      className="model-picker-close"
-                      aria-label={t("model_picker.close")}
-                      onClick={() => setOpen(false)}
-                    >
-                      <Icon name="close" />
-                    </button>
+                  <h3
+                    className="model-picker-detail-title"
+                    title={preview.menuLabel || preview.displayName}
+                  >
+                    {preview.menuLabel ||
+                      preview.displayName ||
+                      preview.selectionId}
+                  </h3>
+                  <div
+                    className="model-picker-capabilities"
+                    role="group"
+                    aria-label={t("model_picker.inputs")}
+                  >
+                    {inputs.length ? (
+                      inputs.map((type) => (
+                        <span key={type} data-input={type}>
+                          {t(`model_picker.${type}`)}
+                        </span>
+                      ))
+                    ) : (
+                      <span>{t("model_picker.unknown")}</span>
+                    )}
                   </div>
-                  <section className="model-picker-detail-section">
-                    <h4>{t("model_picker.inputs")}</h4>
-                    <div className="model-picker-capabilities">
-                      {inputCapabilities(preview).length ? (
-                        inputCapabilities(preview).map((cap) => (
-                          <span key={cap}>{cap}</span>
-                        ))
-                      ) : (
-                        <span>{t("model_picker.unknown")}</span>
+                  {preview.vipLock && (
+                    <div className="model-picker-lock">
+                      <span>{lockText(preview)}</span>
+                      {membership && (
+                        <button
+                          type="button"
+                          className="focus-ring"
+                          disabled={membership.disabled}
+                          title={t("account.membership_browser_hint")}
+                          onClick={() => {
+                            setOpen(false);
+                            membership.open();
+                          }}
+                        >
+                          {t("account.view_membership")}
+                          <Icon name="external-link" />
+                        </button>
                       )}
                     </div>
-                  </section>
-                  {preview.selectionId === selectedId &&
-                    reasoningEffort &&
-                    onSelectReasoningEffort && (
-                      <section className="model-picker-detail-section">
-                        <h4>{t("model_picker.reasoning_effort")}</h4>
-                        <div
-                          className="model-picker-effort"
-                          role="radiogroup"
-                          aria-label={t("model_picker.reasoning_effort")}
-                        >
-                          {reasoningEffort.efforts.map((effort) => (
-                            <button
-                              key={effort}
-                              type="button"
-                              role="radio"
-                              className="model-picker-effort-option"
-                              aria-checked={effort === reasoningEffort.selected}
-                              data-selected={
-                                effort === reasoningEffort.selected || undefined
-                              }
-                              disabled={disabled || reasoningEffortPending}
-                              onClick={() => onSelectReasoningEffort(effort)}
-                            >
-                              {t(`model_picker.effort.${effort}`)}
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
+                  )}
+                  {preview.presentation?.recommendation && (
+                    <span className="model-picker-tag">
+                      {preview.presentation.recommendation}
+                    </span>
+                  )}
+                  {preview.presentation?.description && (
+                    <p className="model-picker-description">
+                      {preview.presentation.description}
+                    </p>
+                  )}
+                  {preview.presentation?.load && (
+                    <dl className="model-picker-detail-section model-picker-fact">
+                      <dt>{t("model_picker.current_load")}</dt>
+                      <dd>
+                        <ModelLoad load={preview.presentation.load} />
+                      </dd>
+                    </dl>
+                  )}
+                  {reasoningEffort && (
+                    <section className="model-picker-detail-section">
+                      <h4>{t("model_picker.reasoning_effort")}</h4>
+                      <div
+                        className="model-picker-effort"
+                        role="radiogroup"
+                        aria-label={t("model_picker.reasoning_effort")}
+                        aria-readonly={!selectPreviewEffort || undefined}
+                      >
+                        {reasoningEffort.efforts.map((effort) => (
+                          <button
+                            key={effort}
+                            type="button"
+                            role="radio"
+                            className="model-picker-effort-option"
+                            aria-checked={effort === reasoningEffort.selected}
+                            data-selected={
+                              effort === reasoningEffort.selected || undefined
+                            }
+                            disabled={
+                              !selectPreviewEffort ||
+                              disabled ||
+                              reasoningEffortPending
+                            }
+                            onClick={() => selectPreviewEffort?.(effort)}
+                          >
+                            {t(`model_picker.effort.${effort}`)}
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                  {preview.presentation && (
+                    <ModelMetrics presentation={preview.presentation} />
+                  )}
                 </aside>
               )}
             </div>

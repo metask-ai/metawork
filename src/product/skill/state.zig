@@ -2,12 +2,13 @@
 //! Executor jobs, Agent Runtime effects, Workspace ownership, and publication
 //! remain outside this module.
 
-const log = @import("metawork_log_contract");
+pub const log = @import("metawork_log_contract");
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const catalog = @import("product_skill_catalog");
 const enablement = @import("product_skill_enablement");
+const config_file = @import("config_file");
 const management = @import("product_skill_management");
 const sources = @import("product_skill_sources");
 
@@ -141,6 +142,157 @@ pub fn importReason(err: anyerror) ImportReason {
         error.ExecutorShuttingDown => .shutting_down,
         error.PersistenceOutcomeUnknown => .outcome_unknown,
         else => .local_storage_failed,
+    };
+}
+
+/// The reason a refused change to an installed Skill, its enablement or its
+/// detail gives the user. Null leaves the error to the caller.
+pub const MutationReason = enum {
+    source_changed,
+    asset_unavailable,
+    state_changed,
+    target_exists,
+    busy,
+    catalog_loading,
+    workspace_changed,
+    workspace_unavailable,
+    capacity_reached,
+    shutting_down,
+    local_storage_failed,
+    detail_unavailable,
+};
+
+pub fn mutationReason(err: anyerror) ?MutationReason {
+    return switch (err) {
+        error.InvalidAsset,
+        error.InvalidDefinition,
+        error.SkillDefinitionMissing,
+        error.SourceUnavailable,
+        error.ArchiveCorrupt,
+        error.InvalidSkillId,
+        => .source_changed,
+        error.AssetNotFound, error.SkillNotFound => .asset_unavailable,
+        error.TransactionAlreadyActive,
+        error.TransactionMissing,
+        error.InvalidTransaction,
+        error.RevisionMismatch,
+        error.StaleCatalog,
+        error.CatalogUnavailable,
+        => .state_changed,
+        error.TargetAlreadyExists, error.DuplicateTarget => .target_exists,
+        error.TaskBusy => .busy,
+        error.CatalogLoading => .catalog_loading,
+        error.WorkspaceEpochMismatch => .workspace_changed,
+        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => .workspace_unavailable,
+        error.ProjectionCapacity,
+        error.QueueFull,
+        error.WorkspaceCapacity,
+        error.RevisionExhausted,
+        error.StoreTooLarge,
+        error.StoreEncodeFailed,
+        => .capacity_reached,
+        error.ExecutorShuttingDown => .shutting_down,
+        error.PersistenceFailed,
+        error.PersistenceOutcomeUnknown,
+        error.WriteFailed,
+        error.FileTransactionFailed,
+        error.CandidateUnavailable,
+        error.TargetUnavailable,
+        error.RootUnavailable,
+        error.RecoveryUnavailable,
+        => .local_storage_failed,
+        else => null,
+    };
+}
+
+/// A Skill detail always answers; an error no other reason names is
+/// detail_unavailable.
+pub fn detailReason(err: anyerror) MutationReason {
+    return mutationReason(err) orelse .detail_unavailable;
+}
+
+/// Whether a refused change may still have written files or inventory, so
+/// observers must look again.
+pub fn mutationMayHaveCommitted(err: anyerror) bool {
+    return switch (err) {
+        error.PersistenceFailed,
+        error.PersistenceOutcomeUnknown,
+        error.FileTransactionFailed,
+        error.CandidateUnavailable,
+        error.TargetUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+/// The Skill operations whose refusal reaches the user, as the log names them.
+pub const Operation = enum {
+    prepare_import,
+    retarget_import,
+    install,
+    reimport,
+    @"export",
+    detail,
+    uninstall,
+    uninstall_external,
+    retry,
+    set_enabled,
+    catalog_query,
+};
+
+/// Whether an import, install or export the user sees refused with this
+/// reason failed, rather than answering the request. `gated` says the store
+/// was already unusable before the request: that was recorded when it
+/// became so.
+pub fn importFailed(reason: ImportReason, err: anyerror, gated: bool) bool {
+    return switch (reason) {
+        // The package itself, the user's choices, or state that moved on.
+        .definition_missing,
+        .multiple_definitions,
+        .invalid_layout,
+        .invalid_definition,
+        .invalid_path,
+        .unsupported_entry,
+        .archive_corrupt,
+        .too_large,
+        .source_changed,
+        .target_changed,
+        .invalid_preview,
+        .invalid_scope,
+        .asset_unavailable,
+        .state_changed,
+        .busy,
+        .catalog_loading,
+        .workspace_changed,
+        .workspace_unavailable,
+        .shutting_down,
+        => false,
+        // The user's own source could not be opened or read.
+        .source_unavailable => true,
+        .capacity_reached => err == error.OutOfMemory,
+        // A destination that already holds the file is the user's choice.
+        .local_storage_failed => err != error.TargetAlreadyExists and !(gated and err == error.PersistenceFailed),
+        .outcome_unknown => true,
+    };
+}
+
+/// The same judgement for a change to an installed Skill, its enablement,
+/// or its detail.
+pub fn mutationFailed(reason: MutationReason, err: anyerror, gated: bool) bool {
+    return switch (reason) {
+        .source_changed,
+        .asset_unavailable,
+        .state_changed,
+        .target_exists,
+        .busy,
+        .catalog_loading,
+        .workspace_changed,
+        .workspace_unavailable,
+        .shutting_down,
+        => false,
+        .capacity_reached => err == error.OutOfMemory or err == error.StoreEncodeFailed,
+        .local_storage_failed => !(gated and (err == error.PersistenceFailed or err == error.RecoveryUnavailable)),
+        .detail_unavailable => true,
     };
 }
 
@@ -295,6 +447,9 @@ pub const InitError = management.Error || enablement.Error;
 
 pub const State = struct {
     log_sink: ?log.Sink = null,
+    /// Whether the current built-in root has been logged as unavailable; a
+    /// new root is logged again.
+    builtin_unavailable_noted: bool = false,
     inventory: ?management.Inventory,
     transactions: ?management.Transactions,
     management_health: ManagementHealth,
@@ -319,6 +474,17 @@ pub const State = struct {
         }
         log.storageHealthChanged(self.log_sink, .skills, self.management_health, health, log.storageFailureOrigin(cause));
         self.management_health = health;
+    }
+
+    /// Logs, once per built-in root, a catalog query that had to leave it out.
+    pub fn noteBuiltinRoot(self: *State, check: sources.RootCheck) void {
+        const failure = switch (check) {
+            .blocked => |reason| reason,
+            else => return,
+        };
+        if (self.builtin_unavailable_noted) return;
+        self.builtin_unavailable_noted = true;
+        if (self.log_sink) |sink| sink.record(.warn, .@"skill.builtin_unavailable", .{ .reason = failure, .origin = log.Origin.environment });
     }
 
     pub fn setEnablementHealth(self: *State, health: EnablementHealth, err: ?anyerror) void {
@@ -348,26 +514,14 @@ pub const State = struct {
                 .{ .max_assets = limits.max_assets },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                // The user starts again from nothing, with the old file kept.
+                // While it cannot be set aside it is never written over.
                 else => abandoned: {
-                    if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .management, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
-                    var empty = management.Inventory.init(
-                        allocator,
-                        .{ .max_assets = limits.max_assets },
-                    );
-                    const output = allocator.alloc(u8, management.max_store_bytes) catch {
-                        empty.deinit();
-                        return error.OutOfMemory;
-                    };
-                    defer allocator.free(output);
-                    const bytes = management.encode(output, &empty) catch |encode_err| {
-                        empty.deinit();
-                        return encode_err;
-                    };
-                    configuration.management.file_store.?.commit(bytes) catch |commit_err| {
+                    configuration.management.file_store.?.setAside(err) catch |failure| {
                         management_health = .corrupt;
-                        if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .management, .stage = .replace, .reason = commit_err, .origin = log.Origin.unknown });
+                        log.storageOpenFailed(configuration.log_sink, .skills, failure);
                     };
-                    break :abandoned empty;
+                    break :abandoned management.Inventory.init(allocator, .{ .max_assets = limits.max_assets });
                 },
             }
         else
@@ -432,26 +586,14 @@ pub const State = struct {
                 enablement_limits,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                // The user starts again from nothing, with the old file kept.
+                // While it cannot be set aside it is never written over.
                 else => abandoned: {
-                    if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
-                    var empty = try enablement.Store.init(
-                        allocator,
-                        enablement_limits,
-                    );
-                    const output = allocator.alloc(u8, enablement.max_store_bytes) catch {
-                        empty.deinit();
-                        return error.OutOfMemory;
-                    };
-                    defer allocator.free(output);
-                    const bytes = enablement.encode(output, &empty) catch |encode_err| {
-                        empty.deinit();
-                        return encode_err;
-                    };
-                    configuration.enablement.file_store.?.commit(bytes) catch |commit_err| {
+                    configuration.enablement.file_store.?.setAside(err) catch |failure| {
                         enablement_health = .corrupt;
-                        if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .replace, .reason = commit_err, .origin = log.Origin.unknown });
+                        log.storageOpenFailed(configuration.log_sink, .skills, failure);
                     };
-                    break :abandoned empty;
+                    break :abandoned try enablement.Store.init(allocator, enablement_limits);
                 },
             }
         else
@@ -483,91 +625,106 @@ pub const State = struct {
     }
 };
 
-test "undecodable persisted Skill records are abandoned without recovery" {
+test "Skill records nobody can decode are set aside, and stay while that fails" {
     const Fixture = struct {
         fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
     };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
-    var management_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    var enablement_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const invalid_management = "{\"schema_version\":1,\"assets\":[],\"retired\":true}";
-    const invalid_enablement = "{\"schema\":1,\"retired\":true}";
-    try management_store.commit(invalid_management);
-    try enablement_store.commit(invalid_enablement);
-    var records: log.testing.Records = .{ .only = .@"storage.quarantined" };
-    var value = try State.init(std.testing.io, std.testing.allocator, .{
-        .log_sink = records.sink(),
-        .management = .{
-            .file_store = &management_store,
-            .staging_root = root,
-            .restored_bytes = invalid_management,
-        },
-        .enablement = .{
-            .file_store = &enablement_store,
-            .restored_bytes = invalid_enablement,
-        },
-    }, .{
-        .max_assets = 4,
-        .max_policy_key_bytes = 64,
-    });
-    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-    try std.testing.expectEqual(2, records.count);
-    for ([_][]const u8{ "management", "enablement" }, 0..) |kind, i| {
-        try records.expect(i, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = kind, .origin = "unknown" });
-    }
-    try std.testing.expectEqual(ManagementHealth.ready, value.management_health);
-    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-    try std.testing.expectEqual(@as(usize, 0), value.inventoryConst().items().len);
-    try std.testing.expectEqual(@as(usize, 0), value.enablement_store.items().len);
-    const management_bytes = (try management_store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(management_bytes);
-    var restored_management = try management.decode(
-        std.testing.allocator,
-        management_bytes,
-        .{ .max_assets = 4 },
-    );
-    defer restored_management.deinit();
-    try std.testing.expectEqual(@as(usize, 0), restored_management.items().len);
-    const enablement_bytes = (try enablement_store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(enablement_bytes);
-    var restored_enablement = try enablement.decode(
-        std.testing.allocator,
-        enablement_bytes,
-        .{
-            .max_policy_key_bytes = 64,
-        },
-    );
-    defer restored_enablement.deinit();
-    try std.testing.expectEqual(@as(usize, 0), restored_enablement.items().len);
+    for ([_]bool{ false, true }) |refused| for ([_]struct { []const u8, []const u8 }{
+        .{ "{\"schema_version\":1,\"assets\":[],\"retired\":true}", "{\"schema\":1,\"retired\":true}" },
+        // Development builds of main wrote enablement schema 2 for a day.
+        .{ "not-json", "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"office\",\"review\"]},\"workspaces\":[]}" },
+    }) |damaged| {
+        var storage = std.testing.tmpDir(.{});
+        defer storage.cleanup();
+        const directory: config_file.testing.Directory = try .of(storage.dir);
+        var management_store: management.FileStore = .{ .file = directory.file(.skill_installations) };
+        var enablement_store: enablement.FileStore = .{ .file = directory.file(.skill_enablement) };
+        try management_store.commit(damaged[0]);
+        try enablement_store.commit(damaged[1]);
+        var records: log.testing.Records = .{};
+        for ([_]*config_file.File{ &management_store.file, &enablement_store.file }) |file| {
+            if (refused) file.* = config_file.testing.stuck(file.*) else file.log_sink = records.sink();
+        }
+        var value = try State.init(std.testing.io, std.testing.allocator, .{
+            .log_sink = records.sink(),
+            .management = .{ .file_store = &management_store, .staging_root = directory.path(), .restored_bytes = damaged[0] },
+            .enablement = .{ .file_store = &enablement_store, .restored_bytes = damaged[1] },
+        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+        try std.testing.expectEqual(2, records.count);
+        try std.testing.expectEqual(if (refused) ManagementHealth.corrupt else .ready, value.management_health);
+        try std.testing.expectEqual(if (refused) EnablementHealth.corrupt else .ready, value.enablement_health);
+        try std.testing.expectEqual(0, value.inventoryConst().items().len);
+        try std.testing.expect(value.enablement_store.isUserEnabled("review"));
+        for ([_][]const u8{ "skill_installations", "skill_enablement" }, 0..) |kind, index| {
+            if (refused)
+                try records.expect(index, .@"storage.open_failed", .@"error", .{ .store = "skills", .@"error" = "AccessDenied", .origin = "environment" })
+            else
+                try records.expect(index, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = kind, .origin = "unknown" });
+        }
+        for ([_]?[]u8{ try management_store.loadAlloc(std.testing.allocator), try enablement_store.loadAlloc(std.testing.allocator) }, [_][]const u8{ damaged[0], damaged[1] }) |left, before| {
+            defer if (left) |bytes| std.testing.allocator.free(bytes);
+            try std.testing.expectEqual(refused, left != null);
+            if (left) |bytes| try std.testing.expectEqualStrings(before, bytes);
+        }
+    };
 }
 
-test "failed abandoned management replacement remains corrupt" {
+test "a built-in root left out of a query is logged once until the root changes" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var records: log.testing.Records = .{ .only = .@"skill.builtin_unavailable" };
+    var value = try State.init(std.testing.io, std.testing.allocator, .{ .log_sink = records.sink() }, .{
+        .max_assets = 4,
+        .max_policy_key_bytes = 64,
+    });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    value.noteBuiltinRoot(.checked);
+    value.noteBuiltinRoot(.disabled);
+    try std.testing.expectEqual(0, records.count);
+    value.noteBuiltinRoot(.{ .blocked = .unreadable });
+    value.noteBuiltinRoot(.{ .blocked = .changed });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"skill.builtin_unavailable", .warn, .{ .reason = "unreadable", .origin = "environment" });
+    // The Skill runtime clears this when the built-in root changes.
+    value.builtin_unavailable_noted = false;
+    value.noteBuiltinRoot(.{ .blocked = .unsupported_entry });
+    try std.testing.expectEqual(2, records.count);
+}
+
+test "an enablement store 0.3.8 wrote is read as it is, with office enabled by default" {
     const Fixture = struct {
         fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
     };
     var storage = std.testing.tmpDir(.{});
     defer storage.cleanup();
-    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
-    var file_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const invalid = "{\"schema_version\":1,\"assets\":[],\"retired\":true}";
-    try file_store.commit(invalid);
-    management.TestSupport.setFileStoreCommitFault(&file_store, .outcome_unknown);
+    const file_store_path: config_file.testing.Directory = try .of(storage.dir);
+    var file_store: enablement.FileStore = .{ .file = file_store_path.file(.skill_enablement) };
+    // The user turned off docx and review; one Workspace turned review back
+    // on and pptx off.
+    const written = "{\"schema\":1,\"last_revision\":5,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"docx\",\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":5,\"enabled_override_skill_policy_keys\":[\"review\"],\"disabled_override_skill_policy_keys\":[\"pptx\"]}]}";
+    try file_store.commit(written);
+    var records: log.testing.Records = .{};
     var value = try State.init(std.testing.io, std.testing.allocator, .{
-        .management = .{
-            .file_store = &file_store,
-            .staging_root = root,
-            .restored_bytes = invalid,
-        },
-    }, .{
-        .max_assets = 4,
-        .max_policy_key_bytes = 64,
-    });
+        .log_sink = records.sink(),
+        .enablement = .{ .file_store = &file_store, .restored_bytes = written },
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
     defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-    try std.testing.expectEqual(ManagementHealth.corrupt, value.management_health);
+    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+    try std.testing.expectEqual(0, records.count);
+    const store = &value.enablement_store;
+    const workspace: enablement.WorkspaceIdentity = .{ .workspace_id = 7, .workspace_epoch = 1 };
+    const other: enablement.WorkspaceIdentity = .{ .workspace_id = 8, .workspace_epoch = 1 };
+    try std.testing.expect(!store.isUserEnabled("review"));
+    try std.testing.expectEqual(enablement.OverrideState.enabled, store.workspaceOverride(workspace, "review"));
+    try std.testing.expectEqual(@as(u64, 5), store.revision(workspace));
+    for ([_]enablement.WorkspaceIdentity{ workspace, other }) |identity|
+        try std.testing.expect(store.isEnabled(identity, "office"));
+    try std.testing.expect(store.isUserEnabled("office"));
+    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(written, bytes);
 }
 
 test "catalog slot keeps product availability separate from release effect" {
@@ -628,4 +785,39 @@ test "catalog slot keeps product availability separate from release effect" {
         catalog.CatalogAvailability.ready,
         committed.availability(true),
     );
+}
+
+test "a refused change to an installed Skill answers the reasons the Bridge always answered" {
+    const cases = .{
+        .{ error.ArchiveCorrupt, "source_changed" },
+        .{ error.SkillNotFound, "asset_unavailable" },
+        .{ error.StaleCatalog, "state_changed" },
+        .{ error.DuplicateTarget, "target_exists" },
+        .{ error.TaskBusy, "busy" },
+        .{ error.CatalogLoading, "catalog_loading" },
+        .{ error.WorkspaceEpochMismatch, "workspace_changed" },
+        .{ error.WorkspaceIdentityUntrusted, "workspace_unavailable" },
+        .{ error.StoreEncodeFailed, "capacity_reached" },
+        .{ error.ExecutorShuttingDown, "shutting_down" },
+        .{ error.RecoveryUnavailable, "local_storage_failed" },
+    };
+    inline for (cases) |case| try std.testing.expectEqualStrings(case[1], @tagName(mutationReason(case[0]).?));
+    try std.testing.expectEqual(@as(?MutationReason, null), mutationReason(error.OutOfMemory));
+    try std.testing.expectEqualStrings("detail_unavailable", @tagName(detailReason(error.OutOfMemory)));
+    try std.testing.expect(mutationMayHaveCommitted(error.CandidateUnavailable));
+    try std.testing.expect(!mutationMayHaveCommitted(error.RootUnavailable));
+}
+
+test "a refusal that answers the request is not a failure, and a store already unusable is not one again" {
+    try std.testing.expect(!importFailed(.archive_corrupt, error.ArchiveCorrupt, false));
+    try std.testing.expect(importFailed(.source_unavailable, error.SourceUnavailable, false));
+    try std.testing.expect(!importFailed(.local_storage_failed, error.TargetAlreadyExists, false));
+    try std.testing.expect(importFailed(.local_storage_failed, error.PersistenceFailed, false));
+    try std.testing.expect(!importFailed(.local_storage_failed, error.PersistenceFailed, true));
+    try std.testing.expect(!importFailed(.capacity_reached, error.QueueFull, false));
+    try std.testing.expect(importFailed(.capacity_reached, error.OutOfMemory, false));
+    try std.testing.expect(!mutationFailed(.target_exists, error.TargetAlreadyExists, false));
+    try std.testing.expect(mutationFailed(.local_storage_failed, error.FileTransactionFailed, true));
+    try std.testing.expect(!mutationFailed(.local_storage_failed, error.RecoveryUnavailable, true));
+    try std.testing.expect(mutationFailed(.detail_unavailable, error.OutOfMemory, false));
 }

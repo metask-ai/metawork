@@ -1,123 +1,99 @@
-import { UpdateButtons } from "./UpdateButtons.tsx";
 import type { RefObject } from "react";
-import type { UpdateView } from "../../contracts/contracts.ts";
+
+import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
-import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
+import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import type { useUpdateActions } from "./update-actions.ts";
-import { updateDiagnosticText } from "./update-diagnostics.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
+import { UpdateStatusContent, useUpdateRun } from "./UpdateStatusSection.tsx";
+import { presentUpdate, type Updates } from "./update-model.ts";
 
+/**
+ * What a "check for updates" the person asked for found, as it goes: the
+ * state is the title, and the buttons are what that state offers.
+ */
 export function CheckForUpdatesDialog({
+  open,
+  onOpenChange,
   updates,
-  actions,
   returnFocus,
+  onOpenWebsite,
 }: {
-  updates: UpdateView;
-  actions: ReturnType<typeof useUpdateActions>;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  updates: Updates;
   returnFocus: RefObject<HTMLButtonElement | null>;
+  /** Opens the official website, where every release can be downloaded. */
+  onOpenWebsite: () => void;
 }) {
   const { t } = useI18n();
-  const { lastAction, checking, commandError, act } = actions;
-  const checkFailed =
-    updates.checkState === "failed" ||
-    updates.checkState === "unavailable" ||
-    (lastAction === "check" && Boolean(commandError));
-  const version =
-    !checking &&
-    !checkFailed &&
-    updates.checkState === "succeeded" &&
-    updates.updateAvailable
-      ? updates.latestVersion
-      : null;
-  function message() {
-    if (checking) return t("updates.checking");
-    const error =
-      lastAction === "download" ||
-      lastAction === "install" ||
-      lastAction === "restart" ||
-      updates.installState === "failed"
-        ? actions.errorMessage
-        : commandError;
-    if (error) return error;
-    if (updates.checkState === "unavailable")
-      return t("updates.install_unavailable");
-    if (checkFailed) return t("updates.check_failed");
-    if (updates.installState === "downloading")
-      return t("updates.installing_download");
-    if (updates.installState === "ready") return t("updates.install_ready");
-    if (updates.installState === "launching")
-      return t("updates.install_launching");
-    if (lastAction === "download") {
-      if (
-        actions.pending === "download" ||
-        updates.downloadState === "checking"
-      )
-        return t("updates.preparing");
-      if (updates.downloadState === "opened")
-        return t("updates.browser_opened");
-    }
-    if (version) return t("updates.new_version", { version });
-    return t(
-      updates.checkState === "succeeded"
-        ? "updates.latest"
-        : "updates.checking",
-    );
-  }
-
+  const { run, confirm, busy } = useUpdateRun(updates);
+  const status = updates.status;
+  const view = status && presentUpdate(status, desktopPlatform());
+  const latest = status?.state === "up_to_date";
   return (
-    <Dialog.Root
-      open={lastAction !== null}
-      onOpenChange={(open) => {
-        if (!open) actions.reset();
-      }}
-    >
+    <Dialog.Root open={open && view !== null} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop />
         <Dialog.Popup
           finalFocus={returnFocus}
-          className="w-[min(20rem,calc(100vw-2rem))] gap-3 p-5"
+          className="update-dialog w-[min(24rem,calc(100vw-2rem))] gap-4 p-5"
         >
-          <Dialog.Title>{t("updates.check")}</Dialog.Title>
-          <Dialog.Description role="status">
-            {message()}
-            {version &&
-              !updates.installAvailable &&
-              !updates.downloadAvailable && (
-                <span className="mt-1 block">
-                  {t("updates.package_missing")}
-                </span>
-              )}
-          </Dialog.Description>
-          {!checking &&
-            updates.checkState === "failed" &&
-            updates.checkDiagnostic && (
-              <DiagnosticDisclosure label={t("updates.diagnostics")}>
-                <pre className="feedback-notice-details">
-                  {updateDiagnosticText(updates.checkDiagnostic, t)}
-                </pre>
-              </DiagnosticDisclosure>
-            )}
-          <div className="mt-2 flex flex-wrap justify-end gap-2">
-            <Dialog.Close
-              render={
-                <Button
-                  variant={version || checkFailed ? "secondary" : "primary"}
-                />
-              }
-            >
-              {t("common.ok")}
-            </Dialog.Close>
-            {checkFailed && !checking && (
-              <Button
-                disabled={actions.checkDisabled}
-                onClick={() => void act("check")}
-              >
-                {t("updates.retry")}
-              </Button>
-            )}
-            <UpdateButtons updates={updates} actions={actions} />
-          </div>
+          {view && (
+            <>
+              <div className="update-dialog-content" data-latest={latest}>
+                {latest && (
+                  <span className="update-dialog-mark" aria-hidden="true">
+                    <img src={logoMarkUrl} alt="" />
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <UpdateStatusContent
+                    view={view}
+                    refused={updates.refused}
+                    showInstalled
+                    title={
+                      <Dialog.Title>
+                        {view.title
+                          ? t(view.title.id, view.title.values)
+                          : t("updates.check")}
+                      </Dialog.Title>
+                    }
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                {view.dismiss && (
+                  <Dialog.Close render={<Button variant="secondary" />}>
+                    {t(view.dismiss)}
+                  </Dialog.Close>
+                )}
+                {view.website && (
+                  <Dialog.Close
+                    render={<Button variant="secondary" />}
+                    onClick={onOpenWebsite}
+                  >
+                    {t("updates.website")}
+                    <Icon name="external-link" />
+                  </Dialog.Close>
+                )}
+                {view.action && (
+                  <Button
+                    type="button"
+                    variant={
+                      view.action.action === "cancel" ? "secondary" : "primary"
+                    }
+                    disabled={busy}
+                    onClick={() => run(view.action!.action)}
+                  >
+                    {t(view.action.label)}
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+          {confirm}
         </Dialog.Popup>
       </Dialog.Portal>
     </Dialog.Root>

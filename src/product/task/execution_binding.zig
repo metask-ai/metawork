@@ -17,6 +17,9 @@ pub const OwnedTaskExecution = struct {
     source_generation: u64 = 0,
     /// Process-local proof that this attachment installed the committed intent.
     model_intent_revision: u64 = 0,
+    /// The effort the Task kept for `model` when its last Run began. The Task
+    /// may have another model and effort by now, while that Run goes on.
+    reasoning_effort: models_contract.KeptReasoningEffort = .unset,
     secret: []u8,
     /// The Account generation `secret` was leased at, for Metask.
     credential_generation: u64 = 0,

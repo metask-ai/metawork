@@ -30,16 +30,77 @@ pub const Limits = struct {
     pub const decimal_bytes: usize = 64;
     pub const calendar_date_bytes: usize = 10;
     pub const usage_history_days: usize = 371;
+    /// The largest avatar Account keeps. Metask re-encodes every picture to
+    /// a 192 px WebP, a few tens of KiB; this leaves room for a larger one and
+    /// still crosses the Bridge whole, inside the thumbnail tier's ceiling.
+    pub const avatar_bytes: usize = 128 * 1024;
+    /// The longest side of an avatar Account keeps, so what the Renderer
+    /// decodes stays small whatever the encoded size.
+    pub const avatar_edge: u32 = 1024;
+    /// Metask's avatar versions are 32 hexadecimal digits; the bound leaves
+    /// room for a longer one without keeping an address of any length.
+    pub const avatar_version_bytes: usize = 128;
+    /// The highest VIP level taken for one: two digits, far above any level
+    /// Metask has.
+    pub const vip_level: u8 = 99;
 };
 
 pub const recharge_page_url = "https://www.metask-ai.com/app/billing";
+/// Where the person changes their picture and profile: the OAuth contract
+/// grants no client the right to.
+pub const account_page_url = "https://www.metask-ai.com/app/account";
+/// Where Metask says what each VIP level brings.
+pub const membership_page_url = "https://www.metask-ai.com/app/subscription";
 
-test "recharge page uses the canonical Metask billing URL" {
+/// The fixed Metask pages Account asks the system browser to open.
+pub const MetaskPage = enum {
+    recharge,
+    account,
+    membership,
+
+    pub fn url(self: MetaskPage) []const u8 {
+        return switch (self) {
+            .recharge => recharge_page_url,
+            .account => account_page_url,
+            .membership => membership_page_url,
+        };
+    }
+};
+
+test "Metask pages use their canonical URLs" {
     try std.testing.expectEqualStrings(
         "https://www.metask-ai.com/app/billing",
-        recharge_page_url,
+        MetaskPage.recharge.url(),
+    );
+    try std.testing.expectEqualStrings(
+        "https://www.metask-ai.com/app/account",
+        MetaskPage.account.url(),
+    );
+    try std.testing.expectEqualStrings(
+        "https://www.metask-ai.com/app/subscription",
+        MetaskPage.membership.url(),
     );
 }
+
+/// The signed-in account's picture, lent for one main-thread call: WebP
+/// bytes Account downloaded and checked, never written anywhere. `revision`
+/// is the one `AccountView.avatar_revision` named; another is not lent.
+pub const Avatar = struct {
+    bytes: []const u8,
+    width: u32,
+    height: u32,
+
+    pub const media_type = "image/webp";
+};
+
+pub const AvatarSource = struct {
+    context: *anyopaque,
+    lend_fn: *const fn (*anyopaque, u64) ?Avatar,
+
+    pub fn lend(self: AvatarSource, revision: u64) ?Avatar {
+        return self.lend_fn(self.context, revision);
+    }
+};
 
 pub const AccountState = enum {
     checking,
@@ -90,6 +151,9 @@ pub const AccountSummaryView = struct {
     operation: SummaryOperation = .idle,
     usage_eligibility: UsageEligibility = .unknown,
     history: UsageHistoryView = .{},
+    /// The account's VIP level; null while it is not known, which is never
+    /// level 0.
+    vip_level: ?u8 = null,
 };
 
 /// One bounded Account-owned authorization transfer. Application may move it
@@ -186,7 +250,7 @@ pub const Unauthorized = enum {
     }
 };
 
-pub const CredentialConsumer = enum { run, catalog, media, summary };
+pub const CredentialConsumer = enum { run, catalog, model_load, model_ratios, media, summary, vip_level, avatar };
 
 /// Any thread: a Metask request made with the Account token of
 /// `generation` was answered 401. Account acts on it later, on its own
@@ -240,9 +304,19 @@ pub const ErrorCode = enum {
     metask_service_unavailable,
     metask_protocol_invalid,
     metask_platform_unsupported,
+    /// The system credential store failed for another reason than the two
+    /// below.
     credential_store_read_failed,
     credential_store_write_failed,
     credential_store_delete_failed,
+    /// The store is locked and may not ask to be unlocked now.
+    credential_store_read_locked,
+    credential_store_write_locked,
+    credential_store_delete_locked,
+    /// The store, or the person in its prompt, refused MetaWork.
+    credential_store_read_denied,
+    credential_store_write_denied,
+    credential_store_delete_denied,
     generation_mismatch,
     recovery_state_invalid,
     refresh_schedule_failed,
@@ -291,6 +365,10 @@ pub const AccountView = struct {
     error_code: ErrorCode = .none,
     safe_diagnostic: []const u8 = "",
     summary: AccountSummaryView = .{},
+    /// Names the picture Account holds for the signed-in account; null shows
+    /// the neutral one. A new picture, or another account's, is a new value:
+    /// it never repeats within a process.
+    avatar_revision: ?u64 = null,
 };
 
 /// Canonical secret-free identity fact prepared by Account and installed by
@@ -305,6 +383,10 @@ pub const AccountCommand = enum {
     retry_refresh,
     refresh_summary,
     open_recharge,
+    /// Opens the Metask account page, where the picture is changed.
+    open_account_page,
+    /// Opens the Metask page of the VIP levels.
+    open_membership,
     logout,
 };
 
@@ -373,11 +455,13 @@ pub fn validateView(view: AccountView) ValidationError!void {
                 view.email_hint.len != 0 or view.phone_hint.len != 0)
                 return error.InconsistentState;
             if (!isEmptySummary(view.summary)) return error.InconsistentState;
+            if (view.avatar_revision != null) return error.InconsistentState;
         },
         .authenticated => {
             if (view.account_id.len == 0) return error.InconsistentState;
         },
     }
+    if (view.avatar_revision == 0) return error.InvalidGeneration;
     try validateSummary(view.summary);
 }
 
@@ -387,6 +471,7 @@ fn validateSummary(summary: AccountSummaryView) ValidationError!void {
         (summary.history.availability != .unavailable or
             summary.history.error_code != .none))
         return error.InconsistentState;
+    if (summary.vip_level) |level| if (level > Limits.vip_level) return error.InconsistentState;
 }
 
 fn validateHistory(history: UsageHistoryView) ValidationError!void {
@@ -471,7 +556,8 @@ fn isEmptySummary(summary: AccountSummaryView) bool {
         summary.history.days.len == 0 and
         summary.history.synced_at_unix_ms.len == 0 and
         summary.history.error_code == .none and
-        summary.history.safe_diagnostic.len == 0;
+        summary.history.safe_diagnostic.len == 0 and
+        summary.vip_level == null;
 }
 
 fn validateUnsignedDecimal(value: []const u8) ValidationError!void {
@@ -565,6 +651,11 @@ test "Account view validates identity and nested summary independently" {
         .state = .authenticated,
         .account_id = "account-1",
     });
+    // Only a signed-in account has a picture, and a picture names itself.
+    try validateView(.{ .state = .authenticated, .account_id = "account-1", .avatar_revision = 3 });
+    try std.testing.expectError(error.InvalidGeneration, validateView(.{ .state = .authenticated, .account_id = "account-1", .avatar_revision = 0 }));
+    for ([_]AccountState{ .checking, .signed_out, .authorizing }) |state|
+        try std.testing.expectError(error.InconsistentState, validateView(.{ .state = state, .avatar_revision = 3 }));
     try std.testing.expectError(error.InconsistentState, validateView(.{
         .state = .signed_out,
         .account_id = "account-1",
@@ -572,6 +663,16 @@ test "Account view validates identity and nested summary independently" {
     try std.testing.expectError(error.InconsistentState, validateView(.{
         .state = .signed_out,
         .summary = .{ .operation = .refreshing },
+    }));
+    // Only a signed-in account has a VIP level, and only a level Metask could give.
+    for ([_]u8{ 0, 1, 5, Limits.vip_level }) |level| {
+        try validateView(.{ .state = .authenticated, .account_id = "account-1", .summary = .{ .vip_level = level } });
+        try std.testing.expectError(error.InconsistentState, validateView(.{ .state = .signed_out, .summary = .{ .vip_level = level } }));
+    }
+    try std.testing.expectError(error.InconsistentState, validateView(.{
+        .state = .authenticated,
+        .account_id = "account-1",
+        .summary = .{ .vip_level = Limits.vip_level + 1 },
     }));
     try std.testing.expectError(error.InconsistentState, validateView(.{
         .state = .authenticated,

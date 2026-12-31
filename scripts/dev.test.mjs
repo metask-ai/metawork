@@ -26,15 +26,17 @@ import {
   isAppleDevelopmentIdentityName,
   localDevelopmentBundleId,
   localProductIdentity,
-  parseCodeDirectoryIdentifier,
-  parseCodeSigningIdentities,
   parseDesignatedRequirement,
   parseLocalSigningConfig,
   parseNativeProductIdentity,
-  parseTeamIdentifier,
   selectLocalCodeSigningIdentity,
   validateCanonicalDesignatedRequirement,
 } from "./dev.mjs";
+import {
+  parseCodeDirectoryIdentifier,
+  parseCodeSigningIdentities,
+  parseTeamIdentifier,
+} from "./macos-code-signature.mjs";
 import { xcodeContentsForDeveloperDirectory } from "./setup-macos-local-signing.mjs";
 import { runChild } from "./run-child-process.mjs";
 
@@ -54,6 +56,7 @@ test("development uses its owned Vite server without changing inherited environm
     NATIVE_SDK_HMR: "0",
     NATIVE_SDK_MODE: "release",
     KEEP: "preserved",
+    METASK_HOME: "/home/me/.metask",
   };
   try {
     const environment = developmentEnvironment(
@@ -68,6 +71,35 @@ test("development uses its owned Vite server without changing inherited environm
     assert.equal(environment.METAWORK_DEV_REQUIRE_PRIMARY, "1");
     assert.equal(inherited.NATIVE_SDK_HMR, "0");
     assert.equal(inherited.NATIVE_SDK_FRONTEND_URL, "http://old-server/");
+    // The person's own sessions are not written, unless that is asked for.
+    assert.ok(!("METASK_HOME" in environment));
+    assert.equal(inherited.METASK_HOME, "/home/me/.metask");
+    const asked = developmentEnvironment(root, "http://127.0.0.1:5173/", {
+      ...inherited,
+      METAWORK_DEV_METASK_HOME: "/work/metask",
+    });
+    assert.equal(asked.METASK_HOME, "/work/metask");
+    // The names are what the system takes for the same.
+    const spelled = {
+      Metask_Home: "C:\\Users\\me\\.metask",
+      metawork_dev_metask_home: "D:\\metask",
+    };
+    const windows = developmentEnvironment(
+      root,
+      "http://127.0.0.1:5173/",
+      spelled,
+      "win32",
+    );
+    assert.equal(windows.METASK_HOME, "D:\\metask");
+    assert.ok(!("Metask_Home" in windows));
+    const elsewhere = developmentEnvironment(
+      root,
+      "http://127.0.0.1:5173/",
+      spelled,
+      "darwin",
+    );
+    assert.ok(!("METASK_HOME" in elsewhere));
+    assert.equal(elsewhere.Metask_Home, spelled.Metask_Home);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -209,7 +241,8 @@ test(
       const scriptPolicy = csp
         .split(";")
         .find((part) => part.trim().startsWith("script-src"));
-      assert.doesNotMatch(scriptPolicy, /unsafe-inline|unsafe-eval/);
+      // `wasm-unsafe-eval` compiles WebAssembly alone and runs no text.
+      assert.doesNotMatch(scriptPolicy, /'unsafe-inline'|'unsafe-eval'/);
       for (const [, script] of html.matchAll(
         /<script\b[^>]*>([\s\S]*?)<\/script>/gu,
       )) {
@@ -342,7 +375,7 @@ for (const detachedDescendant of [false, true])
 
 test("development signing reads the existing Native product identity", () => {
   assert.deepEqual(localProductIdentity, {
-    bundleId: "com.metask.metawork.dev",
+    bundleId: "com.metask.metawork",
     executableName: "metawork",
   });
   assert.deepEqual(
@@ -361,8 +394,11 @@ test("development signing reads the existing Native product identity", () => {
 test("development signs as the development identity the identity table derives", async () => {
   const { parseIdentityTable } = await import("./package-metadata.mjs");
   assert.equal(localDevelopmentBundleId, "com.metask.metawork.dev");
-  // Until the release identity switch, app.zon names the same identity.
-  assert.equal(localDevelopmentBundleId, localProductIdentity.bundleId);
+  // app.zon names the release identity, which development never signs as.
+  assert.equal(
+    `${localProductIdentity.bundleId}.dev`,
+    localDevelopmentBundleId,
+  );
   assert.deepEqual(
     parseIdentityTable(
       'pub const release_bundle_id = "example.product";\npub const development_bundle_id = release_bundle_id ++ ".dev";\n',

@@ -17,6 +17,7 @@
   --metask-light-canvas: #f6f6f4;
   --metask-light-panel: #fafaf8;
   --metask-light-panel-2: #f3f3f1;
+  --metask-light-raised: #ffffff;
   --metask-light-text: #171717;
   --metask-light-text-muted: #6e6e74;
   --metask-light-border: #e3e3e5;
@@ -24,6 +25,9 @@
   --metask-dark-canvas: #0f1115;
   --metask-dark-panel: #12141b;
   --metask-dark-panel-2: #181a23;
+  /* One more step of the dark ladder (canvas, panel, panel-2): a raised
+   * surface stays above the panel-2 insets it holds. */
+  --metask-dark-raised: #1e202b;
   --metask-dark-text: #f4f5f7;
   --metask-dark-text-muted: #a7abb7;
   --metask-dark-border: #2b2f3a;
@@ -38,6 +42,7 @@
   --metask-text-label: 12px;
   --metask-text-control: 13px;
   --metask-text-body: 13px;
+  --metask-text-reading: 14px;
   --metask-text-lead: 15px;
   --metask-text-title: 17px;
   --metask-text-title-lg: 19px;
@@ -45,8 +50,12 @@
   --metask-text-display-lg: 24px;
 
   --ui-surface-canvas: var(--metask-light-canvas);
+  --ui-surface-sidebar-list: var(--metask-light-panel);
+  --ui-surface-content: var(--metask-light-raised);
   --ui-surface-panel: var(--metask-light-panel);
   --ui-surface-panel-2: var(--metask-light-panel-2);
+  /* Approval cards also have a lighter surface in the dark theme. */
+  --ui-surface-raised: var(--metask-light-raised);
   --ui-content-primary: var(--metask-light-text);
   --ui-content-muted: var(--metask-light-text-muted);
   --ui-text-selection-surface: color-mix(
@@ -80,12 +89,18 @@
     var(--metask-state-complete) 78%
   );
   --ui-content-on-primary: var(--metask-light-panel);
-  --ui-syntax-comment: #626775;
-  --ui-syntax-keyword: #6639ba;
-  --ui-syntax-string: #26734d;
-  --ui-syntax-constant: #8a5515;
-  --ui-syntax-function: #2457a6;
+  --ui-syntax-comment: #565b68;
+  --ui-syntax-keyword: #0550ae;
+  --ui-syntax-string: #7d4b10;
   --ui-syntax-punctuation: #4e5360;
+  /* What a comparison shows as added or removed: a line, the words that
+   * changed in it, and its number and sign. */
+  --ui-diff-added-surface: #e6f4ea;
+  --ui-diff-added-mark: #b5e4c1;
+  --ui-diff-added-ink: #18783a;
+  --ui-diff-removed-surface: #fdecec;
+  --ui-diff-removed-mark: #f7c8ca;
+  --ui-diff-removed-ink: #c0302b;
   --ui-file-code: #6639ba;
   --ui-file-document: #2457a6;
   --ui-file-sheet: #26734d;
@@ -94,6 +109,9 @@
   --ui-file-archive: #8a5515;
   --ui-file-media: #a83279;
   --ui-file-other: var(--ui-content-muted);
+  --ui-model-detail-ink: #50535c;
+  --ui-model-effort-selected: var(--ui-control-checked);
+  --ui-model-effort-selected-disabled: #696970;
   --ui-action-hover-surface: var(--ui-surface-panel-2);
   --ui-action-hover-content: var(--ui-content-primary);
   --ui-action-selected-surface: color-mix(
@@ -129,8 +147,11 @@
   color-scheme: dark;
 
   --ui-surface-canvas: var(--metask-dark-canvas);
+  --ui-surface-sidebar-list: var(--metask-dark-canvas);
+  --ui-surface-content: var(--metask-dark-panel);
   --ui-surface-panel: var(--metask-dark-panel);
   --ui-surface-panel-2: var(--metask-dark-panel-2);
+  --ui-surface-raised: var(--metask-dark-raised);
   --ui-content-primary: var(--metask-dark-text);
   --ui-content-muted: var(--metask-dark-text-muted);
   --ui-text-selection-surface: color-mix(
@@ -168,11 +189,15 @@
     var(--metask-state-complete) 78%
   );
   --ui-syntax-comment: #a7abb7;
-  --ui-syntax-keyword: #c6a0f6;
-  --ui-syntax-string: #8bd5a5;
-  --ui-syntax-constant: #f5b97a;
-  --ui-syntax-function: #8aadf4;
+  --ui-syntax-keyword: #79b8ff;
+  --ui-syntax-string: #e0b074;
   --ui-syntax-punctuation: #cbd0da;
+  --ui-diff-added-surface: #14261c;
+  --ui-diff-added-mark: #1a4726;
+  --ui-diff-added-ink: #4cc265;
+  --ui-diff-removed-surface: #2d191c;
+  --ui-diff-removed-mark: #662a2a;
+  --ui-diff-removed-ink: #f4776f;
   --ui-file-code: #c6a0f6;
   --ui-file-document: #8aadf4;
   --ui-file-sheet: #8bd5a5;
@@ -180,6 +205,9 @@
   --ui-file-pdf: #f28b82;
   --ui-file-archive: #f5b97a;
   --ui-file-media: #f0a6d0;
+  --ui-model-detail-ink: #e0e2e8;
+  --ui-model-effort-selected: #d5d5dd;
+  --ui-model-effort-selected-disabled: #b8bbc5;
   --ui-action-danger-surface: color-mix(
     in srgb,
     var(--ui-surface-panel) 85%,
@@ -197,6 +225,36 @@
   );
   --ui-overlay-scrim: rgb(0 0 0 / 56%);
   --ui-shadow-overlay: 0 20px 56px rgb(0 0 0 / 42%);
+}
+
+:root,
+[data-theme="dark"],
+.dark {
+  --ui-model-input-text: color-mix(
+    in srgb,
+    #808080 10%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-image: color-mix(
+    in srgb,
+    #3280dd 13%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-audio: color-mix(
+    in srgb,
+    #139948 13%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-video: color-mix(
+    in srgb,
+    #9065d0 13%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-pdf: color-mix(
+    in srgb,
+    #ce514d 13%,
+    var(--ui-surface-content)
+  );
 }
 
 @theme inline {
@@ -231,7 +289,7 @@
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 500;
-  --font-weight-bold: 600;
+  --font-weight-bold: 500;
   --font-sans: var(--metask-font-sans);
   --font-mono: var(--metask-font-mono);
   --font-display: var(--metask-font-sans);
@@ -239,6 +297,7 @@
   --text-label: var(--metask-text-label);
   --text-control: var(--metask-text-control);
   --text-body: var(--metask-text-body);
+  --text-reading: var(--metask-text-reading);
   --text-lead: var(--metask-text-lead);
   --text-title: var(--metask-text-title);
   --text-title-lg: var(--metask-text-title-lg);

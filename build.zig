@@ -19,9 +19,6 @@ const ArtifactOption = enum {
     automation,
 };
 
-// Enable when macOS distributions publish a signed feed again.
-const enable_macos_sdk_updates = false;
-
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .windows)
         b.graph.io = windows_build_spawn.serialize(b.graph.io, b.allocator);
@@ -61,16 +58,11 @@ pub fn build(b: *std.Build) void {
     // already passes in `build/app.zig`.
     artifacts.exe.root_module.sanitize_c = .off;
     const artifact = selectedArtifact(b);
-    const automatic_update_checks = b.option(bool, "automatic-update-check", "Enable periodic official version checks for this distribution artifact") orelse false;
-    if (artifact == .automation and automatic_update_checks)
-        @panic("automation artifacts must not enable official update checks");
-    // Include the ICO in the generated resource path's cache identity.
-    const windows_resources = b.addWriteFiles();
-    _ = windows_resources.addCopyFile(b.path("assets/icons/app-icon.ico"), "app-icon.ico");
-    artifacts.exe.root_module.addWin32ResourceFile(.{
-        .file = windows_resources.addCopyFile(b.path("packaging/windows/metawork.rc"), "metawork.rc"),
-        .include_paths = &.{b.path("assets/icons")},
-    });
+    // An acceptance build trusts this key alone instead of app.zon's: its
+    // updates come from a test feed signed with the matching private key.
+    // The packaging scripts set it with --update-test-key and name what they
+    // build *-updatetest, which no release step publishes.
+    const update_test_key = b.option([]const u8, "update-test-key", "Trust only this base64 Ed25519 public key for updates (acceptance builds)");
     const frontend_dist = b.option([]const u8, "frontend-dist", "Built Renderer assets for this artifact");
     const frontend_assets = b.addInstallDirectory(.{
         .source_dir = if (frontend_dist) |path| .{ .cwd_relative = path } else b.path("frontend/dist"),
@@ -83,22 +75,35 @@ pub fn build(b: *std.Build) void {
     // Reserve space so that the new load command cannot overwrite __text.
     if (app_target.os.tag == .macos and app_target.cpu.arch == .x86_64)
         artifacts.exe.headerpad_size = 0x1000;
+    // An installer places the built-in Skills in the application's resources
+    // (app.zon); a build installs them at the same place relative to its
+    // executable, which is where the application looks for them
+    // (src/app/office_skill_root.zig).
+    const builtin_skills = b.addInstallDirectory(.{
+        .source_dir = b.path("src/product/skill/builtin"),
+        .install_dir = .prefix,
+        .install_subdir = if (app_target.os.tag == .macos) "Resources/skills" else "resources/skills",
+    });
+    b.getInstallStep().dependOn(&builtin_skills.step);
     const target_id = agentCoreTargetId(app_target);
     const bundle = agentcore_bundle.resolve(b, target_id, app_target.os.tag);
-    const office_skill_shell_step = b.step("build-office-skill-shell", "Build canonical Core materialized Office Skill qualification");
     for (bundle.runtime_files) |file| {
         const install = b.addInstallBinFile(.{ .cwd_relative = file }, std.fs.path.basename(file));
         b.getInstallStep().dependOn(&install.step);
-        office_skill_shell_step.dependOn(&install.step);
     }
-    const distribution = b.option(bool, "distribution", "Build an installed distribution") orelse false;
+    // The release build is the installed distribution; no other build is.
+    const distribution = artifact == .release;
     var code: u8 = 0;
     const output = b.runAllowFail(&.{ "git", "-C", b.pathFromRoot("."), "rev-parse", "--verify", "HEAD" }, &code, .ignore) catch "";
     const commit = std.mem.trim(u8, output, " \r\n");
-    if (distribution and commit.len != 40) @panic("distribution requires a full build commit");
-    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks, distribution, commit);
+    if (distribution and commit.len != 40) @panic("the release build requires a full build commit");
+    if (update_test_key) |key| {
+        if (!distribution) @panic("-Dupdate-test-key needs -Dartifact=release");
+        if (!updateKeyShaped(key)) @panic("-Dupdate-test-key must be a base64 Ed25519 public key");
+    }
+    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, update_test_key, distribution, commit);
     const test_modules = if (artifacts.tests.root_module != artifacts.exe.root_module)
-        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks, distribution, commit)
+        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, update_test_key, distribution, commit)
     else
         modules;
     const logging = existingImport(test_modules.app, "app_logging");
@@ -143,6 +148,33 @@ pub fn build(b: *std.Build) void {
     }));
     component_test_step.dependOn(&component_state_tests.step);
     artifacts.tests.step.dependOn(&component_state_tests.step);
+    // Cross-task memory: the format on its own, and the store against the
+    // fs engine Application composes, from a test root (Product links no
+    // engine).
+    const memory_step = b.step("test-product-memory", "Run the memory format and store tests");
+    const memory_format_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-product-memory",
+        .root_module = existingImport(test_modules.app, "metawork_product_memory"),
+    }));
+    memory_step.dependOn(&memory_format_tests.step);
+    artifacts.tests.step.dependOn(&memory_format_tests.step);
+    const memory_store_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/memory_store_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    const product_memory_module = existingImport(test_modules.app, "metawork_product_memory");
+    memory_store_module.addImport("metawork_product_memory", product_memory_module);
+    memory_store_module.addImport("config_file", existingImport(product_memory_module, "config_file"));
+    memory_store_module.addImport("metawork_fs_engine", existingImport(test_modules.app, "metawork_fs_engine"));
+    // The log contract the store records through, so its test sink fits.
+    memory_store_module.addImport("metawork_log_contract", existingImport(product_memory_module, "metawork_log_contract"));
+    const memory_store_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-memory-store", .root_module = memory_store_module }));
+    memory_step.dependOn(&memory_store_tests.step);
+    artifacts.tests.step.dependOn(&memory_store_tests.step);
+    // The Bridge replies Settings reads, and the data-directory protection.
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-memory-bridge", .root_module = test_modules.bridge, .filters = &.{"memory replies"} })).step);
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-memory", .root_module = test_modules.app, .filters = &.{"every registered directory is closed"} })).step);
     // The Foundation fs family's own tests. Application composes its own
     // engine in wireAgentCore, without fault points.
     const metawork_fs_contract = b.createModule(.{
@@ -191,19 +223,7 @@ pub fn build(b: *std.Build) void {
     fs_process_tests.setEnvironmentVariable("METAWORK_FS_FIXTURE", b.getInstallPath(.bin, fs_fixture_name));
     fs_step.dependOn(&fs_process_tests.step);
     artifacts.tests.step.dependOn(&fs_process_tests.step);
-    const installed_host = b.addRunArtifact(b.addTest(.{
-        .name = "metawork-installed-host",
-        .root_module = test_modules.app,
-        .filters = &.{"single-instance registry resolves"},
-    }));
-    installed_host.has_side_effects = true; // Reads the current user's real installation.
-    const installed_host_step = b.step("test-installed-host", "Verify the installed Windows Host through its registry entry");
-    installed_host_step.dependOn(&installed_host.step);
 
-    const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
-    const run_update_tests = b.addRunArtifact(update_tests);
-    b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
-    artifacts.tests.step.dependOn(&run_update_tests.step);
     const feedback_tests = b.addTest(.{ .name = "metawork-feedback", .root_module = test_modules.product_feedback });
     const run_feedback_tests = b.addRunArtifact(feedback_tests);
     const feedback_step = b.step("test-feedback", "Run Product feedback report format and Application upload tests");
@@ -213,6 +233,11 @@ pub fn build(b: *std.Build) void {
     const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    const web_sites_step = b.step("test-web-sites", "Run the local web site server, its request rules and its port registry");
+    web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
+    const web_pages_step = b.step("test-web-pages", "Run the Task panel's web pages: their views, policy and Bridge requests");
+    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-pages", .root_module = test_modules.app, .filters = &.{"web pages"} })).step);
+    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-web-pages-bridge", .root_module = test_modules.bridge, .filters = &.{ "web page", "Dispatcher validates authority", "external link validation", "Output action Bridge" } })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);
@@ -223,13 +248,6 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
-    const office_app_tests = b.addTest(.{
-        .name = "metawork-office-resources",
-        .root_module = test_modules.app,
-        .filters = &.{"full Office resources"},
-    });
-    const office_resources_step = b.step("test-office-resources", "Verify Office resource publication and complete Skill entries");
-    office_resources_step.dependOn(&b.addRunArtifact(office_app_tests).step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
@@ -246,7 +264,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "metawork_app_single_instance_compat", "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_app_identity", "metawork_http_transport", "office_input_lock" }) |name|
+    for ([_][]const u8{ "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_app_identity", "metawork_http_transport", "metawork_fs_contract", "office_input_lock" }) |name|
         office_host_module.addImport(name, existingImport(test_modules.app, name));
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| office_host_module.addFrameworkPath(.{
@@ -260,7 +278,6 @@ pub fn build(b: *std.Build) void {
     office_pipeline_options.addOptionPath("component_host", office_host.getEmittedBin());
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
-    office_pipeline_options.addOption([]const u8, "office_archive", b.pathFromRoot("src/app/office-skills.tar.gz"));
     const office_pipeline_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/office_pipeline_test.zig"),
         .target = test_modules.app.resolved_target,
@@ -268,6 +285,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = bundle.link_libc,
     });
     office_pipeline_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    office_pipeline_cases.addImport("config_file", existingImport(test_modules.product_workspace_configuration, "config_file"));
     office_pipeline_cases.addOptions("office_pipeline_options", office_pipeline_options);
     const managed_shell_test = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-component-shell", .root_module = office_pipeline_cases, .filters = &.{"Office component production Bash"} }));
     managed_shell_test.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
@@ -275,6 +293,36 @@ pub fn build(b: *std.Build) void {
     const office_pipeline_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-pipeline", .root_module = office_pipeline_cases }));
     office_pipeline_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
     b.step("test-office-pipeline", "Run canonical Core and Product Office event pipeline qualification").dependOn(&office_pipeline_tests.step);
+    // A Task's Office request with real Core, a local provider and the real
+    // component installer (the real installation needs METAWORK_OFFICE_INPUT_DIR).
+    const office_request_component = b.createModule(.{
+        .root_source_file = b.path("src/app/office_component.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = true,
+    });
+    for ([_][]const u8{ "metawork_product_office_component", "metawork_log_contract", "metawork_http_transport", "office_input_lock" }) |name|
+        office_request_component.addImport(name, existingImport(test_modules.app, name));
+    if (test_modules.app.resolved_target.?.result.os.tag == .macos)
+        office_request_component.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
+    const office_request_options = b.addOptions();
+    office_request_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office request fixture"));
+    office_request_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_request.mjs"));
+    const office_request_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/office_request_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    office_request_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    office_request_cases.addImport("app_office_component", office_request_component);
+    office_request_cases.addImport("office_input_lock", existingImport(test_modules.app, "office_input_lock"));
+    office_request_cases.addImport("metawork_product_office_component", existingImport(test_modules.app, "metawork_product_office_component"));
+    office_request_cases.addOptions("office_request_options", office_request_options);
+    const office_request_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-request", .root_module = office_request_cases }));
+    office_request_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
+    b.step("test-office-request", "Run a Task's Office request through real Core, a local provider and the component installer").dependOn(&office_request_tests.step);
+    artifacts.tests.step.dependOn(&office_request_tests.step);
     const skill_resource_tests = b.addRunArtifact(b.addTest(.{
         .name = "metawork-skill-resource-context",
         .root_module = office_pipeline_cases,
@@ -296,14 +344,214 @@ pub fn build(b: *std.Build) void {
     const instructions_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-instructions-pipeline", .root_module = instructions_cases }));
     b.step("test-instructions-pipeline", "Run canonical Core and Product user instruction delivery against a local provider").dependOn(&instructions_tests.step);
     artifacts.tests.step.dependOn(&instructions_tests.step);
-    const office_skill_shell = b.addExecutable(.{ .name = "office-skill-shell", .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/office_skill_shell.zig"),
+    const review_handoff_options = b.addOptions();
+    review_handoff_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the review handoff provider fixture"));
+    review_handoff_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/review_handoff_provider.mjs"));
+    const review_handoff_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/review_handoff_test.zig"),
         .target = test_modules.app.resolved_target,
         .optimize = test_modules.app.optimize,
         .link_libc = bundle.link_libc,
-    }) });
-    office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
-    office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
+    });
+    review_handoff_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    review_handoff_cases.addOptions("review_handoff_options", review_handoff_options);
+    const review_handoff_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-review-handoff", .root_module = review_handoff_cases }));
+    b.step("test-review-handoff", "Run canonical Core and Product automatic review handing a denied step to a person against a local provider").dependOn(&review_handoff_tests.step);
+    artifacts.tests.step.dependOn(&review_handoff_tests.step);
+    const stall_gate_options = b.addOptions();
+    stall_gate_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the stall gate provider fixture"));
+    stall_gate_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/stall_gate_provider.mjs"));
+    const stall_gate_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/stall_gate_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    stall_gate_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    stall_gate_cases.addOptions("stall_gate_options", stall_gate_options);
+    const stall_gate_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-stall-gate", .root_module = stall_gate_cases }));
+    b.step("test-stall-gate", "Run canonical Core and Product stall_gate enforcement against a local provider").dependOn(&stall_gate_tests.step);
+    artifacts.tests.step.dependOn(&stall_gate_tests.step);
+    const model_retry_options = b.addOptions();
+    model_retry_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the model retry provider fixture"));
+    model_retry_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/model_retry_provider.mjs"));
+    const model_retry_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/model_retry_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    model_retry_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    model_retry_cases.addOptions("model_retry_options", model_retry_options);
+    const model_retry_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-model-retry", .root_module = model_retry_cases }));
+    b.step("test-model-retry", "Run canonical Core and Product retry of a failed model request against a local provider").dependOn(&model_retry_tests.step);
+    artifacts.tests.step.dependOn(&model_retry_tests.step);
+    const goal_options = b.addOptions();
+    goal_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the goal provider fixture"));
+    goal_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/goal_provider.mjs"));
+    const goal_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/goal_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    goal_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    goal_cases.addOptions("goal_options", goal_options);
+    const goal_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-goal", .root_module = goal_cases }));
+    b.step("test-goal", "Run a goal and what ends it over canonical Core and Product against a local provider").dependOn(&goal_tests.step);
+    artifacts.tests.step.dependOn(&goal_tests.step);
+    const edit_after_restore_options = b.addOptions();
+    edit_after_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the edit after restore provider fixture"));
+    edit_after_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const edit_after_restore_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/edit_after_restore_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    edit_after_restore_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    edit_after_restore_cases.addOptions("edit_after_restore_options", edit_after_restore_options);
+    const edit_after_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-edit-after-restore", .root_module = edit_after_restore_cases }));
+    b.step("test-edit-after-restore", "Run canonical Core and Product edit of an earlier message after a compaction and a restore against a local provider").dependOn(&edit_after_restore_tests.step);
+    artifacts.tests.step.dependOn(&edit_after_restore_tests.step);
+    const saved_checkpoint_options = b.addOptions();
+    saved_checkpoint_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the saved checkpoint provider fixture"));
+    saved_checkpoint_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const saved_checkpoint_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/saved_checkpoint_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    saved_checkpoint_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    saved_checkpoint_cases.addOptions("saved_checkpoint_options", saved_checkpoint_options);
+    const saved_checkpoint_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-saved-checkpoint", .root_module = saved_checkpoint_cases }));
+    b.step("test-saved-checkpoint", "Run canonical Core's whole export of a saved Session back into its saved conversation against a local provider").dependOn(&saved_checkpoint_tests.step);
+    artifacts.tests.step.dependOn(&saved_checkpoint_tests.step);
+    // Another product that shares saved sessions. AgentCore's settings belong
+    // to a process, so it is one of its own.
+    const shared_peer_module = b.createModule(.{
+        .root_source_file = b.path("tests/support/shared_session_peer.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_peer_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    const shared_peer = b.addExecutable(.{ .name = "metawork-shared-session-peer", .root_module = shared_peer_module });
+    const shared_sessions = b.createModule(.{
+        .root_source_file = b.path("tests/support/shared_sessions.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_sessions.addImport("lifecycle_fixture", lifecycle_fixture);
+    const shared_restore_options = b.addOptions();
+    shared_restore_options.addOptionPath("peer_path", shared_peer.getEmittedBin());
+    shared_restore_options.addOption([]const u8, "conversation_lost", @embedFile("frontend/src/contracts/__fixtures__/conversation-lost.fixture"));
+    shared_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the shared restore provider fixture"));
+    shared_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    shared_restore_options.addOption([]const u8, "connector_path", b.pathFromRoot("tests/fixtures/mcp_server.mjs"));
+    shared_restore_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
+    shared_restore_options.addOption([]const u8, "mp3_path", b.pathFromRoot("tests/fixtures/generated-audio.mp3"));
+    shared_restore_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
+    shared_restore_options.addOption([]const u8, "docx_path", b.pathFromRoot("tests/fixtures/office/read/pages.docx"));
+    const shared_restore_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/shared_restore_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_restore_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    shared_restore_cases.addImport("shared_sessions", shared_sessions);
+    shared_restore_cases.addOptions("shared_restore_options", shared_restore_options);
+    const shared_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-restore", .root_module = shared_restore_cases }));
+    // The options alone tie the peer to its tests only after this function, too
+    // late for agentcore_bundle.useBundledUbsan to find it.
+    shared_restore_tests.step.dependOn(&shared_peer.step);
+    b.step("test-shared-restore", "Run canonical Core's answers to opening a conversation two products share against a local provider").dependOn(&shared_restore_tests.step);
+    artifacts.tests.step.dependOn(&shared_restore_tests.step);
+    const shared_session_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/shared_session_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_session_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    shared_session_cases.addImport("shared_sessions", shared_sessions);
+    shared_session_cases.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
+    shared_session_cases.addOptions("shared_session_options", shared_restore_options);
+    shared_session_cases.addImport("app_execution_client", test_modules.app_execution_client);
+    shared_session_cases.addImport("app_execution_host", test_modules.app_execution_host);
+    // The first message of a new Task comes from the interface itself, through
+    // the Bridge.
+    shared_session_cases.addImport("metawork_bridge", test_modules.bridge);
+    shared_session_cases.addImport("native_sdk", existingImport(test_modules.bridge, "native_sdk"));
+    shared_session_cases.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
+    shared_session_cases.addImport("metawork_mcp_platform", test_modules.mcp_platform);
+    shared_session_cases.addImport("metawork_product_mcp", test_modules.product_mcp);
+    shared_session_cases.addImport("image_output", test_modules.image_output);
+    shared_session_cases.addImport("media_job_output", test_modules.media_job_output);
+    shared_session_cases.addImport("app_output_file", test_modules.output_file);
+    shared_session_cases.addImport("product_control_file_preview", test_modules.product_control_file_preview);
+    for ([_][]const u8{ "office_reader", "metawork_fs_engine" }) |name|
+        shared_session_cases.addImport(name, existingImport(test_modules.app, name));
+    const shared_renderer_options = b.addOptions();
+    shared_renderer_options.addOption([]const u8, "app_path", b.pathFromRoot("tests/fixtures/renderer_app.mjs"));
+    shared_renderer_options.addOption([]const u8, "commands_path", b.pathFromRoot("tests/fixtures/renderer_commands.mjs"));
+    shared_renderer_options.addOption([]const u8, "pages_path", b.pathFromRoot("tests/fixtures/renderer_pages.mjs"));
+    shared_session_cases.addOptions("shared_renderer_options", shared_renderer_options);
+    const shared_session_step = b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider");
+    switch (sharedSessionShards(b)) {
+        .failed => |message| {
+            const fail = b.addFail(message);
+            shared_session_step.dependOn(&fail.step);
+            artifacts.tests.step.dependOn(&fail.step);
+        },
+        .ok => |shared_session_shards| {
+            // What the interface is made of, and a server that is started, are no input
+            // of the build otherwise.
+            var previous_compile: ?*std.Build.Step = null;
+            for ([_]struct { name: []const u8, filters: []const []const u8 }{
+                .{ .name = "metawork-shared-session-a", .filters = shared_session_shards.first },
+                .{ .name = "metawork-shared-session-b", .filters = shared_session_shards.second },
+            }) |shard| {
+                const compile = b.addTest(.{
+                    .name = shard.name,
+                    .root_module = shared_session_cases,
+                    .filters = shard.filters,
+                });
+                if (previous_compile) |prev| compile.step.dependOn(prev);
+                previous_compile = &compile.step;
+                const shared_session_tests = b.addRunArtifact(compile);
+                for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "tests/fixtures/renderer_pages.mjs", "tests/fixtures/mcp_server.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
+                    shared_session_tests.addFileInput(b.path(path));
+                shared_session_step.dependOn(&shared_session_tests.step);
+                artifacts.tests.step.dependOn(&shared_session_tests.step);
+            }
+        },
+    }
+    const storage_cleanup = b.createModule(.{
+        .root_source_file = b.path("src/app/storage_cleanup.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_log_contract", "metawork_product_control", "metawork_product_task", "metawork_product_workspace", "metawork_thread" }) |name|
+        storage_cleanup.addImport(name, existingImport(test_modules.app, name));
+    const deleted_task_output_options = b.addOptions();
+    deleted_task_output_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the deleted Task provider fixture"));
+    deleted_task_output_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/long_output_provider.mjs"));
+    const deleted_task_output_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/deleted_task_output_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    deleted_task_output_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    deleted_task_output_cases.addImport("app_storage_cleanup", storage_cleanup);
+    deleted_task_output_cases.addOptions("deleted_task_output_options", deleted_task_output_options);
+    const deleted_task_output_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-deleted-task-output", .root_module = deleted_task_output_cases }));
+    b.step("test-deleted-task-output", "Run canonical Core, Product and the storage cleaner over a deleted Task's long results against a local provider").dependOn(&deleted_task_output_tests.step);
+    artifacts.tests.step.dependOn(&deleted_task_output_tests.step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{
@@ -317,25 +565,45 @@ pub fn build(b: *std.Build) void {
     const image_tests = b.addTest(.{ .name = "metawork-generate-image-unit", .root_module = image_unit });
     const image_unit_run = b.addRunArtifact(image_tests);
     b.step("test-generate-image-unit", "Run GenerateImage codec and argument tests").dependOn(&image_unit_run.step);
-    const video_unit = b.createModule(.{
-        .root_source_file = b.path("src/agent/generate_video.zig"),
+    for ([_][3][]const u8{
+        .{ "src/agent/generate_video.zig", "video", "GenerateVideo" },
+        .{ "src/agent/generate_audio.zig", "audio", "GenerateAudio" },
+    }) |tool| {
+        const media_job_unit = b.createModule(.{
+            .root_source_file = b.path(tool[0]),
+            .target = test_modules.agent.resolved_target,
+            .optimize = test_modules.agent.optimize,
+            .link_libc = bundle.link_libc,
+        });
+        media_job_unit.addImport("agent_present_files", test_modules.agent_present_files);
+        media_job_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
+        media_job_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
+        media_job_unit.addImport("metawork_audio_format", test_modules.metawork_audio_format);
+        media_job_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
+        const media_job_unit_run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("metawork-generate-{s}-unit", .{tool[1]}), .root_module = media_job_unit }));
+        b.step(b.fmt("test-generate-{s}-unit", .{tool[1]}), b.fmt("Run {s} model-facing contract tests", .{tool[2]})).dependOn(&media_job_unit_run.step);
+    }
+    const mcp_manage_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/mcp_manage.zig"),
         .target = test_modules.agent.resolved_target,
         .optimize = test_modules.agent.optimize,
-        .link_libc = bundle.link_libc,
     });
-    video_unit.addImport("agent_file_delivery", test_modules.agent_file_delivery);
-    video_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
-    video_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
-    video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
-    const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
-    b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
-    const mcp_install_unit = b.createModule(.{
-        .root_source_file = b.path("src/agent/mcp_install.zig"),
+    const mcp_manage_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-manage", .root_module = mcp_manage_unit }));
+    b.step("test-mcp-manage", "Run ManageMcp model-facing contract tests").dependOn(&mcp_manage_tests.step);
+    const scheduled_tasks_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/scheduled_tasks.zig"),
         .target = test_modules.agent.resolved_target,
         .optimize = test_modules.agent.optimize,
     });
-    const mcp_install_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-installation", .root_module = mcp_install_unit }));
-    b.step("test-mcp-installation", "Run structured MCP installation request tests").dependOn(&mcp_install_tests.step);
+    const scheduled_tasks_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-scheduled-tasks-tool", .root_module = scheduled_tasks_unit }));
+    b.step("test-scheduled-tasks-tool", "Run ManageScheduledTasks model-facing contract tests").dependOn(&scheduled_tasks_tests.step);
+    const manage_memory_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/manage_memory.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const manage_memory_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-manage-memory-tool", .root_module = manage_memory_unit }));
+    memory_step.dependOn(&manage_memory_tests.step);
     const read_office_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/read_office.zig"),
         .target = test_modules.agent.resolved_target,
@@ -343,6 +611,13 @@ pub fn build(b: *std.Build) void {
     });
     const read_office_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-read-office-unit", .root_module = read_office_unit }));
     b.step("test-read-office-unit", "Run ReadOffice argument, schema and failure message tests").dependOn(&read_office_unit_run.step);
+    const python_runtime_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/load_python_runtime.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const python_runtime_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-python-runtime-unit", .root_module = python_runtime_unit }));
+    b.step("test-python-runtime-unit", "Run LoadPythonRuntime schema and answer tests").dependOn(&python_runtime_unit_run.step);
     const image_codec_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/image_generation.zig"),
         .target = test_modules.agent.resolved_target,
@@ -352,6 +627,7 @@ pub fn build(b: *std.Build) void {
     image_codec_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
     image_codec_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
     artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
+    artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     const image_codec_tests = b.addTest(.{ .name = "metawork-image-generation-unit", .root_module = image_codec_unit });
     const image_codec_run = b.addRunArtifact(image_codec_tests);
     b.step("test-image-generation-unit", "Run bounded Images Generation tests").dependOn(&image_codec_run.step);
@@ -362,56 +638,32 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{"SDK consumption"},
     });
-    b.step("test-sdk-consumption", "Run Application Native SDK effect bindings")
-        .dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
+    const sdk_consumption_step = b.step("test-sdk-consumption", "Run Application Native SDK effect bindings");
+    sdk_consumption_step.dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
+    sdk_consumption_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-credential-failure", .root_module = test_modules.app_credential_failure })).step);
     const dialog_step = b.step("test-native-dialogs", "Run asynchronous dialog ports, continuations and cancellation");
     dialog_step.dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-mcp", .root_module = test_modules.app, .filters = &.{ "MCP asynchronous", "MCP Application" } })).step);
     const dialog_bridge_tests = b.addTest(.{ .name = "metawork-dialog-bridge", .root_module = test_modules.bridge, .filters = &.{ "dialog", "Skill import admission", "unified add", "Output action Bridge", "Automatic Workspace root Bridge", "Dispatcher validates authority" } });
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
-    const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    // What the runner of each build trusts: the release build hands updates
+    // to the Native SDK; no other build does.
     const distribution_updates = b.createModule(.{
         .root_source_file = b.path("tests/integration/distribution_updates.zig"),
         .target = modules.app.resolved_target,
         .optimize = modules.app.optimize,
     });
     distribution_updates.addImport("runner_manifest", existingImport(existingImport(artifacts.exe.root_module, "runner"), "app_manifest_zon"));
-    distribution_updates.addImport("metawork_app", modules.app);
     distribution_updates.addImport("app_identity", existingImport(modules.app, "metawork_app_identity"));
-    b.step("test-distribution-updates", "Verify the distribution runner and browser download handoff")
+    b.step("test-distribution-updates", "Verify which builds hand updates to the Native SDK updater")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-distribution-updates", .root_module = distribution_updates })).step);
-    if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
-        const receipt_module = b.createModule(.{
-            .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
-            .target = modules.app.resolved_target,
-            .optimize = test_modules.app.optimize,
-        });
-        // Use the SDK's desktop link configuration for the actual AppKit backend.
-        receipt_module.addImport("desktop", artifacts.exe.root_module);
-        receipt_module.addImport("metawork_app", modules.app);
-        receipt_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
-        const receipt_child = b.addTest(.{
-            .name = "metawork-macos-install-receipt",
-            .root_module = receipt_module,
-            .filters = &.{"startup with a macOS SDK install receipt"},
-        });
-        const receipts = b.addSystemCommand(&.{"node"});
-        receipts.addFileArg(b.path("tests/integration/macos_install_receipts.mjs"));
-        receipts.addArtifactArg(receipt_child);
-        update_host_step.dependOn(&receipts.step);
-        artifacts.tests.step.dependOn(&receipts.step);
-    }
-    update_host_step.dependOn(&run_update_tests.step);
-    update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-control", .root_module = test_modules.product_control_runtime, .filters = &.{ "updates", "snapshot serializer matches", "Automatic Workspace snapshot exposes" } })).step);
-    update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-host", .root_module = test_modules.app, .filters = &.{"updates"} })).step);
-    update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-bridge", .root_module = test_modules.bridge, .filters = &.{ "updates", "Dispatcher validates authority" } })).step);
     const window_chrome_tests = b.addTest(.{
         .name = "metawork-window-chrome",
         .root_module = test_modules.app,
         .filters = &.{ "window", "Window", "titlebar", "resize", "disconnect", "refresh" },
     });
-    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome, compatibility and Bridge tests");
+    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome and Bridge tests");
     window_chrome_step.dependOn(&b.addRunArtifact(window_chrome_tests).step);
     const window_chrome_bridge_tests = b.addTest(.{
         .name = "metawork-window-chrome-bridge",
@@ -426,28 +678,31 @@ pub fn build(b: *std.Build) void {
         bundle.link_libc,
         &artifacts.tests.step,
     );
-    const multimodal_probe = b.addExecutable(.{
-        .name = "metawork-agent-multimodal-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/probes/agent-multimodal-test.zig"),
-            .target = test_modules.agent.resolved_target,
-            .optimize = test_modules.agent.optimize,
-            .link_libc = bundle.link_libc,
-        }),
+    const full_access_options = b.addOptions();
+    full_access_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the full_access provider fixture"));
+    full_access_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/full_access_provider.mjs"));
+    const full_access_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/full_access_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
     });
-    multimodal_probe.root_module.addImport("metawork_agent", test_modules.agent);
-    const multimodal_run = b.addRunArtifact(multimodal_probe);
-    if (b.args) |args| multimodal_run.addArgs(args);
-    b.step("test-agent-multimodal", "Run Agent multimodal acceptance against the provider fixture")
-        .dependOn(&multimodal_run.step);
+    full_access_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    full_access_cases.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
+    full_access_cases.addOptions("full_access_options", full_access_options);
+    const full_access_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-full-access", .root_module = full_access_cases }));
+    b.step("test-full-access", "Run canonical Core and Product full_access permission policy against a local provider").dependOn(&full_access_tests.step);
+    artifacts.tests.step.dependOn(&full_access_tests.step);
     addMcpConnectorTests(b, test_modules, bundle.link_libc);
     addMcpStdioTests(b, test_modules, bundle.link_libc);
     addMcpHttpTests(b, test_modules, bundle.link_libc);
     const envelope_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-agent-mcp-envelope", .root_module = test_modules.agent_mcp_envelope }));
     b.step("test-mcp-envelope", "Run bounded MCP routing tests").dependOn(&envelope_tests.step);
+    const tool_observation_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-agent-mcp-tool-observation", .root_module = test_modules.agent_mcp_tool_observation }));
+    b.step("test-mcp-tool-observation", "Run the tests of what MCP listings declare of their tools").dependOn(&tool_observation_tests.step);
     addMcpRuntimeTests(b, test_modules, bundle.link_libc);
     addMcpCatalogTests(b, test_modules, bundle.link_libc);
-    artifacts.tests.step.dependOn(addMcpConfigurationTests(b, test_modules, bundle.link_libc));
+    addMcpConfigurationTests(b, test_modules, bundle.link_libc);
     addProductMcpStateTests(b, test_modules, bundle.link_libc);
     addProductMcpPolicyTests(b, test_modules, bundle.link_libc);
     addProductMcpViewTests(b, test_modules, bundle.link_libc);
@@ -457,11 +712,6 @@ pub fn build(b: *std.Build) void {
     addMcpOauthTests(b, test_modules, bundle.link_libc);
     addMcpAppTests(b, test_modules, bundle.link_libc);
     addProductControlMcpTests(b, test_modules, bundle.link_libc);
-    artifacts.tests.step.dependOn(addMcpInteropTests(
-        b,
-        test_modules,
-        bundle.link_libc,
-    ));
     const module_tests = [_]struct {
         name: []const u8,
         root_module: *std.Build.Module,
@@ -471,6 +721,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-agent-protocol-adapter", .root_module = test_modules.product_agent_protocol_adapter },
         .{ .name = "metawork-account-contract", .root_module = test_modules.account_contract },
         .{ .name = "metawork-account-summary", .root_module = test_modules.account_summary },
+        .{ .name = "metawork-account-avatar", .root_module = test_modules.account_avatar },
         .{ .name = "metawork-account-oauth", .root_module = test_modules.account_oauth },
         .{ .name = "metawork-metask-client", .root_module = test_modules.metask_client },
         .{ .name = "metawork-account-credential-store", .root_module = test_modules.account_credential_store },
@@ -481,6 +732,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-account-loopback", .root_module = test_modules.account_loopback },
         .{ .name = "metawork-oauth-loopback-transport", .root_module = test_modules.metawork_oauth_loopback_transport },
         .{ .name = "metawork-select-start", .root_module = existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start") },
+        .{ .name = "metawork-thread", .root_module = existingImport(test_modules.app_execution_server, "metawork_thread") },
         .{ .name = "metawork-http-memory", .root_module = existingImport(test_modules.app, "metawork_http_memory") },
         .{ .name = "metawork-http-transport", .root_module = existingImport(test_modules.app, "metawork_http_transport") },
         .{ .name = "metawork-http-sse", .root_module = existingImport(test_modules.agent_mcp_http, "metawork_http_sse") },
@@ -497,6 +749,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-automation-enabled", .root_module = test_modules.automation_enabled },
         .{ .name = "metawork-bridge", .root_module = test_modules.bridge },
         .{ .name = "metawork-agent-mcp-connector", .root_module = test_modules.agent_mcp_connector },
+        .{ .name = "metawork-agent-mcp-tool-observation", .root_module = test_modules.agent_mcp_tool_observation },
         .{ .name = "metawork-agent-model-binding", .root_module = test_modules.agent_model_binding },
         .{ .name = "metawork-agent-completion", .root_module = test_modules.agent_completion },
         .{ .name = "metawork-product-permission-review", .root_module = test_modules.product_permission_review },
@@ -515,16 +768,22 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-agent-link", .root_module = test_modules.agent_link },
         .{ .name = "metawork-app-execution-mode", .root_module = test_modules.app_execution_mode },
         .{ .name = "metawork-app-execution-host", .root_module = test_modules.app_execution_host },
+        .{ .name = "metawork-app-execution-supervision", .root_module = test_modules.app_execution_supervision },
+        .{ .name = "metawork-commit-headroom", .root_module = existingImport(test_modules.app_execution_supervision, "metawork_commit_headroom") },
+        .{ .name = "metawork-loopback-listen", .root_module = existingImport(test_modules.app, "metawork_loopback_listen") },
         .{ .name = "metawork-app-process-spawn", .root_module = test_modules.app_process_spawn },
-        .{ .name = "metawork-agent-file-delivery", .root_module = test_modules.agent_file_delivery },
+        .{ .name = "metawork-app-credential-failure", .root_module = test_modules.app_credential_failure },
+        .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
         .{ .name = "metawork-product-attachment", .root_module = test_modules.product_attachment },
         .{ .name = "metawork-product-control", .root_module = test_modules.product_control_runtime },
+        .{ .name = "metawork-product-control-account-projection", .root_module = test_modules.product_control_account_projection },
         .{ .name = "metawork-product-control-executor", .root_module = test_modules.product_control_executor },
         .{ .name = "metawork-product-control-file-preview", .root_module = test_modules.product_control_file_preview },
         .{ .name = "metawork-product-control-file-target", .root_module = test_modules.product_control_file_target },
         .{ .name = "metawork-product-control-media-source", .root_module = test_modules.product_control_media_source },
         .{ .name = "metawork-product-attachment-staging", .root_module = test_modules.product_attachment_staging },
         .{ .name = "metawork-product-workspace-automatic-root", .root_module = test_modules.product_workspace_automatic_root },
+        .{ .name = "metawork-product-config-file", .root_module = existingImport(test_modules.product_workspace_configuration, "config_file") },
         .{ .name = "metawork-product-workspace-configuration", .root_module = test_modules.product_workspace_configuration },
         .{ .name = "metawork-product-workspace", .root_module = test_modules.product_workspace_runtime },
         .{ .name = "metawork-app-image-output", .root_module = test_modules.image_output },
@@ -553,6 +812,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-task-checkpoint-store", .root_module = test_modules.product_task_checkpoint_store },
         .{ .name = "metawork-product-task-file-change-store", .root_module = test_modules.product_task_file_change_store },
         .{ .name = "metawork-product-task-checkpoint-record", .root_module = test_modules.product_task_checkpoint_record },
+        .{ .name = "metawork-product-task-shared-session", .root_module = test_modules.product_task_shared_session },
+        .{ .name = "metawork-product-task-sharing", .root_module = test_modules.product_task_sharing },
         .{ .name = "metawork-product-task-worker-lease", .root_module = test_modules.product_task_worker_lease },
         .{ .name = "metawork-product-task-agent-session", .root_module = test_modules.product_task_agent_session },
         .{ .name = "metawork-product-task-attachment", .root_module = test_modules.product_task_attachment },
@@ -572,6 +833,7 @@ pub fn build(b: *std.Build) void {
     const schedule_tests = b.step("test-product-schedule", "Run Schedule state, persistence and timer authority tests");
     const product_control_step = b.step("test-product-control", "Run the complete Product Control test root");
     const skill_runtime_step = b.step("test-product-skill-runtime", "Run Product Skill runtime and view tests");
+    const execution_supervision_step = b.step("test-execution-supervision", "Run the execution process start policy and commit headroom tests");
     for (module_tests) |spec| {
         spec.root_module.link_libc = bundle.link_libc;
         const tests = b.addTest(.{ .name = spec.name, .root_module = spec.root_module });
@@ -584,6 +846,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-instructions", "Run the user instruction file reading and editing tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.agent_link)
             b.step("test-agent-link", "Run the execution link frame, registry and channel tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.agent_session)
+            b.step("test-agent-session", "Run the Agent Session unit tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_runtime or spec.root_module == test_modules.product_skill_view)
             skill_runtime_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_policy)
@@ -594,12 +858,20 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-persistence", "Run Product Task history codec and restore tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_runtime)
             b.step("test-product-task-runtime", "Run Product Task runtime kernel tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_agent_session)
+            b.step("test-product-task-agent-session", "Run Product Task Session binding and Conversation numbering tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_sharing)
+            b.step("test-product-task-sharing", "Run the rules of a conversation shared with other products").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_policy)
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_terminal)
             b.step("test-product-task-terminal", "Run the Run terminal legality rules").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_view)
+            b.step("test-product-task-view", "Run Product Task view encoding tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_control_account_projection)
+            product_control_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_control_runtime) {
             product_control_step.dependOn(&b.addRunArtifact(tests).step);
             const audit = b.addTest(.{
@@ -615,22 +887,37 @@ pub fn build(b: *std.Build) void {
             });
             b.step("test-product-ownership", "Run the Product ownership type guards (G1, G6, G7) and characterization tables").dependOn(&b.addRunArtifact(ownership).step);
         }
+        if (spec.root_module == test_modules.output_file) {
+            const output_file_step = b.step("test-output-file", "Run Workspace output file tests, and what the end of a Run makes of missing ones");
+            output_file_step.dependOn(&b.addRunArtifact(tests).step);
+            output_file_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-delivery", .root_module = test_modules.app, .filters = &.{ "Application file delivery", "media Workspace probe" } })).step);
+        }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.metawork_oauth_loopback_transport)
             b.step("test-oauth-loopback-transport", "Run real OAuth callback concurrency and cancellation tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.app_execution_supervision or spec.root_module == existingImport(test_modules.app_execution_supervision, "metawork_commit_headroom"))
+            execution_supervision_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start"))
             b.step("test-select-start", "Run partial Select registration cleanup tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == existingImport(test_modules.app, "metawork_loopback_listen"))
+            b.step("test-loopback-listen", "Run the exclusive loopback listener tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == existingImport(test_modules.app_execution_server, "metawork_thread"))
+            b.step("test-thread", "Run the reserved-stack thread start tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.app, "metawork_http_transport"))
             b.step("test-http-transport", "Run shared HTTP execution and resource tests").dependOn(&b.addRunArtifact(tests).step);
     }
+    // Both measurements are tests and build over the test modules: the normal
+    // graph compiles them in its own Debug, and each measurement runs in the
+    // mode its `-Doptimize` names (docs/validation.md). Over the executable's
+    // modules a build without the flag made the graph compile them ReleaseFast.
     const projection_performance_module = b.createModule(.{
         .root_source_file = b.path("tests/product/projection_performance_test.zig"),
-        .target = modules.product_control.resolved_target.?,
-        .optimize = modules.product_control.optimize.?,
+        .target = test_modules.product_control.resolved_target.?,
+        .optimize = test_modules.product_control.optimize.?,
     });
-    projection_performance_module.addImport("metawork_product_control", modules.product_control);
-    projection_performance_module.addImport("metawork_bridge", modules.bridge);
+    projection_performance_module.addImport("metawork_product_control", test_modules.product_control);
+    projection_performance_module.addImport("metawork_bridge", test_modules.bridge);
     projection_performance_module.link_libc = bundle.link_libc;
     const projection_performance_tests = b.addTest(.{
         .root_module = projection_performance_module,
@@ -642,12 +929,13 @@ pub fn build(b: *std.Build) void {
     b.step("test-projection-performance", "Measure legal maximum scoped Product presentation budgets").dependOn(&b.addRunArtifact(projection_performance_tests).step);
     const skill_import_measurement_module = b.createModule(.{
         .root_source_file = b.path("tests/product/skill_import_performance_test.zig"),
-        .target = modules.product_control.resolved_target.?,
-        .optimize = modules.product_control.optimize.?,
+        .target = test_modules.product_control.resolved_target.?,
+        .optimize = test_modules.product_control.optimize.?,
     });
-    skill_import_measurement_module.addImport("metawork_product_control", modules.product_control);
-    skill_import_measurement_module.addImport("product_skill_management", modules.product_skill_management);
-    skill_import_measurement_module.addImport("product_skill_package", modules.product_skill_package);
+    skill_import_measurement_module.addImport("metawork_product_control", test_modules.product_control);
+    skill_import_measurement_module.addImport("product_skill_management", test_modules.product_skill_management);
+    skill_import_measurement_module.addImport("config_file", existingImport(test_modules.product_skill_management, "config_file"));
+    skill_import_measurement_module.addImport("product_skill_package", test_modules.product_skill_package);
     skill_import_measurement_module.link_libc = bundle.link_libc;
     const skill_import_measurement_tests = b.addTest(.{ .root_module = skill_import_measurement_module, .filters = &.{"Skill file lifecycle isolated measurements"} });
     artifacts.tests.step.dependOn(&skill_import_measurement_tests.step);
@@ -700,10 +988,10 @@ pub fn build(b: *std.Build) void {
     const control_view_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/product/control_view_test.zig"),
-            .target = modules.product_control.resolved_target.?,
-            .optimize = modules.product_control.optimize.?,
+            .target = test_modules.product_control.resolved_target.?,
+            .optimize = test_modules.product_control.optimize.?,
             .link_libc = bundle.link_libc,
-            .imports = &.{.{ .name = "metawork_product_control", .module = modules.product_control }},
+            .imports = &.{.{ .name = "metawork_product_control", .module = test_modules.product_control }},
         }),
     });
     const run_control_view_tests = b.addRunArtifact(control_view_tests);
@@ -712,12 +1000,14 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&run_control_view_tests.step);
     const file_preview_step = b.step("test-file-preview", "Run image container, preview lane and Product resource tests");
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.bridge, .filters = &.{"file preview"} })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-preview", .root_module = test_modules.app, .filters = &.{"file preview"} })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_preview })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_media_source })).step);
-    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_runtime, .filters = &.{ "file preview", "File Preview" } })).step);
-    for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_task_runtime, test_modules.product_control_runtime }) |module| {
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_runtime, .filters = &.{ "file preview", "File Preview", "both media tiers" } })).step);
+    for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_task_view, test_modules.product_task_runtime, test_modules.product_control_runtime }) |module| {
         product_views_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = module,
             .filters = &.{ "Product view", "Product Control snapshot serializer matches" },
@@ -742,7 +1032,7 @@ pub fn build(b: *std.Build) void {
     })).step);
     model_metadata_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = test_modules.bridge,
-        .filters = &.{ "complete model metadata", "Dispatcher validates authority" },
+        .filters = &.{ "complete model metadata", "Dispatcher validates authority", "a provider create" },
     })).step);
     const task_model_step = b.step("test-task-model-selection", "Run Task model intent, selection and strict Bridge tests");
     task_model_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_task_persistence })).step);
@@ -764,87 +1054,63 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-completion", "Run Completion codecs and typed failure regressions")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.agent_completion })).step);
-    // The identity table's own tests, and its refusal to compile a
-    // distribution whose runner id differs from the Bundle ID app.zon gives
-    // the installer and the signature: until the release identity switch, a
-    // release build cannot be packaged.
+    // The identity table's own tests, and its refusal to compile when
+    // app.zon names any identity but the release one (here another id):
+    // the installer, the signature and installed MetaWork all take it from
+    // there.
     const identity_step = b.step("test-identity", "Run the artifact identity table tests and its compile-time refusals");
     const app_identity_module = existingImport(test_modules.app, "metawork_app_identity");
     const identity_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-app-identity", .root_module = app_identity_module }));
     identity_step.dependOn(&identity_tests.step);
     artifacts.tests.step.dependOn(&identity_tests.step);
-    const unswitched_release_options = b.addOptions();
-    unswitched_release_options.addOption([]const u8, "kind", "release");
-    unswitched_release_options.addOption([]const u8, "commit", "0" ** 40);
-    unswitched_release_options.addOption(bool, "distribution", true);
-    unswitched_release_options.addOption(bool, "automatic_update_checks", false);
-    const unswitched_release_identity = b.createModule(.{
+    const other_manifest_options = b.addOptions();
+    other_manifest_options.addOption([]const u8, "kind", "development");
+    other_manifest_options.addOption([]const u8, "commit", "0" ** 40);
+    const other_manifest = b.addWriteFiles().add("other-app.zon", ".{ .id = \"com.metask.metawork.other\", .version = \"0.0.0\" }\n");
+    const other_manifest_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
         .target = test_modules.app.resolved_target,
         .optimize = test_modules.app.optimize,
     });
-    unswitched_release_identity.addImport("app_manifest_zon", existingImport(app_identity_module, "app_manifest_zon"));
-    unswitched_release_identity.addOptions("metawork_artifact_options", unswitched_release_options);
-    const unswitched_release_check = b.addObject(.{ .name = "identity-unswitched-release-distribution", .root_module = unswitched_release_identity });
-    unswitched_release_check.expect_errors = .{ .contains = "an installed distribution must run as the Bundle ID app.zon gives its installer and signature" };
-    identity_step.dependOn(&unswitched_release_check.step);
-    artifacts.tests.step.dependOn(&unswitched_release_check.step);
+    other_manifest_identity.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = other_manifest }));
+    other_manifest_identity.addOptions("metawork_artifact_options", other_manifest_options);
+    const other_manifest_check = b.addObject(.{ .name = "identity-other-manifest", .root_module = other_manifest_identity });
+    other_manifest_check.expect_errors = .{ .contains = "app.zon .id must be the release Bundle ID" };
+    identity_step.dependOn(&other_manifest_check.step);
+    artifacts.tests.step.dependOn(&other_manifest_check.step);
     const identity_migration_step = b.step("test-identity-migration", "Run the release identity migration and the history data root relocation tests");
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-identity-migration", .root_module = test_modules.app, .filters = &.{ "identity migration", "moved data root", "relocation fails" } })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-history-relocation", .root_module = test_modules.product_task_persistence, .filters = &.{"history relocation"} })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-models-credential-accounts", .root_module = test_modules.models_providers, .filters = &.{"credential accounts"} })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-credential-locators", .root_module = test_modules.product_mcp_configuration, .filters = &.{"credential locators are read"} })).step);
-    b.step("test-app-paths", "Verify Application canonical path allocation and artifact isolation")
-        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots" } })).step);
+    b.step("test-app-paths", "Verify Application canonical path allocation, artifact isolation and the data directory registry")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots", "registered directory", "protected data directory", "folders in the data directory", "shared sessions", "late sharing", "volume:", "the shared directory follows", "a home AgentCore would use" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
         .dependOn(&b.addRunArtifact(permission_review_tests).step);
-    const review_http_backend = b.createModule(.{ .root_source_file = b.path("src/app/completion_http_transport.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
-    review_http_backend.addImport("metawork_agent", modules.agent);
-    review_http_backend.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
-    const completion_http_tests = b.addRunArtifact(b.addTest(.{ .root_module = review_http_backend }));
+    // The evaluation entries build into the executable, so its modules carry
+    // them in its mode; every test of them builds over the test modules
+    // instead, in the tests' mode like the rest of the graph.
+    const review_eval = createPermissionReviewModules(b, modules, bundle.link_libc);
+    const review_eval_tested = createPermissionReviewModules(b, test_modules, bundle.link_libc);
+    const completion_http_tests = b.addRunArtifact(b.addTest(.{ .root_module = review_eval_tested.backend }));
     b.step("test-completion-http-transport", "Run Completion HTTP registration and cancellation tests").dependOn(&completion_http_tests.step);
     artifacts.tests.step.dependOn(&completion_http_tests.step);
     const review_http_options = b.addOptions();
     review_http_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for review HTTP fixture"));
     review_http_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/permission_review_http.mjs"));
-    const review_http_cases = b.createModule(.{ .root_source_file = b.path("tests/permission_review_http.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
-    review_http_cases.addImport("metawork_agent", modules.agent);
-    review_http_cases.addImport("permission_review", modules.product_permission_review);
-    review_http_cases.addImport("completion_http_backend", review_http_backend);
-    review_http_cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
+    const review_http_cases = b.createModule(.{ .root_source_file = b.path("tests/permission_review_http.zig"), .target = test_modules.agent.resolved_target, .optimize = test_modules.agent.optimize, .link_libc = bundle.link_libc });
+    review_http_cases.addImport("metawork_agent", test_modules.agent);
+    review_http_cases.addImport("permission_review", test_modules.product_permission_review);
+    review_http_cases.addImport("completion_http_backend", review_eval_tested.backend);
+    review_http_cases.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
+    review_http_cases.addImport("permission_review_network_trace", review_eval_tested.network_trace);
+    review_http_cases.addImport("permission_review_evaluation", review_eval_tested.evaluation);
     review_http_cases.addOptions("review_http_fixture_options", review_http_options);
     const review_http_run = b.addRunArtifact(b.addTest(.{ .root_module = review_http_cases }));
     b.step("test-permission-review-http", "Verify real HTTP permission review cancellation and response isolation").dependOn(&review_http_run.step);
     artifacts.tests.step.dependOn(&review_http_run.step);
-    const review_eval_module = b.createModule(.{
-        .root_source_file = b.path("tests/permission_review_eval.zig"),
-        .target = modules.agent.resolved_target,
-        .optimize = modules.agent.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    review_eval_module.addImport("metawork_agent", modules.agent);
-    review_eval_module.addImport("permission_review", modules.product_permission_review);
-    const review_network_trace = b.createModule(.{ .root_source_file = b.path("tests/permission_review_network_trace.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
-    review_network_trace.addImport("metawork_agent", modules.agent);
-    review_network_trace.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
-    review_eval_module.addImport("permission_review_network_trace", review_network_trace);
-    review_http_cases.addImport("permission_review_network_trace", review_network_trace);
-    review_http_cases.addImport("permission_review_evaluation", review_eval_module);
-    const review_eval_options: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("tests/permission_review_eval_main.zig"),
-        .target = modules.agent.resolved_target,
-        .optimize = modules.agent.optimize,
-        .link_libc = bundle.link_libc,
-        .imports = &.{
-            .{ .name = "metawork_agent", .module = modules.agent },
-            .{ .name = "completion_http_backend", .module = review_http_backend },
-            .{ .name = "metawork_http_transport", .module = existingImport(modules.app, "metawork_http_transport") },
-            .{ .name = "permission_review_evaluation", .module = review_eval_module },
-            .{ .name = "permission_review_network_trace", .module = review_network_trace },
-        },
-    };
-    modules.app.addImport("permission_review_evaluation", review_eval_module);
-    modules.app.addImport("permission_review_network_trace", review_network_trace);
+    modules.app.addImport("permission_review_evaluation", review_eval.evaluation);
+    modules.app.addImport("permission_review_network_trace", review_eval.network_trace);
     const schema_probe = b.createModule(.{ .root_source_file = b.path("tests/permission_schema_probe.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
     schema_probe.addImport("metawork_agent", modules.agent);
     schema_probe.addImport("permission_review", modules.product_permission_review);
@@ -852,24 +1118,88 @@ pub fn build(b: *std.Build) void {
     b.step("test-permission-schema-probe", "Verify the Account-only format capability probe")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = schema_probe })).step);
     const review_eval_test_step = b.step("test-permission-review-evaluation", "Verify the live evaluation's safe observations and failure stop");
-    review_eval_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = review_eval_module })).step);
+    review_eval_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = review_eval_tested.evaluation })).step);
     const account_review_eval = b.option(bool, "permission-review-account-eval", "Build an opt-in Account-owned live permission evaluation instead of the desktop entry") orelse false;
     if (account_review_eval) {
         if (artifact != .development) @panic("Account evaluation requires the development credential owner; automation credentials remain isolated");
         artifacts.exe.root_module.root_source_file = b.path("tests/permission_review_account_main.zig");
     }
-    const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
+    // Opt-in #600 title evaluation on the existing development login: the
+    // production title request and judgement, with a hidden window.
+    const title_eval_module = b.createModule(.{
+        .root_source_file = b.path("tests/title_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    title_eval_module.addImport("metawork_agent", modules.agent);
+    title_eval_module.addImport("metawork_product_task", modules.product_task);
+    title_eval_module.addImport("product_task_policy", modules.product_task_policy);
+    title_eval_module.addImport("product_task_state", modules.product_task_state);
+    title_eval_module.addImport("product_task_execution_binding", modules.product_task_execution_binding);
+    title_eval_module.addImport("metawork_product_models_contract", modules.models_contract);
+    title_eval_module.addImport("product_agent_protocol_adapter", modules.product_agent_protocol_adapter);
+    modules.app.addImport("title_evaluation", title_eval_module);
+    b.step("test-title-eval", "Verify the opt-in title evaluation's production request, judgement and observations")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = title_eval_module })).step);
+    const title_account_eval = b.option(bool, "title-account-eval", "Build the opt-in Account-owned live automatic-title evaluation instead of the desktop entry") orelse false;
+    if (title_account_eval) {
+        if (artifact != .development) @panic("Title evaluation requires the development credential owner");
+        if (account_review_eval) @panic("Build one evaluation entry at a time");
+        artifacts.exe.root_module.root_source_file = b.path("tests/title_account_main.zig");
+        // Created hidden: the evaluation shows no window at all.
+        const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
+        existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+        b.step("title-account-eval", "Install only the title evaluation executable")
+            .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
+    }
+    // Opt-in memory evaluation on the existing development login: real Tasks
+    // on catalog models, with memory and work folders made for each run, and
+    // a hidden window.
+    const memory_eval_module = b.createModule(.{
+        .root_source_file = b.path("tests/memory_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+    });
+    modules.app.addImport("memory_evaluation", memory_eval_module);
+    modules.app.addImport("memory_evaluation_control", createMemoryEvaluationControl(b, modules.product_control, memory_eval_module));
+    // Tested over the test modules, as addMcpInteropTests builds them too,
+    // not over the executable's that the evaluation entry builds into.
+    const memory_eval_tested = b.createModule(.{
+        .root_source_file = b.path("tests/memory_eval.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const memory_eval_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_tested }));
+    const memory_eval_control_tests = b.addRunArtifact(b.addTest(.{ .root_module = createMemoryEvaluationControl(b, test_modules.product_control, memory_eval_tested) }));
+    const memory_eval_step = b.step("test-memory-eval", "Verify the opt-in memory evaluation's plan, limits, judgement and lines");
+    memory_eval_step.dependOn(&memory_eval_tests.step);
+    memory_eval_step.dependOn(&memory_eval_control_tests.step);
+    artifacts.tests.step.dependOn(&memory_eval_tests.step);
+    artifacts.tests.step.dependOn(&memory_eval_control_tests.step);
+    const memory_account_eval = b.option(bool, "memory-account-eval", "Build the opt-in Account-owned live memory evaluation instead of the desktop entry") orelse false;
+    if (memory_account_eval) {
+        if (artifact != .development) @panic("Memory evaluation requires the development credential owner");
+        if (account_review_eval or title_account_eval) @panic("Build one evaluation entry at a time");
+        artifacts.exe.root_module.root_source_file = b.path("tests/memory_account_main.zig");
+        // Created hidden: the evaluation shows no window at all.
+        const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
+        existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+        b.step("memory-account-eval", "Install only the memory evaluation executable")
+            .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
+    }
+    // The live evaluator keeps the executable's mode; its fail-fast regression
+    // is a test, so it builds the same entry over the test modules.
+    const review_eval_entry = b.addExecutable(.{ .name = "permission-review-eval", .root_module = createPermissionReviewEvaluationEntry(b, modules, review_eval, bundle.link_libc) });
     const review_eval_failure_check = b.addSystemCommand(&.{ b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for evaluation regression"), b.pathFromRoot("tests/permission_review_eval_failfast.mjs") });
-    var failfast_options = review_eval_options;
-    failfast_options.optimize = test_modules.agent.optimize;
-    const failfast_eval = b.addExecutable(.{ .name = "permission-review-eval-test", .root_module = b.createModule(failfast_options) });
+    const failfast_eval = b.addExecutable(.{ .name = "permission-review-eval-test", .root_module = createPermissionReviewEvaluationEntry(b, test_modules, review_eval_tested, bundle.link_libc) });
     review_eval_failure_check.addArtifactArg(failfast_eval);
     review_eval_test_step.dependOn(&review_eval_failure_check.step);
     artifacts.tests.step.dependOn(&review_eval_failure_check.step);
     b.step("check-permission-review-eval", "Compile the opt-in live-model permission evaluation")
-        .dependOn(&review_eval.step);
+        .dependOn(&review_eval_entry.step);
     b.step("eval-permission-review", "Run opt-in live-model permission evaluation (requires explicit test credentials)")
-        .dependOn(&b.addRunArtifact(review_eval).step);
+        .dependOn(&b.addRunArtifact(review_eval_entry).step);
     const task_permission_step = b.step("test-task-permission", "Run Task permission state, history and approval tests");
     for ([_]*std.Build.Module{
         test_modules.product_task_attachment,
@@ -891,6 +1221,7 @@ pub fn build(b: *std.Build) void {
     }{
         .{ .name = "metawork-account-contract-focused", .root_module = test_modules.account_contract },
         .{ .name = "metawork-account-summary-focused", .root_module = test_modules.account_summary },
+        .{ .name = "metawork-account-avatar-focused", .root_module = test_modules.account_avatar },
         .{ .name = "metawork-account-oauth-focused", .root_module = test_modules.account_oauth },
         .{ .name = "metawork-metask-client-focused", .root_module = test_modules.metask_client },
         .{ .name = "metawork-account-credential-store-focused", .root_module = test_modules.account_credential_store },
@@ -937,6 +1268,8 @@ pub fn build(b: *std.Build) void {
     inbox_host_step.dependOn(&b.addRunArtifact(app_inbox_tests).step);
     inbox_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-inbox-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
     b.step("test-app-history", "Verify Application SQLite history lifecycle").dependOn(&b.addRunArtifact(app_history_tests).step);
+    b.step("test-storage-cleanup", "Verify what the start and a Task's deletion remove from the data directory, and what they keep")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-storage-cleanup", .root_module = test_modules.app, .filters = &.{"storage cleanup"} })).step);
     const storage_tests = b.addTest(.{
         .name = "metawork-storage",
         .root_module = test_modules.metawork_storage_sqlite,
@@ -1041,12 +1374,23 @@ pub fn build(b: *std.Build) void {
     // The fake Core the fixture serves a Runtime over, the same instance the
     // in-process tests use.
     execution_link_fixture_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    // A process held in a shortage without one: refused allocations and
+    // thread starts, on either side of the link.
+    const starvation = b.createModule(.{
+        .root_source_file = b.path("tests/support/starvation.zig"),
+        .target = test_modules.app_execution_mode.resolved_target,
+        .optimize = test_modules.app_execution_mode.optimize,
+    });
+    execution_link_fixture_module.addImport("starvation", starvation);
+    execution_link_fixture_module.addImport("hang_report", createHangReport(b, execution_link_fixture_module));
     const execution_link_fixture = b.addExecutable(.{
         .name = "metawork-execution-link-fixture",
         .root_module = execution_link_fixture_module,
     });
     artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
+    artifacts.tests.step.dependOn(addMcpInteropTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     const install_execution_link_fixture = b.addInstallArtifact(execution_link_fixture, .{});
+    shared_restore_options.addOptionPath("execution_path", execution_link_fixture.getEmittedBin());
     const execution_link_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/execution_link_test.zig"),
         .target = test_modules.app_execution_host.resolved_target,
@@ -1057,8 +1401,10 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("app_process_spawn", test_modules.app_process_spawn);
     execution_link_module.addImport("app_execution_mode", test_modules.app_execution_mode);
     execution_link_module.addImport("app_execution_client", test_modules.app_execution_client);
+    execution_link_module.addImport("metawork_commit_headroom", existingImport(test_modules.app_execution_client, "metawork_commit_headroom"));
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("starvation", starvation);
     execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
     execution_link_module.addImport("app_fault", test_modules.app_fault);
@@ -1180,6 +1526,10 @@ pub fn build(b: *std.Build) void {
     });
     history_schema_fixture_module.addImport("metawork_storage_sql", test_modules.metawork_storage_sql);
     history_schema_fixture_module.addImport("product_task_persistence", test_modules.product_task_persistence);
+    history_schema_fixture_module.addImport("product_control_history_schema", test_modules.product_control_history_schema);
+    // An edit after an upgrade starts from a store an older build wrote.
+    edit_after_restore_cases.addImport("history_schema_fixture", history_schema_fixture_module);
+    edit_after_restore_cases.addImport("metawork_storage_sqlite", test_modules.metawork_storage_sqlite);
     const history_schema_tests_module = b.createModule(.{
         .root_source_file = b.path("tests/product/history_schema_test.zig"),
         .target = test_modules.metawork_storage_sqlite.resolved_target,
@@ -1196,15 +1546,122 @@ pub fn build(b: *std.Build) void {
     const history_schema_tests_run = b.addRunArtifact(history_schema_tests);
     artifacts.tests.step.dependOn(&history_schema_tests_run.step);
     b.step("test-product-history-schema", "Run Product history schema and real Storage persistence tests").dependOn(&history_schema_tests_run.step);
-    const single_instance_tests = b.addTest(.{
+    const app_settings_module = b.createModule(.{
+        .root_source_file = b.path("src/app/settings.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract", "config_file" }) |name|
+        app_settings_module.addImport(name, existingImport(test_modules.app, name));
+    const stored_formats_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/stored_formats_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    stored_formats_module.addImport("app_settings", app_settings_module);
+    const web_site_registry_module = b.createModule(.{
+        .root_source_file = b.path("src/app/web_site_registry.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract", "config_file" }) |name|
+        web_site_registry_module.addImport(name, existingImport(test_modules.app, name));
+    stored_formats_module.addImport("app_web_site_registry", web_site_registry_module);
+    stored_formats_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    stored_formats_module.addImport("product_models_providers", test_modules.models_providers);
+    stored_formats_module.addImport("product_models_runtime", test_modules.models_runtime);
+    stored_formats_module.addImport("product_mcp_configuration", test_modules.product_mcp_configuration);
+    stored_formats_module.addImport("product_schedule_persistence", test_modules.product_schedule_persistence);
+    stored_formats_module.addImport("product_skill_enablement", test_modules.product_skill_enablement);
+    stored_formats_module.addImport("product_skill_management", test_modules.product_skill_management);
+    stored_formats_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
+    stored_formats_module.addImport("metawork_product_drafts", test_modules.product_drafts);
+    const stored_formats_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-stored-formats", .root_module = stored_formats_module }));
+    artifacts.tests.step.dependOn(&stored_formats_run.step);
+    b.step("test-stored-formats", "Read, save and reopen a sample of every configuration and draft format a release wrote").dependOn(&stored_formats_run.step);
+    const config_recovery_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/config_recovery_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "config_file", "metawork_fs_contract", "metawork_fs_engine" }) |name|
+        config_recovery_module.addImport(name, existingImport(test_modules.app, name));
+    config_recovery_module.addImport("product_mcp_configuration", test_modules.product_mcp_configuration);
+    config_recovery_module.addImport("product_models_registry", test_modules.models_providers);
+    config_recovery_module.addImport("product_schedule_persistence", test_modules.product_schedule_persistence);
+    config_recovery_module.addImport("product_skill_enablement", test_modules.product_skill_enablement);
+    config_recovery_module.addImport("product_skill_management", test_modules.product_skill_management);
+    config_recovery_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
+    const config_recovery_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-recovery", .root_module = config_recovery_module }));
+    artifacts.tests.step.dependOn(&config_recovery_run.step);
+    const config_recovery_step = b.step("test-config-recovery", "Damage every configuration file, and open a data directory an earlier release left, without losing one");
+    config_recovery_step.dependOn(&config_recovery_run.step);
+    const config_files_module = b.createModule(.{
+        .root_source_file = b.path("src/app/config_files.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "config_file", "metawork_fs_contract", "metawork_log_contract" }) |name|
+        config_files_module.addImport(name, existingImport(test_modules.app, name));
+    const config_upgrade_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/config_upgrade_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for (config_recovery_module.import_table.keys(), config_recovery_module.import_table.values()) |name, module| config_upgrade_module.addImport(name, module);
+    config_upgrade_module.addImport("app_config_files", config_files_module);
+    config_upgrade_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    const config_upgrade_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-upgrade", .root_module = config_upgrade_module }));
+    artifacts.tests.step.dependOn(&config_upgrade_run.step);
+    config_recovery_step.dependOn(&config_upgrade_run.step);
+    const single_instance_step = b.step(
+        "test-single-instance",
+        "Run Application single-instance, data-root lease and real second-launch tests",
+    );
+    single_instance_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-app-single-instance",
         .root_module = test_modules.app,
-        .filters = &.{ "single-instance", "activation request", "activation response", "activation queue", "main-loop wake" },
+        .filters = &.{ "single-instance", "instance lease", "main-loop wake" },
+    })).step);
+    const app_instance = existingImport(test_modules.app, "metawork_app_instance");
+    const app_instance_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-app-instance", .root_module = app_instance }));
+    single_instance_step.dependOn(&app_instance_tests.step);
+    artifacts.tests.step.dependOn(&app_instance_tests.step);
+    // A later launch is a real second process: the SDK's ownership is
+    // process-wide, and a process claims only once. The test process is the
+    // primary; each launch is the fixture. A missing fixture fails the run.
+    const instance_launch_fixture_module = b.createModule(.{
+        .root_source_file = b.path("tests/support/instance_launch_fixture.zig"),
+        .target = app_instance.resolved_target,
+        .optimize = app_instance.optimize,
     });
-    b.step(
-        "test-single-instance",
-        "Run Application single-instance lifecycle race tests",
-    ).dependOn(&b.addRunArtifact(single_instance_tests).step);
+    instance_launch_fixture_module.addImport("metawork_app_instance", app_instance);
+    const instance_launch_fixture = b.addExecutable(.{
+        .name = "metawork-instance-launch-fixture",
+        .root_module = instance_launch_fixture_module,
+    });
+    const install_instance_launch_fixture = b.addInstallArtifact(instance_launch_fixture, .{});
+    const instance_launch_module = b.createModule(.{
+        .root_source_file = b.path("tests/integration/instance_launch_test.zig"),
+        .target = app_instance.resolved_target,
+        .optimize = app_instance.optimize,
+    });
+    instance_launch_module.addImport("metawork_app_instance", app_instance);
+    instance_launch_module.addImport("instance_launch_fixture", instance_launch_fixture_module);
+    const instance_launch_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-instance-launch",
+        .root_module = instance_launch_module,
+    }));
+    instance_launch_tests.step.dependOn(&install_instance_launch_fixture.step);
+    instance_launch_tests.setEnvironmentVariable("METAWORK_INSTANCE_LAUNCH_FIXTURE", b.getInstallPath(
+        .bin,
+        if (app_instance.resolved_target.?.result.os.tag == .windows)
+            "metawork-instance-launch-fixture.exe"
+        else
+            "metawork-instance-launch-fixture",
+    ));
+    single_instance_step.dependOn(&instance_launch_tests.step);
+    artifacts.tests.step.dependOn(&instance_launch_tests.step);
     if (app_target.os.tag == .windows)
         agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
 }
@@ -1219,20 +1676,17 @@ fn addRendererWireGenerator(b: *std.Build) void {
     const module = b.createModule(.{ .root_source_file = b.path("build_support/renderer_wire_generator.zig"), .target = b.graph.host });
     module.addImport("snapshot_contract", snapshot);
     module.addImport("task_view_contract", task_view);
-    const update = b.createModule(.{ .root_source_file = b.path("src/product/update.zig"), .target = b.graph.host });
-    update.addImport("metawork_http_contract", b.createModule(.{ .root_source_file = b.path("src/foundation/http/contract.zig"), .target = b.graph.host }));
-    module.addImport("product_update", update);
+    const metawork_http_contract = b.createModule(.{ .root_source_file = b.path("src/foundation/http/contract.zig"), .target = b.graph.host });
     const metawork_log_contract = b.createModule(.{ .root_source_file = b.path("src/foundation/log/contract.zig"), .target = b.graph.host });
-    metawork_log_contract.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
     module.addImport("metawork_log_contract", metawork_log_contract);
     const renderer_errors = b.createModule(.{ .root_source_file = b.path("src/bridge/renderer_errors.zig"), .target = b.graph.host });
     renderer_errors.addImport("metawork_log_contract", metawork_log_contract);
     module.addImport("renderer_errors", renderer_errors);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
     inbox.addImport("metawork_log_contract", metawork_log_contract);
-    inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    inbox.addImport("metawork_http_contract", metawork_http_contract);
     inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));
-    inbox.addImport("metawork_product_update", update);
     module.addImport("product_inbox", inbox);
     const generator = b.addExecutable(.{ .name = "metawork-renderer-wire-generator", .root_module = module });
     b.step("generate-renderer-wire", "Generate Renderer structures from actual Host wire types").dependOn(&b.addRunArtifact(generator).step);
@@ -1290,6 +1744,10 @@ fn addLifecycleTests(
             .link_libc = link_libc,
         });
         cases.addImport("lifecycle_fixture", fixture);
+        // Control's memory cases open the store over the engine Application
+        // composes.
+        cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
+        cases.addImport("metawork_log_contract", existingImport(modules.agent_contract, "metawork_log_contract"));
         cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,
@@ -1314,7 +1772,6 @@ fn addLifecycleTests(
 }
 
 const WiredModules = struct {
-    product_update: *std.Build.Module,
     product_feedback: *std.Build.Module,
     product_drafts: *std.Build.Module,
     product_inbox: *std.Build.Module,
@@ -1335,6 +1792,7 @@ const WiredModules = struct {
     models: *std.Build.Module,
     account_contract: *std.Build.Module,
     account_summary: *std.Build.Module,
+    account_avatar: *std.Build.Module,
     account_credential_store: *std.Build.Module,
     account_loopback: *std.Build.Module,
     metawork_oauth_loopback_transport: *std.Build.Module,
@@ -1354,6 +1812,7 @@ const WiredModules = struct {
     agent_completion: *std.Build.Module,
     agent_http_transport: *std.Build.Module,
     metawork_image_metadata: *std.Build.Module,
+    metawork_audio_format: *std.Build.Module,
     metawork_image_encode: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     product_permission_decision: *std.Build.Module,
@@ -1362,14 +1821,17 @@ const WiredModules = struct {
     agent_link: *std.Build.Module,
     app_execution_host: *std.Build.Module,
     app_process_spawn: *std.Build.Module,
+    app_credential_failure: *std.Build.Module,
     app_execution_mode: *std.Build.Module,
     app_execution_server: *std.Build.Module,
     app_execution_client: *std.Build.Module,
-    agent_file_delivery: *std.Build.Module,
+    app_execution_supervision: *std.Build.Module,
+    agent_present_files: *std.Build.Module,
     agent_catalog: *std.Build.Module,
     agent_checkpoint: *std.Build.Module,
     agent_provider_probe: *std.Build.Module,
     agent_mcp_connector: *std.Build.Module,
+    agent_mcp_tool_observation: *std.Build.Module,
     agent_mcp_catalog: *std.Build.Module,
     agent_mcp_http_protocol: *std.Build.Module,
     agent_mcp_envelope: *std.Build.Module,
@@ -1397,7 +1859,7 @@ const WiredModules = struct {
     product_workspace: *std.Build.Module,
     product_workspace_runtime: *std.Build.Module,
     image_output: *std.Build.Module,
-    video_output: *std.Build.Module,
+    media_job_output: *std.Build.Module,
     output_file: *std.Build.Module,
     account_coordinator: *std.Build.Module,
     metask_http_transport: *std.Build.Module,
@@ -1431,6 +1893,8 @@ const WiredModules = struct {
     product_task_checkpoint_store: *std.Build.Module,
     product_task_file_change_store: *std.Build.Module,
     product_task_checkpoint_record: *std.Build.Module,
+    product_task_shared_session: *std.Build.Module,
+    product_task_sharing: *std.Build.Module,
     product_task_worker_lease: *std.Build.Module,
     product_task_execution_binding: *std.Build.Module,
     product_task_agent_session: *std.Build.Module,
@@ -1447,6 +1911,15 @@ const WiredModules = struct {
     product_task_view: *std.Build.Module,
     product_instructions: *std.Build.Module,
 };
+
+/// Tells where a test hangs before the test timeout kills it.
+fn createHangReport(b: *std.Build, user: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/support/hang_report.zig"),
+        .target = user.resolved_target,
+        .optimize = user.optimize,
+    });
+}
 
 fn createLifecycleFixture(
     b: *std.Build,
@@ -1477,6 +1950,7 @@ fn createLifecycleFixture(
     fixture.addImport("metask_transport", modules.metask_transport);
     fixture.addImport("metawork_product_models_contract", modules.models_contract);
     fixture.addImport("product_models_ports", modules.models_ports);
+    fixture.addImport("config_file", existingImport(modules.models_ports, "config_file"));
     fixture.addImport("event_pump", modules.event_pump);
     fixture.addImport("metask_agentcore", modules.sdk);
     fixture.addImport("product_control_executor", modules.product_control_executor);
@@ -1566,7 +2040,7 @@ fn addMcpConfigurationTests(
     b: *std.Build,
     modules: WiredModules,
     link_libc: bool,
-) *std.Build.Step {
+) void {
     const step = b.step(
         "test-mcp-configuration",
         "Run Product MCP registry and preparation tests",
@@ -1577,20 +2051,6 @@ fn addMcpConfigurationTests(
         .root_module = modules.product_mcp_configuration,
     });
     step.dependOn(&b.addRunArtifact(tests).step);
-    const quarantine_cases = b.createModule(.{
-        .root_source_file = b.path("tests/integration/mcp_quarantine_test.zig"),
-        .target = modules.app.resolved_target,
-        .optimize = modules.app.optimize,
-        .link_libc = link_libc,
-    });
-    quarantine_cases.addImport("no_follow_file", existingImport(modules.product_mcp_configuration, "no_follow_file"));
-    quarantine_cases.addImport("mcp_configuration", modules.product_mcp_configuration);
-    quarantine_cases.addImport("mcp_platform", modules.mcp_platform);
-    quarantine_cases.addImport("metawork_fs_contract", existingImport(modules.app, "metawork_fs_contract"));
-    quarantine_cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
-    const quarantine_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-quarantine", .root_module = quarantine_cases }));
-    step.dependOn(&quarantine_run.step);
-    return &quarantine_run.step;
 }
 
 fn addProductMcpStateTests(
@@ -1754,8 +2214,10 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     fixture_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/image_generation.mjs"));
     fixture_options.addOption([]const u8, "office_fixture_dir", b.pathFromRoot("tests/fixtures/office/read"));
     fixture_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
+    fixture_options.addOption([]const u8, "not_sent", @embedFile("frontend/src/contracts/__fixtures__/image-not-sent.fixture"));
     fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
+    fixture_options.addOption([]const u8, "mp3_path", b.pathFromRoot("tests/fixtures/generated-audio.mp3"));
     fixture_options.addOption([]const u8, "xlsx_path", b.pathFromRoot("tests/fixtures/office/checked-summary.xlsx"));
     fixture_options.addOption([]const u8, "xlsx_report_path", b.pathFromRoot("tests/fixtures/office/checked-summary-report.json"));
     const backend = b.createModule(.{ .root_source_file = b.path("src/app/completion_http_transport.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
@@ -1763,13 +2225,17 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     backend.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     const cases = b.createModule(.{ .root_source_file = b.path("tests/agent/image_generation_test.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = link_libc });
     cases.addImport("metawork_agent", modules.agent);
+    cases.addImport("metawork_agent_contract", modules.agent_contract);
+    cases.addImport("metawork_log_contract", existingImport(modules.agent_contract, "metawork_log_contract"));
     cases.addImport("image_http_backend", backend);
     cases.addImport("office_reader", existingImport(modules.app, "office_reader"));
     cases.addImport("app_execution_client", modules.app_execution_client);
     cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     cases.addImport("image_output", modules.image_output);
-    cases.addImport("video_output", modules.video_output);
+    cases.addImport("media_job_output", modules.media_job_output);
+    cases.addImport("metawork_product_control_ports", existingImport(modules.app, "metawork_product_control_ports"));
     cases.addImport("app_output_file", modules.output_file);
+    cases.addImport("product_control_file_preview", modules.product_control_file_preview);
     cases.addImport("account_coordinator", modules.account_coordinator);
     cases.addImport("models_coordinator", modules.models_coordinator);
     cases.addImport("metawork_account", modules.account);
@@ -1804,6 +2270,11 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
         .root_module = cases,
         .filters = &.{"GenerateVideo"},
     })).step);
+    b.step("test-generate-audio", "Run the canonical Core audio tool fixture tests").dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "metawork-generate-audio",
+        .root_module = cases,
+        .filters = &.{"GenerateAudio"},
+    })).step);
     b.step("test-generate-image-product", "Run canonical Product image lifecycle tests against local fixtures").dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-generate-image-product",
         .root_module = cases,
@@ -1816,11 +2287,14 @@ fn addMcpInteropTests(
     b: *std.Build,
     modules: WiredModules,
     link_libc: bool,
+    execution_fixture: std.Build.LazyPath,
 ) *std.Build.Step {
     const node_path = b.findProgram(&.{"node"}, &.{}) catch
         @panic("Node.js is required for deterministic MCP interoperability tests");
     const fixture_options = b.addOptions();
     fixture_options.addOption([]const u8, "node_path", node_path);
+    // The execution half the application forks, over the canonical Core.
+    fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption(bool, "npx_release_probe", b.option(bool, "mcp-npx-release-probe", "Also download and activate the pinned public MCP reference server in an isolated npx cache") orelse false);
     fixture_options.addOption(
         ?[]const u8,
@@ -1855,6 +2329,15 @@ fn addMcpInteropTests(
     cases.addImport("metawork_product_task", modules.product_task);
     cases.addImport("metawork_product_skill", modules.product_skill);
     cases.addImport("product_models_ports", modules.models_ports);
+    cases.addImport("app_execution_client", modules.app_execution_client);
+    const hang_report = createHangReport(b, cases);
+    cases.addImport("hang_report", hang_report);
+    const hang_report_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-hang-report", .root_module = hang_report }));
+    // The memory evaluation's hold on Product Control, driven over the
+    // fixture model as the evaluation entry drives it over a real one.
+    const memory_evaluation = b.createModule(.{ .root_source_file = b.path("tests/memory_eval.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
+    cases.addImport("memory_evaluation", memory_evaluation);
+    cases.addImport("memory_evaluation_control", createMemoryEvaluationControl(b, modules.product_control, memory_evaluation));
     // Exercise the production coordinator against the canonical Runtime and
     // real fixture transports, sharing the Application's dependency identities.
     const mcp_coordinator = b.createModule(.{ .root_source_file = b.path("src/app/mcp_management_coordinator.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
@@ -1862,7 +2345,11 @@ fn addMcpInteropTests(
     mcp_coordinator.addImport("lifecycle_fixture", existingImport(cases, "lifecycle_fixture"));
     cases.addImport("mcp_management_coordinator", mcp_coordinator);
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
-    b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls").dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
+    // The memory cases open the store over the engine Application composes.
+    cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
+    const auto_install_step = b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls");
+    auto_install_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
+    auto_install_step.dependOn(&hang_report_tests.step);
     cases.addOptions("mcp_interop_options", fixture_options);
     const interop_filter = b.option([]const u8, "interop-filter", "MCP interop test name filter");
     const tests = b.addTest(.{
@@ -1871,6 +2358,7 @@ fn addMcpInteropTests(
         .filters = if (interop_filter) |filter| &.{filter} else &.{},
     });
     const run = b.addRunArtifact(tests);
+    run.step.dependOn(&hang_report_tests.step);
     b.step(
         "test-mcp-interop",
         "Run deterministic real-server MCP interoperability tests",
@@ -1880,12 +2368,118 @@ fn addMcpInteropTests(
     return &run.step;
 }
 
+/// app.zon without its `.updates` block, found by the same opening and
+/// closing lines scripts/update-config.mjs reads it by.
+fn withoutUpdates(b: *std.Build, manifest: []const u8) []const u8 {
+    const open = "\n    .updates = .{";
+    const start = std.mem.indexOf(u8, manifest, open) orelse return manifest;
+    if (std.mem.indexOfPos(u8, manifest, start + open.len, open) != null)
+        @panic("app.zon declares .updates more than once");
+    const close = std.mem.indexOfPos(u8, manifest, start + open.len, "\n    },") orelse
+        @panic("app.zon .updates has no closing line");
+    const line_end = std.mem.indexOfScalarPos(u8, manifest, close + 1, '\n') orelse manifest.len - 1;
+    return b.fmt("{s}{s}", .{ manifest[0 .. start + 1], manifest[line_end + 1 ..] });
+}
+
+/// The memory evaluation's hold on Product Control, shared by the
+/// evaluation entry and the cross-process test that drives it over a
+/// fixture model.
+fn createMemoryEvaluationControl(b: *std.Build, product_control: *std.Build.Module, evaluation: *std.Build.Module) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/app/memory_eval_control.zig"),
+        .target = product_control.resolved_target,
+        .optimize = product_control.optimize,
+    });
+    module.addImport("metawork_product_control", product_control);
+    module.addImport("memory_evaluation", evaluation);
+    return module;
+}
+
+/// The permission review evaluation's own modules over one set of wired
+/// modules, in that set's target and mode.
+const PermissionReviewModules = struct {
+    backend: *std.Build.Module,
+    network_trace: *std.Build.Module,
+    evaluation: *std.Build.Module,
+};
+
+fn createPermissionReviewModules(b: *std.Build, modules: WiredModules, link_libc: bool) PermissionReviewModules {
+    const http_transport = existingImport(modules.app, "metawork_http_transport");
+    const backend = b.createModule(.{ .root_source_file = b.path("src/app/completion_http_transport.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
+    backend.addImport("metawork_agent", modules.agent);
+    backend.addImport("metawork_http_transport", http_transport);
+    const network_trace = b.createModule(.{ .root_source_file = b.path("tests/permission_review_network_trace.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
+    network_trace.addImport("metawork_agent", modules.agent);
+    network_trace.addImport("metawork_http_transport", http_transport);
+    const evaluation = b.createModule(.{
+        .root_source_file = b.path("tests/permission_review_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = link_libc,
+    });
+    evaluation.addImport("metawork_agent", modules.agent);
+    evaluation.addImport("permission_review", modules.product_permission_review);
+    evaluation.addImport("permission_review_network_trace", network_trace);
+    return .{ .backend = backend, .network_trace = network_trace, .evaluation = evaluation };
+}
+
+/// The standalone live permission evaluator's entry over one set of modules.
+fn createPermissionReviewEvaluationEntry(b: *std.Build, modules: WiredModules, review: PermissionReviewModules, link_libc: bool) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/permission_review_eval_main.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = link_libc,
+        .imports = &.{
+            .{ .name = "metawork_agent", .module = modules.agent },
+            .{ .name = "completion_http_backend", .module = review.backend },
+            .{ .name = "metawork_http_transport", .module = existingImport(modules.app, "metawork_http_transport") },
+            .{ .name = "permission_review_evaluation", .module = review.evaluation },
+            .{ .name = "permission_review_network_trace", .module = review.network_trace },
+        },
+    });
+}
+
+/// app.zon with the main window created hidden, for an evaluation entry
+/// that must never show one.
+fn withHiddenMainWindow(b: *std.Build, manifest: []const u8) []const u8 {
+    const anchor = "\n            .close_policy = \"hide\",";
+    const at = std.mem.indexOf(u8, manifest, anchor) orelse @panic("app.zon main window lacks its close_policy line");
+    if (std.mem.indexOfPos(u8, manifest, at + 1, anchor) != null) @panic("app.zon repeats the main window close_policy line");
+    const end = at + anchor.len;
+    return b.fmt("{s}\n            .initially_hidden = true,{s}", .{ manifest[0..end], manifest[end..] });
+}
+
+/// 32 bytes in standard base64: the shape of an Ed25519 public key.
+fn updateKeyShaped(key: []const u8) bool {
+    if (key.len != 44 or key[43] != '=') return false;
+    var decoded: [32]u8 = undefined;
+    std.base64.standard.Decoder.decode(&decoded, key) catch return false;
+    return true;
+}
+
+/// app.zon with `test_key` as the only key `.updates` trusts. The two lines
+/// replaced are the ones scripts/update-config.mjs replaces for the packager.
+fn withUpdateTestKey(b: *std.Build, manifest: []const u8, test_key: []const u8) []const u8 {
+    var result = manifest;
+    for ([_]struct { start: []const u8, line: []const u8 }{
+        .{ .start = "\n        .public_key = \"", .line = b.fmt("\n        .public_key = \"{s}\",", .{test_key}) },
+        .{ .start = "\n        .public_keys = .{", .line = "\n        .public_keys = .{}," },
+    }) |field| {
+        const start = std.mem.indexOf(u8, result, field.start) orelse @panic("app.zon .updates lacks a key line");
+        if (std.mem.indexOfPos(u8, result, start + 1, field.start) != null) @panic("app.zon .updates repeats a key line");
+        const end = std.mem.indexOfScalarPos(u8, result, start + 1, '\n') orelse @panic("app.zon ends inside .updates");
+        result = b.fmt("{s}{s}{s}", .{ result[0..start], field.line, result[end..] });
+    }
+    return result;
+}
+
 fn wireAgentCore(
     b: *std.Build,
     root_module: *std.Build.Module,
     bundle: agentcore_bundle.Bundle,
     artifact: ArtifactOption,
-    automatic_update_checks: bool,
+    update_test_key: ?[]const u8,
     distribution: bool,
     commit: []const u8,
 ) WiredModules {
@@ -1896,35 +2490,42 @@ fn wireAgentCore(
     root_module.resolved_target = target;
 
     const runner = existingImport(root_module, "runner");
-    // The SDK runner configures the engine before App.start. Only the macOS
-    // distribution gets installation authority, including when a test feed is selected.
-    if (enable_macos_sdk_updates and target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
-        const fields = std.mem.cutPrefix(u8, std.mem.trimStart(u8, @embedFile("app.zon"), " \r\n"), ".{") orelse @panic("expected app.zon struct");
-        const public_key = std.mem.trim(u8, @embedFile("src/product/update_public_key.txt"), " \r\n");
-        const updates = b.fmt(
-            ".updates = .{{ .mode = \"app\", .channels = .{{ \"stable\", \"beta\" }}, .feed_url = \"https://metawork.metask-ai.com/updates/{{channel}}/{{target}}/native-update.json\", .public_key = \"{s}\" }},",
-            .{public_key},
-        );
-        const manifest = b.addWriteFiles().add("macos-app.zon", b.fmt(".{{{s}{s}", .{ updates, fields }));
+    // The SDK runner configures its updater from the manifest before
+    // App.start. Only the release build keeps `.updates`; development,
+    // automation and test builds must never reach the release feed, so their
+    // runner reads app.zon without it.
+    if (!distribution) {
+        const manifest = b.addWriteFiles().add("app.zon", withoutUpdates(b, @embedFile("app.zon")));
+        runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+    } else if (update_test_key) |key| {
+        const manifest = b.addWriteFiles().add("app.zon", withUpdateTestKey(b, @embedFile("app.zon"), key));
         runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
     }
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);
-    artifact_options.addOption(bool, "distribution", distribution);
-    artifact_options.addOption(bool, "automatic_update_checks", automatic_update_checks);
+    artifact_options.addOption([]const u8, "update_test_key", update_test_key orelse "");
     const app_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    const app_single_instance_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/app_single_instance.zig"),
+    const app_instance = b.createModule(.{
+        .root_source_file = b.path("src/app/instance.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    if (target.result.os.tag == .macos)
-        app_single_instance_compat.linkFramework("CoreFoundation", .{});
+    app_instance.addImport("native_sdk", existingImport(root_module, "native_sdk"));
+    if (target.result.os.tag == .macos) {
+        // instance_alert.zig shows its notice through CoreFoundation. The
+        // module carries the SDK's framework path itself, so an artifact
+        // that imports it without the app module, such as the instance tests
+        // and their fixture, still finds the framework.
+        if (b.sysroot) |sysroot| app_instance.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        app_instance.linkFramework("CoreFoundation", .{});
+    }
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -2023,6 +2624,11 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     metawork_image_metadata.addImport("metawork_image_pixels", metawork_image_pixels);
+    const metawork_audio_format = b.createModule(.{
+        .root_source_file = b.path("src/foundation/audio/format.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     agent_completion.addImport("agent_protocol", agent_protocol);
     agent_completion.addImport("agent_model_binding", agent_model_binding);
     agent_completion.addImport("agent_http_transport", agent_http_transport);
@@ -2032,18 +2638,24 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_permission_review.addImport("agent_completion", agent_completion);
-    const agent_file_delivery = b.createModule(.{
-        .root_source_file = b.path("src/agent/deliver_file.zig"),
+    const agent_output_receipt = b.createModule(.{
+        .root_source_file = b.path("src/agent/output_receipt.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    const agent_present_files = b.createModule(.{
+        .root_source_file = b.path("src/agent/present_files.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    agent_present_files.addImport("agent_output_receipt", agent_output_receipt);
     const event_sink = b.createModule(.{
         .root_source_file = b.path("src/agent/event_sink.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     event_sink.addImport("metask_agentcore", sdk);
-    event_sink.addImport("agent_file_delivery", agent_file_delivery);
+    event_sink.addImport("agent_output_receipt", agent_output_receipt);
     const event_pump = b.createModule(.{
         .root_source_file = b.path("src/agent/event_pump.zig"),
         .target = target,
@@ -2057,12 +2669,18 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     agent_catalog.addImport("metask_agentcore", sdk);
+    const agent_mcp_tool_observation = b.createModule(.{
+        .root_source_file = b.path("src/agent/mcp/tool_observation.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const agent_mcp_connector = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp/connector.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     agent_mcp_connector.addImport("metask_agentcore", sdk);
+    agent_mcp_connector.addImport("agent_mcp_tool_observation", agent_mcp_tool_observation);
     const agent_mcp_http_protocol = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp/http_protocol.zig"),
         .target = target,
@@ -2126,9 +2744,11 @@ fn wireAgentCore(
     });
     agent_contract.addImport("metask_agentcore", sdk);
     agent_contract.addImport("agent_protocol", agent_protocol);
-    agent_contract.addImport("agent_file_delivery", agent_file_delivery);
+    agent_contract.addImport("agent_present_files", agent_present_files);
+    agent_contract.addImport("agent_output_receipt", agent_output_receipt);
     agent_contract.addImport("agent_http_transport", agent_http_transport);
     agent_contract.addImport("metawork_image_metadata", metawork_image_metadata);
+    agent_contract.addImport("metawork_audio_format", metawork_audio_format);
     agent_contract.addImport("agent_model_binding", agent_model_binding);
     agent_contract.addImport("agent_catalog", agent_catalog);
     agent_contract.addImport("agent_mcp_catalog", agent_mcp_catalog);
@@ -2173,6 +2793,27 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    // Reads why a Native SDK credential call failed. One instance, imported
+    // by every Application binding that calls the credential store.
+    const app_credential_failure = b.createModule(.{
+        .root_source_file = b.path("src/app/credential_failure.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    // The machine's commit headroom, read by both halves of the execution
+    // link: the execution half when it fails for want of memory, the UI half
+    // when it loses that half and when it decides whether to start another.
+    const metawork_commit_headroom = b.createModule(.{
+        .root_source_file = b.path("src/foundation/commit_headroom.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    const app_execution_supervision = b.createModule(.{
+        .root_source_file = b.path("src/app/execution_supervision.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_execution_supervision.addImport("metawork_commit_headroom", metawork_commit_headroom);
     const app_execution_host = b.createModule(.{
         .root_source_file = b.path("src/app/execution_host.zig"),
         .target = target,
@@ -2197,6 +2838,7 @@ fn wireAgentCore(
     app_execution_server.addImport("agent_contract", agent_contract);
     app_execution_server.addImport("agent_checkpoint", agent_checkpoint);
     app_execution_server.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
+    app_execution_server.addImport("metawork_commit_headroom", metawork_commit_headroom);
     const session = b.createModule(.{
         .root_source_file = b.path("src/agent/session.zig"),
         .target = target,
@@ -2217,7 +2859,8 @@ fn wireAgentCore(
         session.linkSystemLibrary(library, .{ .use_pkg_config = .no });
     for (bundle.system_frameworks) |framework|
         session.linkFramework(framework, .{});
-    session.addImport("agent_file_delivery", agent_file_delivery);
+    session.addImport("agent_present_files", agent_present_files);
+    session.addImport("agent_output_receipt", agent_output_receipt);
     session.addImport("app_manifest_zon", existingImport(runner, "app_manifest_zon"));
     session.addImport("agent_protocol", agent_protocol);
     session.addImport("agent_model_binding", agent_model_binding);
@@ -2267,13 +2910,10 @@ fn wireAgentCore(
     app_execution_client.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
     app_execution_client.addImport("metawork_agent_link", agent_link);
     app_execution_client.addImport("app_execution_host", app_execution_host);
+    app_execution_client.addImport("app_execution_supervision", app_execution_supervision);
+    app_execution_client.addImport("metawork_commit_headroom", metawork_commit_headroom);
     const office_component = b.createModule(.{
         .root_source_file = b.path("src/product/office_component.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    const product_update = b.createModule(.{
-        .root_source_file = b.path("src/product/update.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
@@ -2347,6 +2987,16 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    // Threads whose stacks are reserved and committed as they grow: the
+    // execution link's request and callback threads, and the window's
+    // Session close threads.
+    const metawork_thread = b.createModule(.{
+        .root_source_file = b.path("src/foundation/thread.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_execution_server.addImport("metawork_thread", metawork_thread);
+    app_execution_client.addImport("metawork_thread", metawork_thread);
     // A module of its own, not a relative import, because the fault-capture
     // child fixture has to link the same code the Application installs.
     const app_fault = b.createModule(.{
@@ -2373,6 +3023,8 @@ fn wireAgentCore(
     });
     metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
     agent_contract.addImport("metawork_log_contract", metawork_log_contract);
+    // A shortage on the link is summed up in one record when it ends.
+    agent_link.addImport("metawork_log_contract", metawork_log_contract);
     session.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_client.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_server.addImport("metawork_log_contract", metawork_log_contract);
@@ -2388,19 +3040,6 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    if (target.result.os.tag == .macos) {
-        if (b.sysroot) |sysroot| {
-            app_logging.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
-            app_logging.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
-        }
-        const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-isysroot", sysroot } else &.{"-fobjc-arc"};
-        app_logging.addCSourceFile(.{ .file = b.path("src/native_sdk_compat/logging_macos.m"), .flags = flags });
-        app_logging.linkFramework("AppKit", .{});
-        app_logging.linkFramework("WebKit", .{});
-    } else if (target.result.os.tag == .windows) {
-        app_logging.addAnonymousImport("windows_logging", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
-        app_logging.linkSystemLibrary("ole32", .{});
-    }
     app_logging.addImport("metawork_log_engine", metawork_log_engine);
     app_logging.addImport("metawork_log_contract", metawork_log_contract);
     app_logging.addImport("metawork_app_identity", app_identity);
@@ -2422,15 +3061,11 @@ fn wireAgentCore(
     });
     // MCP frames its event-stream responses with the shared SSE codec.
     agent_mcp_http.addImport("metawork_http_sse", metawork_http_sse);
-    // Update publishes the engine's typed failure facts; the engine itself
-    // stays Application-only.
     account_oauth.addImport("metawork_http_contract", metawork_http_contract);
-    product_update.addImport("metawork_http_contract", metawork_http_contract);
     product_inbox.addImport("metawork_log_contract", metawork_log_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
     product_inbox.addImport("metawork_http_sse", metawork_http_sse);
-    product_inbox.addImport("metawork_product_update", product_update);
     metawork_oauth_loopback_transport.addImport("metawork_select_start", metawork_select_start);
     metawork_oauth_loopback_transport.addImport("metawork_oauth_loopback", metawork_oauth_loopback);
     const metask_transport = b.createModule(.{
@@ -2444,6 +3079,13 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     account_summary.addImport("metawork_account_contract", account_contract);
+    const account_avatar = b.createModule(.{
+        .root_source_file = b.path("src/product/account/avatar.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    account_avatar.addImport("metawork_account_contract", account_contract);
+    account_avatar.addImport("metawork_image_metadata", metawork_image_metadata);
     const metask_client = b.createModule(.{
         .root_source_file = b.path("src/product/account/metask_client.zig"),
         .target = target,
@@ -2500,12 +3142,28 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const app_fs_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/fs/contract.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    // What happens to a user configuration file that cannot be used, for every
+    // owner of one.
+    const config_file = b.createModule(.{
+        .root_source_file = b.path("src/product/config_file.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    config_file.addImport("metawork_fs_contract", app_fs_contract);
+    config_file.addImport("metawork_log_contract", metawork_log_contract);
+    config_file.addImport("no_follow_file", no_follow_file);
+    models_ports.addImport("config_file", config_file);
     const models_providers = b.createModule(.{
         .root_source_file = b.path("src/product/models/providers.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    models_providers.addImport("no_follow_file", no_follow_file);
+    models_providers.addImport("config_file", config_file);
     models_providers.addImport("product_models_ports", models_ports);
     models_providers.addImport(
         "metawork_product_models_contract",
@@ -2517,7 +3175,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     models_runtime.addImport("metawork_log_contract", metawork_log_contract);
-    models_runtime.addImport("no_follow_file", no_follow_file);
+    models_runtime.addImport("config_file", config_file);
     models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
     models_runtime.addImport("product_models_ports", models_ports);
@@ -2579,6 +3237,7 @@ fn wireAgentCore(
     account_runtime.addImport("account_credentials_runtime", account_credentials_runtime);
     account_runtime.addImport("account_network_attempt", account_network_attempt);
     account_runtime.addImport("account_summary", account_summary);
+    account_runtime.addImport("account_avatar", account_avatar);
     const account = b.createModule(.{
         .root_source_file = b.path("src/product/account.zig"),
         .target = target,
@@ -2595,6 +3254,7 @@ fn wireAgentCore(
     account.addImport("account_network_attempt", account_network_attempt);
     account.addImport("account_runtime", account_runtime);
     account.addImport("account_summary", account_summary);
+    account.addImport("account_avatar", account_avatar);
     const executor = b.createModule(.{
         .root_source_file = b.path("src/product/control/executor.zig"),
         .target = target,
@@ -2629,12 +3289,16 @@ fn wireAgentCore(
     });
     file_preview.addImport("no_follow_file", no_follow_file);
     file_preview.addImport("metawork_image_metadata", metawork_image_metadata);
+    file_preview.addImport("metawork_audio_format", metawork_audio_format);
+    file_preview.addImport("metawork_image_pixels", metawork_image_pixels);
+    file_preview.addImport("metawork_image_encode", metawork_image_encode);
     const file_target = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_target.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     file_preview.addImport("product_control_file_target", file_target);
+    file_preview.addImport("metawork_fs_contract", app_fs_contract);
     const media_source = b.createModule(.{
         .root_source_file = b.path("src/product/control/media_source.zig"),
         .target = target,
@@ -2652,7 +3316,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_workspace_configuration.addImport("metawork_log_contract", metawork_log_contract);
-    product_workspace_configuration.addImport("no_follow_file", no_follow_file);
+    product_workspace_configuration.addImport("config_file", config_file);
     product_workspace_configuration.addImport(
         "product_workspace_automatic_root",
         product_workspace_automatic_root,
@@ -2693,7 +3357,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    product_schedule_persistence.addImport("no_follow_file", no_follow_file);
+    product_schedule_persistence.addImport("config_file", config_file);
     product_schedule_persistence.addImport(
         "product_schedule_state",
         product_schedule_state,
@@ -2710,7 +3374,6 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_schedule_runtime.addImport("metawork_log_contract", metawork_log_contract);
-    product_schedule_runtime.addImport("no_follow_file", no_follow_file);
     product_schedule_runtime.addImport("product_schedule_state", product_schedule_state);
     product_schedule_runtime.addImport("product_schedule_persistence", product_schedule_persistence);
     product_schedule_runtime.addImport("product_schedule_view", product_schedule_view);
@@ -2733,13 +3396,14 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     skill_management.addImport("no_follow_file", no_follow_file);
+    skill_management.addImport("config_file", config_file);
     skill_management.addImport("product_skill_package", skill_package);
     const skill_enablement = b.createModule(.{
         .root_source_file = b.path("src/product/skill/enablement.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    skill_enablement.addImport("no_follow_file", no_follow_file);
+    skill_enablement.addImport("config_file", config_file);
     const task_persistence = b.createModule(.{
         .root_source_file = b.path("src/product/task/persistence.zig"),
         .target = target,
@@ -2771,6 +3435,18 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     checkpoint_record.addImport("product_task_checkpoint_store", checkpoint_store);
+    const shared_session = b.createModule(.{
+        .root_source_file = b.path("src/product/task/shared_session.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    shared_session.addImport("product_task_checkpoint_record", checkpoint_record);
+    const task_sharing = b.createModule(.{
+        .root_source_file = b.path("src/product/task/sharing.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_sharing.addImport("product_task_shared_session", shared_session);
     const catalog_snapshot = b.createModule(.{
         .root_source_file = b.path("src/product/skill/catalog.zig"),
         .target = target,
@@ -2789,6 +3465,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_skill_state.addImport("metawork_log_contract", metawork_log_contract);
+    product_skill_state.addImport("config_file", config_file);
     product_skill_state.addImport("metawork_agent_contract", agent_contract);
     product_skill_state.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_state.addImport("product_skill_enablement", skill_enablement);
@@ -2832,6 +3509,7 @@ fn wireAgentCore(
     product_skill_runtime.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_runtime.addImport("product_skill_enablement", skill_enablement);
     product_skill_runtime.addImport("product_skill_management", skill_management);
+    product_skill_runtime.addImport("config_file", config_file);
     product_skill_runtime.addImport(
         "product_skill_management_runtime",
         product_skill_management_runtime,
@@ -2919,6 +3597,16 @@ fn wireAgentCore(
     task_recovery_job.addImport("product_task_checkpoint_store", checkpoint_store);
     task_recovery_job.addImport("product_task_execution_binding", owned_task_execution);
     task_recovery_job.addImport("product_task_worker_lease", task_worker_lease);
+    task_recovery_job.addImport("product_task_sharing", task_sharing);
+    const task_sharing_job = b.createModule(.{
+        .root_source_file = b.path("src/product/task/sharing_job.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_sharing_job.addImport("metawork_agent_contract", agent_contract);
+    task_sharing_job.addImport("product_task_agent_session", task_agent_session);
+    task_sharing_job.addImport("product_task_worker_lease", task_worker_lease);
+    task_sharing_job.addImport("product_task_sharing", task_sharing);
     task_recovery_job.addImport(
         "product_agent_protocol_adapter",
         product_agent_protocol_adapter,
@@ -2933,11 +3621,17 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     task_state.addImport("product_task_view_contract", task_view_contract);
+    const task_quote = b.createModule(.{ .root_source_file = b.path("src/product/task/quote.zig"), .target = target, .optimize = root_module.optimize });
+    task_state.addImport("product_task_quote", task_quote);
     media_source.addImport("product_task_view_contract", task_view_contract);
     task_state.addImport("metawork_agent_contract", agent_contract);
     task_state.addImport("metawork_product_instructions", product_instructions);
     task_state.addImport("metawork_product_models_contract", models_contract);
     task_state.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_state.addImport("product_task_shared_session", shared_session);
+    task_state.addImport("product_task_sharing", task_sharing);
+    task_state.addImport("product_task_sharing_job", task_sharing_job);
+    task_attachment.addImport("product_task_sharing", task_sharing);
     task_state.addImport("product_task_attachment", task_attachment);
     task_state.addImport("product_task_deletion", task_deletion);
     task_state.addImport("product_task_recovery", task_recovery);
@@ -2956,6 +3650,7 @@ fn wireAgentCore(
     task_persistence.addImport("product_task_terminal", task_terminal);
     task_persistence.addImport("metawork_agent_contract", agent_contract);
     task_persistence.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_persistence.addImport("product_task_shared_session", shared_session);
     task_persistence.addImport("product_task_checkpoint_store", checkpoint_store);
     task_persistence.addImport("product_task_state", task_state);
     product_control_history_schema.addImport("product_task_persistence", task_persistence);
@@ -2968,6 +3663,7 @@ fn wireAgentCore(
     task_policy.addImport("product_task_state", task_state);
     task_policy.addImport("product_task_attachment", task_attachment);
     task_policy.addImport("product_task_recovery", task_recovery);
+    task_policy.addImport("product_task_sharing", task_sharing);
     task_policy.addImport("product_task_checkpoint_record", checkpoint_record);
     const task_approval_job = b.createModule(.{
         .root_source_file = b.path("src/product/task/approval_job.zig"),
@@ -3010,6 +3706,7 @@ fn wireAgentCore(
     task_runtime.addImport("product_task_attachment", task_attachment);
     task_runtime.addImport("product_task_deletion", task_deletion);
     task_runtime.addImport("product_task_recovery", task_recovery);
+    task_runtime.addImport("product_task_sharing", task_sharing);
     task_runtime.addImport("product_task_agent_session", task_agent_session);
     task_runtime.addImport("product_task_execution_binding", owned_task_execution);
     task_runtime.addImport("product_task_worker_lease", task_worker_lease);
@@ -3022,20 +3719,16 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    task_execution.addImport("metawork_log_contract", metawork_log_contract);
     task_execution.addImport("product_credential_match", credential_match);
     task_execution.addImport("metawork_agent_contract", agent_contract);
     task_execution.addImport("product_task_checkpoint_record", checkpoint_record);
     task_execution.addImport("product_task_checkpoint_store", checkpoint_store);
-    task_execution.addImport("product_task_execution_binding", owned_task_execution);
     task_execution.addImport("product_task_agent_session", task_agent_session);
     task_execution.addImport("product_task_state", task_state);
     task_execution.addImport("product_task_policy", task_policy);
     task_execution.addImport("product_task_terminal", task_terminal);
     task_execution.addImport("product_task_worker_lease", task_worker_lease);
-    task_execution.addImport(
-        "product_agent_protocol_adapter",
-        product_agent_protocol_adapter,
-    );
     task_runtime.addImport("product_task_execution", task_execution);
     const task_view = b.createModule(.{
         .root_source_file = b.path("src/product/task/view.zig"),
@@ -3045,8 +3738,13 @@ fn wireAgentCore(
     task_view.addImport("product_task_view_contract", task_view_contract);
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
+    task_view_fixture.addOption([]const u8, "shared_task", @embedFile("frontend/src/contracts/__fixtures__/shared-task.fixture"));
+    task_view_fixture.addOption([]const u8, "shared_segments", @embedFile("frontend/src/contracts/__fixtures__/shared-segments.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
+    task_view_fixture.addOption([]const u8, "quoted_input", @embedFile("frontend/src/contracts/__fixtures__/quoted-input.fixture"));
     task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
+    task_view_fixture.addOption([]const u8, "permission_policy_records", @embedFile("frontend/src/contracts/__fixtures__/permission-policy-records.fixture"));
+    task_view_fixture.addOption([]const u8, "process_tools", @embedFile("frontend/src/contracts/__fixtures__/process-tools.fixture"));
     task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/contracts/__fixtures__/archived-task-summary.fixture"));
     const task_view_fixture_module = task_view_fixture.createModule();
     task_view.addImport("task_view_fixture", task_view_fixture_module);
@@ -3059,6 +3757,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_policy", task_policy);
     task_view.addImport("product_task_terminal", task_terminal);
     task_view.addImport("product_task_recovery", task_recovery);
+    task_view.addImport("product_task_sharing", task_sharing);
     task_runtime.addImport("product_task_view", task_view);
     const product_task = b.createModule(.{
         .root_source_file = b.path("src/product/task.zig"),
@@ -3067,6 +3766,7 @@ fn wireAgentCore(
     });
     product_task.addImport("product_task_persistence", task_persistence);
     product_task.addImport("product_task_checkpoint_store", checkpoint_store);
+    product_task.addImport("product_task_sharing", task_sharing);
     product_task.addImport("product_task_file_change_store", file_change_store);
     product_task.addImport("product_task_execution_binding", owned_task_execution);
     product_task.addImport("product_task_agent_session", task_agent_session);
@@ -3084,7 +3784,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     mcp_configuration.addImport("metawork_log_contract", metawork_log_contract);
-    mcp_configuration.addImport("no_follow_file", no_follow_file);
+    mcp_configuration.addImport("config_file", config_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);
     const product_mcp = b.createModule(.{
@@ -3143,6 +3843,12 @@ fn wireAgentCore(
     product_mcp_runtime.addImport("product_mcp_view", product_mcp_view);
     product_mcp_runtime.addImport("product_mcp_ports", product_mcp_ports);
     product_mcp_runtime.addImport("product_mcp_refresh_job", product_mcp_refresh_job);
+    // Every reason code Product writes for an MCP server's row, shared with
+    // the Renderer's contract and wording tests so both ends hold the same
+    // codes. Only the module's tests read it.
+    const mcp_diagnostic_fixture = b.addOptions();
+    mcp_diagnostic_fixture.addOption([]const u8, "mcp_diagnostics", @embedFile("frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture"));
+    product_mcp_runtime.addOptions("mcp_diagnostic_fixture", mcp_diagnostic_fixture);
     product_mcp.addImport("product_mcp_ports", product_mcp_ports);
     product_mcp.addImport("product_mcp_runtime", product_mcp_runtime);
     const product_control_account_projection = b.createModule(.{
@@ -3226,6 +3932,15 @@ fn wireAgentCore(
     });
     office_reader.addImport("app_output_file", output_file);
     office_reader.addImport("metawork_agent_contract", agent_contract);
+    // GB18030 text is decoded by the system's converter (delimited.zig).
+    // The module carries the SDK's framework path itself, as the system
+    // alert module does, so its own test artifact links without the app.
+    if (target.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| office_reader.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        office_reader.linkFramework("CoreFoundation", .{});
+    }
     const expat = b.dependency("expat", .{});
     office_reader.addIncludePath(b.path("build_support/expat"));
     office_reader.addCSourceFiles(.{
@@ -3233,18 +3948,19 @@ fn wireAgentCore(
         .files = &.{ "xmlparse.c", "xmlrole.c", "xmltok.c", "xcs.c", if (target.result.os.tag == .windows) "random_rand_s.c" else "random_arc4random_buf.c" },
         .flags = &.{ "-std=c99", "-DXML_STATIC" },
     });
-    const video_output = b.createModule(.{
-        .root_source_file = b.path("src/app/video_output.zig"),
+    const media_job_output = b.createModule(.{
+        .root_source_file = b.path("src/app/media_job_output.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    video_output.addImport("metawork_agent", agent);
-    video_output.addImport("metawork_product_workspace", product_workspace);
-    video_output.addImport("app_output_file", output_file);
+    media_job_output.addImport("metawork_agent", agent);
+    media_job_output.addImport("metawork_product_workspace", product_workspace);
+    media_job_output.addImport("app_output_file", output_file);
     product_control_ports.addImport("metawork_product_workspace", product_workspace);
     image_output.addImport("metawork_agent", agent);
     image_output.addImport("metawork_select_start", metawork_select_start);
     image_output.addImport("metawork_product_workspace", product_workspace);
+    image_output.addImport("app_output_file", output_file);
     const product_control_runtime = b.createModule(.{
         .root_source_file = b.path("src/product/control/runtime.zig"),
         .target = target,
@@ -3252,10 +3968,10 @@ fn wireAgentCore(
     });
     product_control_runtime.addImport("metawork_image_pixels", metawork_image_pixels);
     product_control_runtime.addImport("no_follow_file", no_follow_file);
+    product_control_runtime.addImport("config_file", config_file);
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
-    product_control_runtime.addImport("metawork_product_update", product_update);
     product_control_runtime.addImport("metawork_product_office_component", office_component);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
     product_control_runtime.addImport("metawork_account_contract", account_contract);
@@ -3299,9 +4015,18 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "task_open", @embedFile("frontend/src/contracts/__fixtures__/task-open.fixture"));
     product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "file_changes", @embedFile("frontend/src/contracts/__fixtures__/file-changes.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/contracts/__fixtures__/delivered-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "run_file_links", @embedFile("frontend/src/contracts/__fixtures__/run-file-links.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "renamed_outputs", @embedFile("frontend/src/contracts/__fixtures__/renamed-outputs.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "history_unconfirmed", @embedFile("frontend/src/contracts/__fixtures__/history-unconfirmed.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "refused_meanwhile", @embedFile("frontend/src/contracts/__fixtures__/refused-meanwhile.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "task_goal", @embedFile("frontend/src/contracts/__fixtures__/task-goal.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "messages_returned", @embedFile("frontend/src/contracts/__fixtures__/messages-returned.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "shared_folder", @embedFile("frontend/src/contracts/__fixtures__/shared-folder.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "conversation_context", @embedFile("frontend/src/contracts/__fixtures__/conversation-context.fixture"));
     product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/contracts/__fixtures__/session-pressure.fixture"));
     product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/contracts/__fixtures__/search-page.fixture"));
     product_control_contract_fixture.addOption([]const u8, "attachments_unavailable", @embedFile("frontend/src/contracts/__fixtures__/attachments-unavailable.fixture"));
@@ -3342,6 +4067,9 @@ fn wireAgentCore(
     product_control.addImport("metawork_product_attachment", product_attachment);
     product_control.addImport("metawork_product_workspace", product_workspace);
     product_control.addImport("metawork_product_skill", product_skill);
+    product_control.addImport("metawork_product_models", models);
+    product_control.addImport("metawork_product_models_contract", models_contract);
+    product_control.addImport("product_schedule_persistence", product_schedule_persistence);
 
     const bridge = b.createModule(.{
         .root_source_file = b.path("src/bridge.zig"),
@@ -3355,7 +4083,6 @@ fn wireAgentCore(
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
-    bridge.addImport("metawork_product_update", product_update);
     bridge.addImport("metawork_product_inbox", product_inbox);
     bridge.addImport("metawork_product_feedback", product_feedback);
     bridge.addImport("metawork_product_mcp", product_mcp);
@@ -3396,12 +4123,8 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_select_start", metawork_select_start);
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
-    const mcp_process_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/mcp_process.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    mcp_platform.addImport("metawork_mcp_process_compat", mcp_process_compat);
+    mcp_platform.addImport("app_credential_failure", app_credential_failure);
+    mcp_platform.addImport("metawork_log_contract", metawork_log_contract);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
@@ -3455,21 +4178,20 @@ fn wireAgentCore(
     models_coordinator.addImport("metawork_product_task", product_task);
     models_coordinator.addImport("metawork_product_workspace", product_workspace);
     models_coordinator.addImport("image_output", image_output);
-    models_coordinator.addImport("video_output", video_output);
+    models_coordinator.addImport("media_job_output", media_job_output);
     const app = b.createModule(.{
         .root_source_file = b.path("src/app.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     app.addImport("no_follow_file", no_follow_file);
+    // What a file is, by Product Control's one rule, for the file check.
+    app.addImport("product_control_file_preview", file_preview);
+    // The system time zone reader (src/app/system_time_zone.zig).
+    app.addImport("tempora", b.dependency("tempora", .{ .target = target, .optimize = root_module.optimize }).module("tempora"));
     // The fs engine Application composes and injects (docs/filesystem.md).
     // It never has step-boundary fault points; only the family's own tests
     // and fixture link an engine that does.
-    const app_fs_contract = b.createModule(.{
-        .root_source_file = b.path("src/foundation/fs/contract.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
     const app_fs_engine = b.createModule(.{
         .root_source_file = b.path("src/foundation/fs/engine.zig"),
         .target = target,
@@ -3482,9 +4204,8 @@ fn wireAgentCore(
     app_fs_options.addOption(bool, "fault_points", false);
     app_fs_engine.addOptions("metawork_fs_options", app_fs_options);
     app.addImport("metawork_fs_contract", app_fs_contract);
+    app.addImport("config_file", config_file);
     app.addImport("metawork_fs_engine", app_fs_engine);
-    // MCP quarantine moves go through the Files port Application injects.
-    mcp_platform.addImport("metawork_fs_contract", app_fs_contract);
     // Product Control's drafts store (docs/product-architecture.md). It
     // reaches the disk only through the Files port Application injects.
     const product_drafts = b.createModule(.{
@@ -3492,10 +4213,25 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_drafts.addImport("product_task_quote", task_quote);
     product_drafts.addImport("metawork_fs_contract", app_fs_contract);
     product_drafts.addImport("metawork_log_contract", metawork_log_contract);
     app.addImport("metawork_product_drafts", product_drafts);
     bridge.addImport("metawork_product_drafts", product_drafts);
+    bridge.addImport("config_file", config_file);
+    // Product Control's memory store (docs/product-architecture.md, 记忆).
+    // Like the drafts store, it reaches the disk only through the Files
+    // port Application injects.
+    const product_memory = b.createModule(.{
+        .root_source_file = b.path("src/product/memory.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    product_memory.addImport("metawork_fs_contract", app_fs_contract);
+    product_memory.addImport("config_file", config_file);
+    product_memory.addImport("metawork_log_contract", metawork_log_contract);
+    product_control_runtime.addImport("metawork_product_memory", product_memory);
+    app.addImport("metawork_product_memory", product_memory);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);
@@ -3515,13 +4251,12 @@ fn wireAgentCore(
     // and, started with `--execution-host`, the process that runs AgentCore.
     app.addImport("app_execution_client", app_execution_client);
     app.addImport("app_execution_server", app_execution_server);
+    app.addImport("metawork_thread", metawork_thread);
     app.addImport("event_pump", event_pump);
     app.addImport("metawork_product_office_component", office_component);
     if (target.result.os.tag == .macos)
         app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
     app.addAnonymousImport("office_input_lock", .{ .root_source_file = b.path("build_support/office-python.lock.json") });
-    app.addImport("metawork_product_update", product_update);
-    app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);
     app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);
@@ -3555,17 +4290,24 @@ fn wireAgentCore(
     app.addImport("account_loopback", account_loopback);
     app.addImport("metawork_oauth_loopback_transport", metawork_oauth_loopback_transport);
     app.addImport("metawork_select_start", metawork_select_start);
+    app.addImport("metawork_commit_headroom", metawork_commit_headroom);
+    // The listeners of HTML outputs' local web sites: exclusive, on the
+    // loopback address only.
+    const metawork_loopback_listen = b.createModule(.{
+        .root_source_file = b.path("src/foundation/loopback_listen.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app.addImport("metawork_loopback_listen", metawork_loopback_listen);
     app.addImport("app_fault", app_fault);
     app.addImport("metawork_http_memory", metawork_http_memory);
     app.addImport("metawork_http_transport", metawork_http_transport);
     app.addImport("account_ports", account_ports);
     app.addImport("account_credential_store", account_credential_store);
+    app.addImport("app_credential_failure", app_credential_failure);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
-    app.addImport(
-        "metawork_app_single_instance_compat",
-        app_single_instance_compat,
-    );
+    app.addImport("metawork_app_instance", app_instance);
 
     app.addImport("metawork_image_pixels", metawork_image_pixels);
     app.addImport("metawork_image_metadata", metawork_image_metadata);
@@ -3575,7 +4317,6 @@ fn wireAgentCore(
     root_module.addImport("metawork_app", app);
     root_module.link_libc = bundle.link_libc;
     return .{
-        .product_update = product_update,
         .product_inbox = product_inbox,
         .product_feedback = product_feedback,
         .product_drafts = product_drafts,
@@ -3596,6 +4337,7 @@ fn wireAgentCore(
         .models = models,
         .account_contract = account_contract,
         .account_summary = account_summary,
+        .account_avatar = account_avatar,
         .account_credential_store = account_credential_store,
         .account_loopback = account_loopback,
         .metawork_oauth_loopback_transport = metawork_oauth_loopback_transport,
@@ -3615,6 +4357,7 @@ fn wireAgentCore(
         .agent_completion = agent_completion,
         .agent_http_transport = agent_http_transport,
         .metawork_image_metadata = metawork_image_metadata,
+        .metawork_audio_format = metawork_audio_format,
         .metawork_image_encode = metawork_image_encode,
         .product_permission_review = product_permission_review,
         .product_permission_decision = product_permission_decision,
@@ -3623,14 +4366,17 @@ fn wireAgentCore(
         .agent_link = agent_link,
         .app_execution_host = app_execution_host,
         .app_process_spawn = app_process_spawn,
+        .app_credential_failure = app_credential_failure,
         .app_execution_mode = app_execution_mode,
         .app_execution_server = app_execution_server,
         .app_execution_client = app_execution_client,
-        .agent_file_delivery = agent_file_delivery,
+        .app_execution_supervision = app_execution_supervision,
+        .agent_present_files = agent_present_files,
         .agent_catalog = agent_catalog,
         .agent_checkpoint = agent_checkpoint,
         .agent_provider_probe = agent_provider_probe,
         .agent_mcp_connector = agent_mcp_connector,
+        .agent_mcp_tool_observation = agent_mcp_tool_observation,
         .agent_mcp_catalog = agent_mcp_catalog,
         .agent_mcp_http_protocol = agent_mcp_http_protocol,
         .agent_mcp_envelope = agent_mcp_envelope,
@@ -3658,7 +4404,7 @@ fn wireAgentCore(
         .product_workspace = product_workspace,
         .product_workspace_runtime = product_workspace_runtime,
         .image_output = image_output,
-        .video_output = video_output,
+        .media_job_output = media_job_output,
         .output_file = output_file,
         .account_coordinator = account_coordinator,
         .metask_http_transport = metask_http_transport,
@@ -3692,6 +4438,8 @@ fn wireAgentCore(
         .product_task_checkpoint_store = checkpoint_store,
         .product_task_file_change_store = file_change_store,
         .product_task_checkpoint_record = checkpoint_record,
+        .product_task_shared_session = shared_session,
+        .product_task_sharing = task_sharing,
         .product_task_worker_lease = task_worker_lease,
         .product_task_execution_binding = owned_task_execution,
         .product_task_agent_session = task_agent_session,
@@ -3737,4 +4485,202 @@ fn selectedArtifact(b: *std.Build) ArtifactOption {
 fn existingImport(module: *std.Build.Module, name: []const u8) *std.Build.Module {
     return module.import_table.get(name) orelse
         std.debug.panic("Native SDK root module does not expose required import '{s}'", .{name});
+}
+
+// Keep tests that write near-limit shared copies here so their peak memory
+// does not overlap between binaries. Add future large-copy tests here too;
+// other new tests run automatically in the second binary.
+const shared_session_shard_a: []const []const u8 = &.{
+    "a conversation that gets too large to be shared goes on in MetaWork alone, and what was shared stays as it is",
+    "a shared copy too large for anybody to open is said to be so, and the Task goes on from what MetaWork saved",
+    "a turn that makes the shared copy larger than anybody can open is not the last one",
+    "of two that begin at the same moment one goes on, and the other is told",
+    "a title that found the conversation busy for a moment is written with no turn after it",
+    "what others did while MetaWork was to write its title is seen at once, and nothing is sent past them",
+    "whoever asks for the conversation has it before its last message is read, and what comes back late is taken only while it is true",
+    "a title that takes all the time quitting has is the last thing asked, and is written after the next start",
+    "a message sent again before MetaWork has looked who has the conversation comes back whole, and goes once it has",
+    "before both sides agree on a title the one that stays goes by who gave each",
+    "the first message of a new shared Task is sent and answered from the interface, in a folder of MetaWork's own",
+    "a message does not wait for a title that never gets written, and can be sent again once it is",
+    "a title that could not be written keeps no message back, and is written later",
+    "quitting while a conversation is being opened loses nothing, at whatever point",
+    "without the shared directory that was used a new Task works, unshared, until it is back",
+    "the conversation of an application that died is free, and nothing it saved is lost",
+    "a conversation too long for a checkpoint is handed over with every turn, and archived",
+    "a first message that failed before its session was made can be sent again on a new machine",
+    "who asks for a conversation that is confirmed and not recorded yet is told so at once",
+    "an edited message no checkpoint has leaves the history shown once, and later ones can be edited",
+    "a shared Task goes on from its checkpoints when AgentCore runs in a process of its own",
+    "a Task that was compacted keeps checkpoints of what it says after somebody else went on",
+    "a turn that ended is shown so before its checkpoint is made, and MetaWork keeps the conversation until then",
+    "a call that does not come back keeps nobody from quitting, and its answer is not taken",
+    "what is asked for while the Session is still being closed takes place after that, in a shared conversation",
+    "what MetaCodes writes while it has a conversation is shown as it comes, and only read",
+    "the first message of a new shared Task takes files along from the interface, in a folder the person chose",
+    "the first message of a new shared Task takes files along from the interface, in a folder of MetaWork's own",
+    "nothing of MetaWork's is taken for replaced where another application only goes on",
+    "the first message of a new shared Task is sent and answered from the interface, in a folder the person chose",
+    "a message sent again word for word stays on screen when the conversation comes back, also without a checkpoint",
+    "whoever asks for a conversation while MetaWork waits for its answer about it is told so, and has it next",
+    "an edit takes out nothing others were answered without asking, behind a turn whose end was not read before a crash",
+    "a request nobody answers is taken back after its time, and nobody lets go for it later",
+    "progress that is noted late counts from when it was made, whatever was noted before it",
+    "only a whole read that succeeded, and once, and a write that is there bring a turn further",
+    "a scan of the Skills gives its place back when it is refused, called off or made",
+    "messages one after the other have the last one read once or twice, and every turn is MetaWork's own",
+    "a turn nothing was read of yet is MetaWork's own after quitting, a crash, a new title, and a night's sleep",
+    "an edit begins no reading, waits a moment for one under way, and is not held up by one that does not end",
+    "a shared copy that is about to be left is not read",
+    "a shared Task whose checkpoint is gone goes on from the shared copy, and only one without a copy is said to be lost",
+    "a message that reads as the stopped one did is told from it, where a crash kept both from being counted",
+    "a Task whose Workspace is gone is deleted once an empty folder of that name is there",
+    "a shared directory nothing can be written to leaves a new Task in MetaWork alone, and working",
+    "a Task whose turn the shared copy could not take stays shared until that is there",
+    "a turn neither a checkpoint nor the shared copy has keeps the conversation here, and says so at once",
+    "a Task's conversation is kept where the application says, whatever METASK_HOME names for the execution process",
+};
+
+const SharedSessionShards = union(enum) {
+    ok: struct {
+        first: []const []const u8,
+        second: []const []const u8,
+    },
+    failed: []const u8,
+};
+
+fn sharedSessionShards(b: *std.Build) SharedSessionShards {
+    return collectSharedSessionShards(b) catch |err| switch (err) {
+        error.OutOfMemory => .{ .failed = "out of memory while splitting shared_session_test.zig" },
+    };
+}
+
+fn appendProblem(b: *std.Build, problems: *std.ArrayList([]const u8), message: []const u8) error{OutOfMemory}!void {
+    try problems.append(b.allocator, message);
+}
+
+fn collectSharedSessionShards(b: *std.Build) error{OutOfMemory}!SharedSessionShards {
+    const path = "tests/integration/lifecycle/shared_session_test.zig";
+    const source = b.build_root.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(16 * 1024 * 1024)) catch |err|
+        return .{ .failed = b.fmt("could not read {s}: {t}", .{ path, err }) };
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    var all: std.ArrayList([]const u8) = .empty;
+    const terminated = try b.allocator.dupeZ(u8, source);
+    var tree = try std.zig.Ast.parse(b.allocator, terminated, .zig);
+    defer tree.deinit(b.allocator);
+    if (tree.errors.len != 0)
+        return .{ .failed = b.fmt("could not parse {s}: {d} syntax errors", .{ path, tree.errors.len }) };
+    for (0..tree.nodes.len) |node_number| {
+        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(node_number)));
+        switch (tree.nodeTag(node)) {
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) continue;
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) {
+                    try appendProblem(b, &problems, b.fmt("@import in {s} must have one string literal argument", .{path}));
+                    continue;
+                }
+                const imported = std.zig.string_literal.parseAlloc(b.allocator, tree.tokenSlice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidLiteral => {
+                        try appendProblem(b, &problems, b.fmt("invalid @import argument in {s}", .{path}));
+                        continue;
+                    },
+                };
+                if (std.mem.endsWith(u8, imported, ".zig"))
+                    try appendProblem(b, &problems, b.fmt("file @import(\"{s}\") in {s} needs its tests included in the shared session split", .{ imported, path }));
+                continue;
+            },
+            else => {},
+        }
+        if (tree.nodeTag(node) != .test_decl) continue;
+        const token = tree.nodeData(node).opt_token_and_node[0].unwrap() orelse {
+            try appendProblem(b, &problems, b.fmt("unnamed test declaration in {s}", .{path}));
+            continue;
+        };
+        if (tree.tokenTag(token) != .string_literal) {
+            try appendProblem(b, &problems, b.fmt("test name is not a string literal in {s}: {s}", .{ path, tree.tokenSlice(token) }));
+            continue;
+        }
+        const name = std.zig.string_literal.parseAlloc(b.allocator, tree.tokenSlice(token)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => {
+                try appendProblem(b, &problems, b.fmt("invalid test name in {s}: {s}", .{ path, tree.tokenSlice(token) }));
+                continue;
+            },
+        };
+        var duplicate = false;
+        for (all.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) {
+                try appendProblem(b, &problems, b.fmt("duplicate test name in {s}: \"{s}\"", .{ path, name }));
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) try all.append(b.allocator, name);
+    }
+
+    for (shared_session_shard_a, 0..) |name, i| {
+        for (shared_session_shard_a[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, name, other))
+                try appendProblem(b, &problems, b.fmt("duplicate name in shared_session_shard_a: \"{s}\"", .{name}));
+        }
+        const found = for (all.items) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) break true;
+        } else false;
+        if (!found)
+            try appendProblem(b, &problems, b.fmt("shared_session_shard_a names a test missing from {s}: \"{s}\"", .{ path, name }));
+    }
+
+    var first: std.ArrayList([]const u8) = .empty;
+    var second: std.ArrayList([]const u8) = .empty;
+    for (all.items) |name| {
+        const filter = uniqueTestFilter(b, name, all.items) orelse {
+            try appendProblem(b, &problems, b.fmt("could not build an apostrophe-free filter for \"{s}\" in {s}", .{ name, path }));
+            continue;
+        };
+        var hits: usize = 0;
+        const expected = b.fmt(".test.{s}", .{name});
+        for (all.items) |candidate| {
+            if (std.mem.indexOf(u8, b.fmt(".test.{s}", .{candidate}), filter) != null) hits += 1;
+        }
+        if (hits != 1 or std.mem.indexOf(u8, expected, filter) == null) {
+            try appendProblem(b, &problems, b.fmt("filter \"{s}\" for \"{s}\" matched {d} tests in {s}", .{ filter, name, hits, path }));
+            continue;
+        }
+        const in_first = for (shared_session_shard_a) |selected| {
+            if (std.mem.eql(u8, selected, name)) break true;
+        } else false;
+        if (in_first)
+            try first.append(b.allocator, filter)
+        else
+            try second.append(b.allocator, filter);
+    }
+
+    if (first.items.len != shared_session_shard_a.len or first.items.len + second.items.len != all.items.len)
+        try appendProblem(b, &problems, b.fmt("shared session shard counts ({d} + {d}) do not equal source total ({d}); A names {d} in {s}", .{ first.items.len, second.items.len, all.items.len, shared_session_shard_a.len, path }));
+
+    if (problems.items.len != 0)
+        return .{ .failed = try std.mem.join(b.allocator, "\n", problems.items) };
+
+    return .{ .ok = .{ .first = first.items, .second = second.items } };
+}
+
+fn uniqueTestFilter(b: *std.Build, name: []const u8, all: []const []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '\'') == null)
+        return b.fmt(".test.{s}", .{name});
+    var best: ?[]const u8 = null;
+    var parts = std.mem.splitScalar(u8, name, '\'');
+    while (parts.next()) |part| {
+        if (part.len == 0) continue;
+        if (best != null and part.len <= best.?.len) continue;
+        var matches: usize = 0;
+        for (all) |candidate| {
+            if (std.mem.indexOf(u8, b.fmt(".test.{s}", .{candidate}), part) != null) matches += 1;
+        }
+        if (matches == 1) best = part;
+    }
+    return best;
 }

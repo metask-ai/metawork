@@ -17,12 +17,14 @@ pub const AuthorizationUrl = struct {
     }
 };
 
-pub const RechargePage = struct {
+/// Opens one of Account's fixed Metask pages in the system browser. It
+/// takes the page, never an address.
+pub const MetaskPage = struct {
     context: *anyopaque,
     open_fn: *const fn (*anyopaque, []const u8) anyerror!void,
 
-    pub fn open(self: RechargePage) !void {
-        try self.open_fn(self.context, contract.recharge_page_url);
+    pub fn open(self: MetaskPage, page: contract.MetaskPage) !void {
+        try self.open_fn(self.context, page.url());
     }
 };
 
@@ -68,7 +70,7 @@ pub const BootClock = struct {
 pub const Platform = struct {
     credentials: credential_store.Backend,
     authorization_url: AuthorizationUrl,
-    recharge_page: RechargePage,
+    metask_page: MetaskPage,
     timer: Timer,
     wall_clock: WallClock,
     boot_clock: BootClock,

@@ -6,7 +6,7 @@ pub const wire = @import("product_task_persistence");
 fn validateState(allocator: std.mem.Allocator, state: wire.StateWire, limits: wire.Limits) !void {
     // validateCandidate alone omits failure-record bounds and checkpoint
     // restoration rules. Reuse both real Product paths rather than copy them.
-    if (wire.validateCandidate(&state, limits) != null) return error.Invalid;
+    if (try wire.validateCandidate(allocator, &state, limits) != null) return error.Invalid;
     if (state.failures.len > wire.max_failure_records) return error.Invalid;
     for (state.failures) |failure| {
         if (failure.task_id == 0 or failure.recent_order == 0 or failure.reason.len == 0 or failure.reason.len > wire.max_failure_reason_bytes or !std.unicode.utf8ValidateSlice(failure.reason)) return error.Invalid;
@@ -44,6 +44,7 @@ fn primaryNames(comptime table: []const u8) []const []const u8 {
     if (std.mem.eql(u8, table, "retained_records")) return &.{ "kind", "id", "occurrence" };
     if (std.mem.eql(u8, table, "task_ui_history")) return &.{ "task_id", "request_id" };
     if (std.mem.eql(u8, table, "task_permission_grants")) return &.{ "task_id", "grant_id" };
+    if (std.mem.eql(u8, table, "task_foreign_segments")) return &.{ "task_id", "ordinal" };
     if (std.mem.eql(u8, table, "task_input_submissions")) return &.{ "task_id", "operation_id" };
     if (std.mem.eql(u8, table, "runs") or std.mem.eql(u8, table, "task_compacts")) return &.{ "task_id", "id" };
     if (std.mem.eql(u8, table, "run_thinking")) return &.{ "task_id", "run_id", "activity_order" };
@@ -328,7 +329,8 @@ const Record = struct {
         };
     }
     fn json(self: @This(), comptime T: type, name: []const u8) !T {
-        return std.json.parseFromSliceLeaky(T, self.allocator, try self.t(name), .{ .allocate = .alloc_always });
+        return std.json.parseFromSliceLeaky(T, self.allocator, try self.t(name), .{ .allocate = .alloc_always }) catch |err|
+            if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
     }
     fn ojson(self: @This(), comptime T: type, name: []const u8) !?T {
         return if (try self.isNull(name)) null else try self.json(T, name);
@@ -345,8 +347,18 @@ fn query(allocator: std.mem.Allocator, database: sql.Database, statement: []cons
     var records = Records{ .allocator = allocator };
     const outcome = database.query(statement, params, .{ .context = &records, .receive_fn = Records.receive });
     if (records.failed) return error.OutOfMemory;
-    if (outcome != .ok) return error.QueryFailed;
+    if (outcome != .ok) return queryFailure(outcome);
     return records;
+}
+
+/// Damage is the only failure that says anything about what the file holds.
+fn queryFailure(outcome: sql.QueryOutcome) error{ Corrupt, Busy, IoFailed, QueryFailed } {
+    return switch (outcome) {
+        .corrupt => error.Corrupt,
+        .busy => error.Busy,
+        .definite_io_failure => error.IoFailed,
+        .ok, .cancelled, .rejected, .resource_exhausted, .unavailable => error.QueryFailed,
+    };
 }
 
 // The sink may have received rows before Storage reports its byte limit.
@@ -364,7 +376,7 @@ fn pageQuery(allocator: std.mem.Allocator, temporary: std.mem.Allocator, databas
             page_limit.* = @max(1, page_limit.* / 2);
             continue;
         }
-        if (outcome != .ok) return error.QueryFailed;
+        if (outcome != .ok) return queryFailure(outcome);
         var result: Records = .{ .allocator = allocator };
         try result.adopt(&page);
         return result;
@@ -426,7 +438,8 @@ fn validatePreserved(allocator: std.mem.Allocator, state: wire.StateWire, preser
         if (v.id == 0 or (v.kind == .task and v.id >= state.next_task_id) or (v.kind == .workspace and v.id >= state.next_workspace_id)) return error.Invalid;
     }
     for (preserved.read_only_tasks) |v| {
-        const original = try std.json.parseFromSliceLeaky(struct { id: u64, recent_order: u64, workspace_id: u64 }, allocator, v.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const original = std.json.parseFromSliceLeaky(struct { id: u64, recent_order: u64, workspace_id: u64 }, allocator, v.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
         if (original.id != v.task_id or original.recent_order != v.recent_order) return error.Invalid;
         var found = false;
         for (state.tasks) |task| {
@@ -475,6 +488,7 @@ fn build(allocator: std.mem.Allocator, state: wire.StateWire, preserved: wire.Pr
         for (task.compacts, 0..) |v, position| try batch.add("task_compacts", .{ .task_id = try batch.u(task.id), .id = try batch.u(v.id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.ui_history, 0..) |v, position| try batch.add("task_ui_history", .{ .task_id = try batch.u(task.id), .request_id = try batch.u(v.request_id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.permission_grants, 0..) |v, position| try batch.add("task_permission_grants", .{ .task_id = try batch.u(task.id), .grant_id = try batch.u(v.id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
+        for (task.foreign_segments, 0..) |v, position| try batch.add("task_foreign_segments", .{ .task_id = try batch.u(task.id), .ordinal = try ordinal(position), .after_run_id = try batch.ou(v.after_run_id), .first_message = try batch.u(v.first_message), .last_message = try batch.u(v.last_message), .kind = t(v.kind) });
         for (task.input_submissions, 0..) |v, position| try batch.add("task_input_submissions", .{ .task_id = try batch.u(task.id), .operation_id = b(v.submission.operation_id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.runs) |run| for (run.additional_inputs) |v| try batch.add("run_additional_inputs", .{ .task_id = try batch.u(task.id), .run_id = try batch.u(run.id), .id = try batch.u(v.id), .payload = try batch.json(v) });
     }
@@ -570,7 +584,7 @@ pub fn loadRelocations(allocator: std.mem.Allocator, database: sql.Database) ![]
 fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database: sql.Database, limits: wire.Limits) !wire.StateWire {
     const roots = try query(allocator, database, "SELECT * FROM history_state", &.{});
     if (roots.values.items.len == 0) {
-        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_permission_grants)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
+        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_permission_grants)+(SELECT COUNT(*) FROM task_foreign_segments)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
         if (try existing.row(0).i("total") != 0) return error.MissingState;
         return error.EmptyHistory;
     }
@@ -602,6 +616,12 @@ fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database
         for (task.permission_grants, 0..) |*v, i| {
             v.* = try grants.row(i).json(wire.PermissionGrantWire, "payload");
             if (v.id != try grants.row(i).u("grant_id")) return error.Invalid;
+        }
+        const segments = try ordered(allocator, temporary, database, "task_foreign_segments", task_params);
+        task.foreign_segments = try allocator.alloc(wire.ForeignSegmentWire, segments.values.items.len);
+        for (task.foreign_segments, 0..) |*v, i| {
+            const row = segments.row(i);
+            v.* = .{ .after_run_id = try row.ou("after_run_id"), .first_message = try row.u("first_message"), .last_message = try row.u("last_message"), .kind = try row.t("kind") };
         }
         const submissions = try ordered(allocator, temporary, database, "task_input_submissions", task_params);
         task.input_submissions = try allocator.alloc(wire.InputSubmissionWire, submissions.values.items.len);
@@ -702,6 +722,11 @@ fn readWorkspace(row: Record) !wire.WorkspaceWire {
 
 fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
     const checkpoint = v.checkpoint;
+    const told = if (checkpoint) |cp| cp.session.told else null;
+    const context = if (checkpoint) |cp| cp.context else null;
+    const shared = v.shared;
+    const synced = if (shared) |value| value.synced else null;
+    const own = if (shared) |value| value.own else null;
     try batch.add("tasks", .{
         .presentation_format = try oi(if (v.presentation_format) |format| @as(u64, format) else null),
         .next_presentation_order = try batch.ou(v.next_presentation_order),
@@ -716,6 +741,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .workspace_root = b(v.workspace_root),
         .title = b(v.title),
         .title_redacted = boolean(v.title_redacted),
+        .title_by_user = if (v.title_by_user) |value| boolean(value) else sql.Value.null_value,
         .archived = boolean(v.archived),
         .pinned = boolean(v.pinned),
         .permission_profile = t(v.permission_profile),
@@ -728,6 +754,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .protocol = t(v.binding.protocol),
         .model = b(v.binding.model),
         .model_intent_json = try batch.ojson(v.model_intent),
+        .reasoning_effort = ot(v.reasoning_effort),
         .next_run_generation = try batch.u(v.next_run_generation),
         .compact_boundary = try batch.u(v.compact_boundary),
         .checkpoint_anchor = t(v.checkpoint_anchor),
@@ -741,9 +768,26 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .checkpoint_last_run_id = try batch.ou(if (checkpoint) |cp| cp.session.last_run_id else null),
         .checkpoint_last_compact_id = try batch.ou(if (checkpoint) |cp| cp.session.last_compact_id else null),
         .checkpoint_model = ob(if (checkpoint) |cp| cp.session.model else null),
+        .checkpoint_message_count = try batch.ou(if (checkpoint) |cp| cp.session.message_count else null),
+        .checkpoint_told_run_id = try batch.ou(if (told) |value| value.last_run_id else null),
+        .checkpoint_told_compact_id = try batch.ou(if (told) |value| value.last_compact_id else null),
         .checkpoint_terminal_kind = ot(if (checkpoint) |cp| cp.anchor.terminal.kind else null),
         .checkpoint_terminal_id = try batch.ou(if (checkpoint) |cp| cp.anchor.terminal.id else null),
         .checkpoint_binding_epoch = try batch.ou(if (checkpoint) |cp| cp.anchor.binding_epoch else null),
+        .checkpoint_context_source_id = ob(if (context) |value| value.source_id else null),
+        .checkpoint_context_used_tokens = try batch.ou(if (context) |value| value.used_tokens else null),
+        .checkpoint_context_window_tokens = try batch.ou(if (context) |value| value.window_tokens else null),
+        .share_state = t(v.share_state),
+        .shared_session_id = ot(if (shared) |value| value.session_id else null),
+        .share_origin = ot(if (shared) |value| value.origin else null),
+        .share_root = ob(if (shared) |value| value.root else null),
+        .share_published = if (shared) |value| boolean(value.published) else sql.Value.null_value,
+        .share_deleting = if (shared) |value| boolean(value.deleting) else sql.Value.null_value,
+        .synced_title = ob(if (synced) |value| value.title else null),
+        .synced_archived = if (synced) |value| boolean(value.archived) else sql.Value.null_value,
+        .own_content_id = ot(if (own) |value| value.content_id else null),
+        .own_count = try batch.ou(if (own) |value| value.count else null),
+        .own_tail_digest = try batch.odigest(if (own) |value| value.tail_digest else null),
     });
 }
 
@@ -763,6 +807,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.workspace_root = try row.b("workspace_root");
     v.title = try row.b("title");
     v.title_redacted = try row.boolean("title_redacted");
+    v.title_by_user = if (try row.isNull("title_by_user")) null else try row.boolean("title_by_user");
     v.archived = try row.boolean("archived");
     v.pinned = try row.boolean("pinned");
     v.permission_profile = try row.t("permission_profile");
@@ -775,6 +820,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.binding.protocol = try row.t("protocol");
     v.binding.model = try row.b("model");
     v.model_intent = try row.ojson(wire.ModelIntentWire, "model_intent_json");
+    v.reasoning_effort = try row.ot("reasoning_effort");
     v.next_run_generation = try row.u("next_run_generation");
     v.compact_boundary = try row.u("compact_boundary");
     v.checkpoint_anchor = try row.t("checkpoint_anchor");
@@ -785,7 +831,34 @@ fn readTask(row: Record) !wire.TaskWire {
     v.input_submissions = &.{};
     v.ui_history = &.{};
     v.checkpoint = try readCheckpoint(row);
+    v.share_state = try row.t("share_state");
+    v.shared = try readShared(row);
+    v.foreign_segments = &.{};
     return v;
+}
+
+fn readShared(row: Record) !?wire.SharedSessionWire {
+    try row.optionalGroup(.{ "shared_session_id", "share_origin", "share_root", "share_published", "share_deleting" });
+    try row.optionalGroup(.{ "synced_title", "synced_archived" });
+    try row.optionalGroup(.{ "own_content_id", "own_count" });
+    if (try row.isNull("shared_session_id"))
+        return if (try row.isNull("synced_title") and try row.isNull("own_content_id") and try row.isNull("own_tail_digest")) null else error.Invalid;
+    return .{
+        .session_id = try row.t("shared_session_id"),
+        .origin = try row.t("share_origin"),
+        .root = try row.b("share_root"),
+        .published = try row.boolean("share_published"),
+        .deleting = try row.boolean("share_deleting"),
+        .synced = if (try row.isNull("synced_title")) null else .{
+            .title = try row.b("synced_title"),
+            .archived = try row.boolean("synced_archived"),
+        },
+        .own = if (try row.isNull("own_content_id")) null else .{
+            .content_id = try row.t("own_content_id"),
+            .count = try row.u("own_count"),
+            .tail_digest = if (try row.isNull("own_tail_digest")) null else try row.digest("own_tail_digest"),
+        },
+    };
 }
 
 fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void {
@@ -796,6 +869,12 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .coverage = t(v.coverage),
         .conversation_position = try batch.ou(v.conversation_position),
         .superseded_by_run_id = try batch.ou(v.superseded_by_run_id),
+        .recovery_source_run_id = try batch.ou(v.recovery_source_run_id),
+        .execution_loss = ot(v.execution_loss),
+        .core_received_input = if (v.core_received_input) |value| boolean(value) else sql.Value.null_value,
+        .shared_copy = t(v.shared_copy),
+        .context_compacted = boolean(v.context_compacted),
+        .unfinished_tool_names_json = if (v.unfinished_tools.len == 0) sql.Value.null_value else try batch.json(v.unfinished_tools),
         .generation = try batch.u(v.generation),
         .execution_generation = try batch.u(v.execution_generation),
         .execution_protocol = t(v.execution_protocol),
@@ -813,7 +892,9 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .outcome = ot(v.outcome),
         .cause = ot(v.cause),
         .outputs_json = try batch.json(v.outputs),
-        .updated_output_ids_json = try batch.json(v.updated_output_ids),
+        .updated_output_ids_json = try batch.json(try updatedOutputIds(batch.allocator, v.updated_outputs)),
+        .updated_output_contents_json = try batch.ojson(try updatedOutputContents(batch.allocator, v.updated_outputs)),
+        .media_jobs_json = if (v.media_jobs.len == 0) sql.Value.null_value else try batch.json(v.media_jobs),
         .input_json = try batch.json(v.input),
         .submission_json = try batch.ojson(v.submission),
         .commentary_ends_json = try batch.json(v.commentary_ends),
@@ -832,12 +913,41 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
     });
 }
 
+fn updatedOutputIds(allocator: std.mem.Allocator, outputs: []const wire.UpdatedOutput) ![]const [32]u8 {
+    const ids = try allocator.alloc([32]u8, outputs.len);
+    for (ids, outputs) |*id, output| id.* = output.id;
+    return ids;
+}
+
+/// Null when nothing was updated or the contents were not recorded: a Run
+/// recorded before they were is written back as it was read.
+fn updatedOutputContents(allocator: std.mem.Allocator, outputs: []const wire.UpdatedOutput) !?[]const wire.UpdatedOutput.Content {
+    if (outputs.len == 0 or outputs[0].content == null) return null;
+    const contents = try allocator.alloc(wire.UpdatedOutput.Content, outputs.len);
+    for (contents, outputs) |*content, output| content.* = output.content orelse return error.Invalid;
+    return contents;
+}
+
+fn joinUpdatedOutputs(allocator: std.mem.Allocator, ids: []const [32]u8, contents: ?[]const wire.UpdatedOutput.Content) ![]const wire.UpdatedOutput {
+    if (contents) |values| if (values.len != ids.len) return error.Invalid;
+    const outputs = try allocator.alloc(wire.UpdatedOutput, ids.len);
+    for (outputs, ids, 0..) |*output, id, index| output.* = .{ .id = id, .content = if (contents) |values| values[index] else null };
+    return outputs;
+}
+
 fn readRun(row: Record) !wire.RunWire {
     var v: wire.RunWire = undefined;
     v.id = try row.u("id");
     v.coverage = try row.t("coverage");
     v.conversation_position = try row.ou("conversation_position");
     v.superseded_by_run_id = try row.ou("superseded_by_run_id");
+    v.recovery_source_run_id = try row.ou("recovery_source_run_id");
+    v.execution_loss = try row.ot("execution_loss");
+    v.core_received_input = if (try row.isNull("core_received_input")) null else try row.boolean("core_received_input");
+    v.shared_copy = try row.t("shared_copy");
+    v.context_compacted = try row.boolean("context_compacted");
+    // Each name is a JSON string: an array of byte values is refused.
+    v.unfinished_tools = try row.ojson([]const wire.UnfinishedToolName, "unfinished_tool_names_json") orelse &.{};
     v.generation = try row.u("generation");
     v.execution_generation = try row.u("execution_generation");
     v.execution_protocol = try row.t("execution_protocol");
@@ -874,7 +984,12 @@ fn readRun(row: Record) !wire.RunWire {
     v.thinking = &.{};
     v.file_changes = if (v.file_change_observation == null) null else &.{};
     v.outputs = try row.json([]wire.OutputWire, "outputs_json");
-    v.updated_output_ids = try row.json([]const [32]u8, "updated_output_ids_json");
+    v.updated_outputs = try joinUpdatedOutputs(
+        row.allocator,
+        try row.json([]const [32]u8, "updated_output_ids_json"),
+        try row.ojson([]const wire.UpdatedOutput.Content, "updated_output_contents_json"),
+    );
+    v.media_jobs = try row.ojson([]const wire.MediaJobWire, "media_jobs_json") orelse &.{};
     return v;
 }
 
@@ -887,6 +1002,7 @@ fn writeTool(batch: *Batch, v: wire.ToolWire, task_id: u64, run_id: u64, positio
         .activity_order = try batch.u(v.order),
         .id = b(v.id),
         .name = b(v.name),
+        .mcp_tool_name = ob(v.mcp_tool_name),
         .input = b(v.input),
         .progress = b(v.progress),
         .content = b(v.content),
@@ -907,6 +1023,7 @@ fn readTool(row: Record) !wire.ToolWire {
     v.order = try row.u("activity_order");
     v.id = try row.b("id");
     v.name = try row.b("name");
+    v.mcp_tool_name = try row.ob("mcp_tool_name");
     v.input = try row.b("input");
     v.progress = try row.b("progress");
     v.content = try row.b("content");
@@ -968,7 +1085,10 @@ fn readChange(row: Record) !wire.FileChangeWire {
 
 fn readCheckpoint(row: Record) !?wire.CheckpointWire {
     try row.optionalGroup(.{ "checkpoint_generation", "checkpoint_byte_size", "checkpoint_digest", "checkpoint_logical_session_id", "checkpoint_last_run_id", "checkpoint_last_compact_id", "checkpoint_model", "checkpoint_terminal_kind", "checkpoint_terminal_id", "checkpoint_binding_epoch" });
-    if (try row.isNull("checkpoint_generation")) return null;
+    try row.optionalGroup(.{ "checkpoint_told_run_id", "checkpoint_told_compact_id" });
+    try row.optionalGroup(.{ "checkpoint_context_source_id", "checkpoint_context_used_tokens", "checkpoint_context_window_tokens" });
+    if (try row.isNull("checkpoint_generation"))
+        return if (try row.isNull("checkpoint_message_count") and try row.isNull("checkpoint_told_run_id") and try row.isNull("checkpoint_context_source_id")) null else error.Invalid;
     var v: wire.CheckpointWire = undefined;
     v.blob.generation = try row.u("checkpoint_generation");
     v.blob.byte_size = try row.u("checkpoint_byte_size");
@@ -977,9 +1097,19 @@ fn readCheckpoint(row: Record) !?wire.CheckpointWire {
     v.session.last_run_id = try row.u("checkpoint_last_run_id");
     v.session.last_compact_id = try row.u("checkpoint_last_compact_id");
     v.session.model = try row.b("checkpoint_model");
+    v.session.message_count = try row.ou("checkpoint_message_count");
+    v.session.told = if (try row.isNull("checkpoint_told_run_id")) null else .{
+        .last_run_id = try row.u("checkpoint_told_run_id"),
+        .last_compact_id = try row.u("checkpoint_told_compact_id"),
+    };
     v.anchor.terminal.kind = try row.t("checkpoint_terminal_kind");
     v.anchor.terminal.id = try row.u("checkpoint_terminal_id");
     v.anchor.binding_epoch = try row.u("checkpoint_binding_epoch");
+    v.context = if (try row.isNull("checkpoint_context_source_id")) null else .{
+        .source_id = try row.b("checkpoint_context_source_id"),
+        .used_tokens = try row.u("checkpoint_context_used_tokens"),
+        .window_tokens = try row.u("checkpoint_context_window_tokens"),
+    };
     return v;
 }
 
@@ -987,29 +1117,42 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 33) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 38) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error and environment_fault are nullable typed JSON values read
-    // and written with their Run.
-    if (std.meta.fields(wire.RunWire).len != 38) @compileError("Review every history SQL field mapping after RunWire changes");
+    // and written with their Run; recovery_source_run_id, execution_loss,
+    // core_received_input and the unfinished tool names are their own
+    // columns (migration 31), and so are context_compacted (migration 38) and
+    // shared_copy (migration 42). media_jobs is one column of typed JSON
+    // (migration 43).
+    if (std.meta.fields(wire.RunWire).len != 45) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
-    if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
-    if (std.meta.fields(wire.ToolWire).len != 15) @compileError("Review every history SQL field mapping after ToolWire changes");
+    if (std.meta.fields(wire.AdditionalInputWire).len != 12) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
+    if (std.meta.fields(wire.ToolWire).len != 16) @compileError("Review every history SQL field mapping after ToolWire changes");
     if (std.meta.fields(wire.ThinkingWire).len != 7) @compileError("Review history thinking field mapping");
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
     if (std.meta.fields(wire.CompactWire).len != 11) @compileError("Review every history SQL field mapping after CompactWire changes");
     // task_ui_history.payload stores the complete typed record, including review and output anchor.
-    if (std.meta.fields(wire.UiRecordWire).len != 18) @compileError("Review every history SQL field mapping after UiRecordWire changes");
+    if (std.meta.fields(wire.UiRecordWire).len != 19) @compileError("Review every history SQL field mapping after UiRecordWire changes");
     // task_permission_grants.payload stores the complete typed grant record.
     if (std.meta.fields(wire.PermissionGrantWire).len != 12) @compileError("Review history grant JSON mapping after PermissionGrantWire changes");
-    if (std.meta.fields(wire.CheckpointWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointWire changes");
+    if (std.meta.fields(wire.SharedSessionWire).len != 7) @compileError("Review every history SQL field mapping after SharedSessionWire changes");
+    if (std.meta.fields(wire.SyncedWire).len != 2) @compileError("Review every history SQL field mapping after SyncedWire changes");
+    if (std.meta.fields(wire.OwnCopyWire).len != 3) @compileError("Review every history SQL field mapping after OwnCopyWire changes");
+    if (std.meta.fields(wire.ForeignSegmentWire).len != 4) @compileError("Review every history SQL field mapping after ForeignSegmentWire changes");
+    if (std.meta.fields(wire.CheckpointWire).len != 4) @compileError("Review every history SQL field mapping after CheckpointWire changes");
     if (std.meta.fields(wire.CheckpointBlobWire).len != 3) @compileError("Review history fixture coverage after CheckpointBlobWire changes");
-    if (std.meta.fields(wire.CheckpointSessionWire).len != 4) @compileError("Review history fixture coverage after CheckpointSessionWire changes");
+    if (std.meta.fields(wire.CheckpointSessionWire).len != 6) @compileError("Review history fixture coverage after CheckpointSessionWire changes");
+    if (std.meta.fields(wire.CheckpointToldWire).len != 2) @compileError("Review every history SQL field mapping after CheckpointToldWire changes");
+    if (std.meta.fields(wire.CheckpointContextWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointContextWire changes");
     if (std.meta.fields(wire.CheckpointAnchorWire).len != 2) @compileError("Review history fixture coverage after CheckpointAnchorWire changes");
     if (std.meta.fields(wire.CheckpointTerminalWire).len != 2) @compileError("Review history fixture coverage after CheckpointTerminalWire changes");
     if (std.meta.fields(wire.BindingWire).len != 4) @compileError("Review history fixture coverage after BindingWire changes");
     if (std.meta.fields(wire.OperationWire).len != 2) @compileError("Review history fixture coverage after OperationWire changes");
-    if (std.meta.fields(wire.RunInputWire).len != 9) @compileError("Review history fixture coverage after RunInputWire changes");
+    // goal_run_id is only in the input JSON of a goal's round, like quotes.
+    if (std.meta.fields(wire.RunInputWire).len != 11) @compileError("Review history fixture coverage after RunInputWire changes");
+    // A message's quotes are kept in the JSON of its input or its row.
+    if (std.meta.fields(wire.QuoteWire).len != 2) @compileError("Review history fixture coverage after QuoteWire changes");
     if (std.meta.fields(wire.AttachmentWire).len != 8) @compileError("Review history fixture coverage after AttachmentWire changes");
     if (std.meta.fields(wire.AttachmentMediaWire).len != 5) @compileError("Review history fixture coverage after AttachmentMediaWire changes");
     if (std.meta.fields(wire.FileReferencePositionWire).len != 2) @compileError("Review history fixture coverage after FileReferencePositionWire changes");

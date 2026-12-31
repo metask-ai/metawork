@@ -81,6 +81,9 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 test.afterEach(() => {
@@ -93,7 +96,7 @@ test.after(async () => {
 });
 
 const { AttachmentRemovalCoordinator } = await vite.ssrLoadModule(
-  "/src/app/attachment-removal.ts",
+  "/src/features/composer/attachment-removal.ts",
 );
 const { useTaskDrafts, useNewTaskDrafts } = await vite.ssrLoadModule(
   "/src/features/composer/useTaskDrafts.ts",
@@ -137,6 +140,7 @@ for (const [name, hook] of [
     act(() =>
       drafts.updateDraft({
         kind: "multimodal",
+        quotes: [],
         text: "old",
         attachments: [attachment("a"), attachment("b")],
       }),
@@ -169,18 +173,22 @@ for (const [name, hook] of [
       });
     });
     view.rerender(createElement(Harness, { id: "two" }));
-    act(() => drafts.updateDraft({ kind: "text", text: "second task" }));
+    act(() =>
+      drafts.updateDraft({ kind: "text", quotes: [], text: "second task" }),
+    );
     await act(async () => {
       release.resolve({ released: true });
       await pending;
     });
     assert.deepEqual(drafts.currentDraft("two"), {
       kind: "text",
+      quotes: [],
       text: "second task",
     });
     view.rerender(createElement(Harness, { id: "one" }));
     assert.deepEqual(drafts.currentDraft("one"), {
       kind: "multimodal",
+      quotes: [],
       text: "edited",
       attachments: [attachment("b"), attachment("c")],
     });
@@ -200,6 +208,7 @@ test("removal rejects stale targets and serializes repeated release until acknow
   act(() =>
     drafts.updateDraft({
       kind: "multimodal",
+      quotes: [],
       text: "instruction",
       attachments: [attachment("a"), attachment("b")],
     }),
@@ -241,6 +250,7 @@ test("removal rejects stale targets and serializes repeated release until acknow
   });
   assert.deepEqual(drafts.currentDraft("one"), {
     kind: "text",
+    quotes: [],
     text: "instruction",
   });
 });
@@ -256,6 +266,7 @@ test("old generation failure/finally neither recovers nor unlocks a new removal"
   act(() =>
     drafts.updateDraft({
       kind: "multimodal",
+      quotes: [],
       text: "old",
       attachments: [attachment("a")],
     }),
@@ -281,6 +292,7 @@ test("old generation failure/finally neither recovers nor unlocks a new removal"
   act(() => {
     drafts.updateDraft({
       kind: "multimodal",
+      quotes: [],
       text: "fresh",
       attachments: [attachment("b")],
     });
@@ -299,7 +311,11 @@ test("old generation failure/finally neither recovers nor unlocks a new removal"
     await second;
   });
   assert.equal(removal.busy, false);
-  assert.deepEqual(drafts.currentDraft("one"), { kind: "text", text: "fresh" });
+  assert.deepEqual(drafts.currentDraft("one"), {
+    kind: "text",
+    quotes: [],
+    text: "fresh",
+  });
 });
 
 test("disposed removal ignores a late rejection without publishing or recovering", async () => {
@@ -313,6 +329,7 @@ test("disposed removal ignores a late rejection without publishing or recovering
   act(() =>
     drafts.updateDraft({
       kind: "multimodal",
+      quotes: [],
       text: "keep",
       attachments: [attachment("a")],
     }),
@@ -352,6 +369,7 @@ for (const recoveryFails of [false, true]) {
     act(() =>
       drafts.updateDraft({
         kind: "multimodal",
+        quotes: [],
         text: "keep",
         attachments: [attachment("a"), attachment("b")],
       }),
@@ -390,6 +408,7 @@ for (const recoveryFails of [false, true]) {
     assert.equal(removal.busy, false);
     assert.deepEqual(drafts.currentDraft("one"), {
       kind: "text",
+      quotes: [],
       text: "new text",
       attachmentsReloadRequired: true,
     });
@@ -434,12 +453,12 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
-    releaseAttachment: (token) => {
+    "attachments.release": (token) => {
       const gate = deferred();
       releases.push({ token, ...gate });
       return gate.promise;
     },
-    createAttachmentAdd: (_recover, remainingFiles) => {
+    "attachments.add": (_recover, remainingFiles) => {
       const add = { remainingFiles, cancelled: false };
       adds.push(add);
       return {
@@ -461,7 +480,13 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
       throw new Error("unexpected run");
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("attachments."))
+      ctx.mock.method(
+        AttachmentRequests.prototype,
+        name.slice("attachments.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,

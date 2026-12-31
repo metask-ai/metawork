@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { AccountView } from "../../contracts/contracts.ts";
-import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
+import { SettingsAvatar } from "./AccountAvatar.tsx";
+import { AccountName } from "./AccountName.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -16,12 +17,13 @@ import {
 
 /**
  * The Settings page's Account section, under its heading: who is signed
- * in, what the account offers, the account's own feedback, the usage and
- * signing out.
+ * in, what the account offers, what it says of itself, the results of the
+ * operations asked for here, the usage and signing out.
  */
 export function AccountSettingsContent({
   account,
   metaskStopTargets,
+  accountNotice,
   accountFeedback,
   accountDiagnostics,
   disabled,
@@ -32,10 +34,14 @@ export function AccountSettingsContent({
   onRetryRefresh,
   onRefreshAccountSummary,
   onOpenRecharge,
+  onOpenAccountPage,
   onLogout,
 }: {
   account: AccountView;
   metaskStopTargets: number;
+  /** What the account says of itself as it is: why it is signed out. */
+  accountNotice?: ReactNode;
+  /** The results of the operations asked for here, by their controls. */
   accountFeedback?: ReactNode;
   accountDiagnostics?: ReactNode;
   disabled: boolean;
@@ -46,6 +52,7 @@ export function AccountSettingsContent({
   onRetryRefresh: () => void;
   onRefreshAccountSummary: () => void;
   onOpenRecharge: () => void;
+  onOpenAccountPage: () => void;
   onLogout: () => void;
 }) {
   const { t } = useI18n();
@@ -74,15 +81,22 @@ export function AccountSettingsContent({
           className="settings-identity-row"
           data-session-state={account.state}
         >
-          <span
-            className="settings-avatar"
-            data-avatar-icon="person"
-            aria-hidden="true"
-          >
-            <AccountAvatarIcon />
-          </span>
+          <SettingsAvatar
+            authenticated={authenticated}
+            disabled={disabled || accountDisabled}
+            onEdit={onOpenAccountPage}
+          />
           <div className="settings-identity-copy">
-            <strong title={accountIdentityTitle}>{accountIdentityTitle}</strong>
+            {authenticated ? (
+              <AccountName
+                name={accountIdentityTitle}
+                vipLevel={account.summary.vipLevel}
+              />
+            ) : (
+              <strong title={accountIdentityTitle}>
+                {accountIdentityTitle}
+              </strong>
+            )}
             {authenticated ? (
               <div className="settings-identity-meta">
                 {account.emailHint &&
@@ -161,6 +175,7 @@ export function AccountSettingsContent({
         </div>
       </div>
 
+      {accountNotice}
       {accountFeedback}
       {accountDiagnostics}
 

@@ -27,6 +27,7 @@
 //! never stops the next.
 const std = @import("std");
 const native_sdk = @import("native_sdk");
+const credential_failure = @import("app_credential_failure");
 const faults_api = @import("faults.zig");
 
 pub const Key = struct {
@@ -34,7 +35,9 @@ pub const Key = struct {
     account: []const u8,
 };
 
-pub const StoreError = error{StoreFailed};
+/// The store did not do it: it was locked, it refused MetaWork, or
+/// anything else.
+pub const StoreError = error{ StoreFailed, CredentialStoreLocked, CredentialStoreAccessDenied };
 
 /// The system credential store as the main thread sees it.
 pub const Store = struct {
@@ -54,7 +57,7 @@ pub const Store = struct {
     }
 };
 
-pub const ReadError = error{StoreFailed};
+pub const ReadError = StoreError;
 
 /// Where old values are read: the store itself. On macOS that asks the user
 /// once per entry, so only an import the user asked for reads there.
@@ -123,6 +126,8 @@ pub const Report = struct {
     moved: usize = 0,
     /// Old values the new service already held something else for.
     conflicts: usize = 0,
+    /// Why the store refused the first operation of this run it refused.
+    store_failure: ?StoreError = null,
 
     fn end(self: Report, result: Result) Report {
         var ended = self;
@@ -172,19 +177,26 @@ const Mover = struct {
     faults: ?*faults_api.Faults,
     report: Report = .{ .result = .done },
 
+    /// An item the store refused is tried again at the next launch; the
+    /// first refusal says why.
+    fn refused(self: *Mover, err: StoreError) Failure {
+        if (self.report.store_failure == null) self.report.store_failure = err;
+        return error.Retry;
+    }
+
     /// The old value; null where there is none, or only the placeholder
     /// an earlier retirement left, which is no credential and never moves.
     fn readOld(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {
         try faults_api.step(self.faults);
         const reader = self.reader orelse unreachable;
-        const read = reader.read(.{ .service = self.services.old, .account = account }, buffer) catch return error.Retry;
+        const read = reader.read(.{ .service = self.services.old, .account = account }, buffer) catch |err| return self.refused(err);
         const value = read orelse return null;
         return if (std.mem.eql(u8, value, retired_value)) null else value;
     }
 
     fn readNew(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {
         try faults_api.step(self.faults);
-        return self.store.get(.{ .service = self.services.new, .account = account }, buffer) catch error.Retry;
+        return self.store.get(.{ .service = self.services.new, .account = account }, buffer) catch |err| self.refused(err);
     }
 
     /// Writes `value` under the new service and reads it back. A copy that
@@ -192,7 +204,7 @@ const Mover = struct {
     fn copy(self: *Mover, account: []const u8, value: []const u8, readback: []u8) (faults_api.Crash || Failure)!void {
         const key: Key = .{ .service = self.services.new, .account = account };
         try faults_api.step(self.faults);
-        self.store.set(key, value) catch return error.Retry;
+        self.store.set(key, value) catch |err| return self.refused(err);
         try faults_api.step(self.faults);
         const written = self.store.get(key, readback) catch null;
         if (written == null or !std.mem.eql(u8, written.?, value)) {
@@ -210,17 +222,16 @@ const Mover = struct {
     fn retireOld(self: *Mover, account: []const u8) (faults_api.Crash || Failure)!void {
         const key: Key = .{ .service = self.services.old, .account = account };
         try faults_api.step(self.faults);
-        if (self.store.delete(key)) |_| return else |_| {}
-        if (self.retire == .delete) return error.Retry;
-        if (self.presence) |presence| if (!(presence.present(key) catch return error.Retry)) return;
+        if (self.store.delete(key)) |_| return else |err| if (self.retire == .delete) return self.refused(err);
+        if (self.presence) |presence| if (!(presence.present(key) catch |err| return self.refused(err))) return;
         try faults_api.step(self.faults);
-        self.store.set(key, retired_value) catch return error.Retry;
+        self.store.set(key, retired_value) catch |err| return self.refused(err);
     }
 
     fn present(self: *Mover, key: Key) (faults_api.Crash || Failure)!bool {
         try faults_api.step(self.faults);
         const presence = self.presence orelse unreachable;
-        return presence.present(key) catch error.Retry;
+        return presence.present(key) catch |err| self.refused(err);
     }
 
     fn holdsNew(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!bool {
@@ -346,6 +357,8 @@ pub fn discard(account: []const u8, services: Services, store: Store, presence: 
 pub const Left = struct {
     result: Result,
     waiting: []const []const u8,
+    /// Why the store refused the first operation it refused.
+    store_failure: ?StoreError = null,
 };
 
 /// macOS at startup: reads no old value. Queued deletions are retired; an
@@ -377,7 +390,7 @@ pub fn leave(
             error.Retry => failed = true,
         };
     }
-    return .{ .result = if (failed) .retry else .done, .waiting = waiting.items };
+    return .{ .result = if (failed) .retry else .done, .waiting = waiting.items, .store_failure = mover.report.store_failure };
 }
 
 /// The platform credential store through the Native SDK. Main thread only.
@@ -396,20 +409,72 @@ pub const NativeStore = struct {
 
     fn get(context: *anyopaque, key: Key, buffer: []u8) StoreError!?[]const u8 {
         const self: *NativeStore = @ptrCast(@alignCast(context));
-        return self.runtime.getCredential(.{ .service = key.service, .account = key.account }, buffer) catch error.StoreFailed;
+        return self.runtime.getCredential(.{ .service = key.service, .account = key.account }, buffer) catch |err| storeError(err);
     }
 
     fn set(context: *anyopaque, key: Key, secret: []const u8) StoreError!void {
         const self: *NativeStore = @ptrCast(@alignCast(context));
-        self.runtime.setCredential(.{ .service = key.service, .account = key.account, .secret = secret }) catch return error.StoreFailed;
+        self.runtime.setCredential(.{ .service = key.service, .account = key.account, .secret = secret }) catch |err| return storeError(err);
     }
 
     fn delete(context: *anyopaque, key: Key) StoreError!bool {
         const self: *NativeStore = @ptrCast(@alignCast(context));
-        return self.runtime.deleteCredential(.{ .service = key.service, .account = key.account }) catch error.StoreFailed;
+        return self.runtime.deleteCredential(.{ .service = key.service, .account = key.account }) catch |err| storeError(err);
     }
 
     fn read(context: *anyopaque, key: Key, buffer: []u8) ReadError!?[]const u8 {
-        return get(context, key, buffer) catch error.StoreFailed;
+        return get(context, key, buffer);
+    }
+
+    fn storeError(err: anyerror) StoreError {
+        return switch (credential_failure.classify(err)) {
+            .locked => error.CredentialStoreLocked,
+            .access_denied => error.CredentialStoreAccessDenied,
+            .failed => error.StoreFailed,
+        };
     }
 };
+
+test "SDK consumption identity migration store says why the store refused" {
+    // What the macOS and Windows platform layers return beneath the Runtime.
+    const Inject = struct {
+        var failure: anyerror = error.CredentialStoreFailed;
+        fn write(_: ?*anyopaque, _: native_sdk.platform.Credential) anyerror!void {
+            return failure;
+        }
+        fn read(_: ?*anyopaque, _: native_sdk.platform.CredentialKey, _: []u8) anyerror![]const u8 {
+            return failure;
+        }
+        fn delete(_: ?*anyopaque, _: native_sdk.platform.CredentialKey) anyerror!void {
+            return failure;
+        }
+    };
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    const services = &harness.runtime.options.platform.services;
+    services.set_credential_fn = Inject.write;
+    services.get_credential_fn = Inject.read;
+    services.delete_credential_fn = Inject.delete;
+    var native: NativeStore = .{ .runtime = &harness.runtime };
+    const store = native.store();
+    const reader = native.reader();
+    const key: Key = .{ .service = "metawork-rm-test.new.models", .account = "slot" };
+    var buffer: [max_secret]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const Case = struct { platform: anyerror, expected: StoreError };
+    for ([_]Case{
+        .{ .platform = error.CredentialStoreLocked, .expected = error.CredentialStoreLocked },
+        .{ .platform = error.AccessDenied, .expected = error.CredentialStoreAccessDenied },
+        .{ .platform = error.CredentialStoreFailed, .expected = error.StoreFailed },
+    }) |case| {
+        Inject.failure = case.platform;
+        try std.testing.expectError(case.expected, store.set(key, "test-secret"));
+        try std.testing.expectError(case.expected, store.get(key, &buffer));
+        try std.testing.expectError(case.expected, reader.read(key, &buffer));
+        try std.testing.expectError(case.expected, store.delete(key));
+    }
+    // What is not there is no failure: nothing to read, nothing deleted.
+    Inject.failure = error.CredentialNotFound;
+    try std.testing.expect((try store.get(key, &buffer)) == null);
+    try std.testing.expect(!try store.delete(key));
+}

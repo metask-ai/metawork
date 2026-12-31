@@ -1,4 +1,4 @@
-//! The Task protocol (docs/plans/product-owner-architecture.md §1.2).
+//! The Task protocol (docs/product-architecture.md §1.1).
 //!
 //! Task returns what it needs from other owners (`Step.need`); Control
 //! executes it and hands back only what happened (`Outcome`); what that
@@ -11,9 +11,11 @@
 //! Account, Agent, MCP, Skill, Workspace, the history writer) or the neutral
 //! facts below; Task's decision vocabulary never appears in one (G7).
 
+const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const product_skill = @import("metawork_product_skill");
+const checkpoint_record = @import("product_task_checkpoint_record");
 const task_state = @import("product_task_state");
 const task_attachment = @import("product_task_attachment");
 const task_recovery = @import("product_task_recovery");
@@ -22,7 +24,7 @@ const task_persistence = @import("product_task_persistence");
 const task_view = @import("product_task_view");
 const product_instructions = @import("metawork_product_instructions").source;
 
-pub const Unit = enum { input, continuation, approval, model_intent, recovery, deletion, initial_catalog };
+pub const Unit = enum { input, continuation, approval, model_intent, recovery, deletion, credential_retirement, initial_catalog };
 
 /// The identity of one need. When the binding epoch or the unit has moved
 /// on, `settle` only releases what the outcome carries.
@@ -36,6 +38,8 @@ pub const Progress = struct {
     /// The unit stops for this pass, as the queue did after a refused
     /// receipt: stepping again now would only repeat it.
     pass_done: bool = false,
+    /// What a deletion's step did, for the deletion pass's report.
+    removal: RemovalReport = .{},
 };
 
 pub const Step = union(enum) {
@@ -51,6 +55,7 @@ pub const Step = union(enum) {
 pub const Need = struct { ticket: Ticket, work: Work };
 
 pub const Work = union(enum) {
+    prepare_turn_start: TurnStartRequest,
     prepare_skills: SkillStep,
     prepare_mcp_reference: McpMembership,
     resolve_binding: BindingRequest,
@@ -60,15 +65,33 @@ pub const Work = union(enum) {
     /// generation.
     gather_restore_inputs: RestoreRequest,
     persist: Persist,
+    /// The history write without the record of a Task whose deletion has
+    /// released everything it held, with what of the Workspace and Skill
+    /// goes with it (an Automatic Workspace the Task owned).
+    commit_removal: Removal,
+    /// The history write that says a Task with a shared copy is being
+    /// deleted, before that copy is.
+    commit_deletion_mark,
+    /// A Task's retired credential, still known: Schedule prepares to let it
+    /// go and every projection outside Task is scrubbed of it. Task scrubs
+    /// its own and releases it in `settle`, only then.
+    retire_credential: RetiringCredential,
+    /// An Automatic Task's first catalog: Skill's query, or the ready catalog.
+    prepare_initial_catalog: InitialCatalogStep,
 };
 
 pub const Outcome = union(enum) {
+    turn_start: TurnStartResult,
     skills: SkillStepResult,
     mcp: McpReferenceResult,
     binding: BindingResult,
     run_resources: RunResourcesResult,
     restore_inputs: RestoreInputsResult,
     persist: PersistResult,
+    removal: RemovalResult,
+    deletion_mark: RemovalResult,
+    retirement: RetirementResult,
+    initial_catalog: InitialCatalogResult,
 };
 
 /// What `settle` hands back to Control: what changed, and the leaf effects
@@ -79,6 +102,8 @@ pub const Settled = struct {
     /// The unit ended in a wait, or an explicit command's admission ended:
     /// this Task's pass is done.
     pass_done: bool = false,
+    /// What a deletion's settle did, for the deletion pass's report.
+    removal: RemovalReport = .{},
     effects: []const LeafEffect = &.{},
 };
 
@@ -108,6 +133,22 @@ pub const LeafEffect = union(enum) {
     /// A Run that could not be queued left its reserved record terminal:
     /// history takes it now, as the failed submission it is.
     commit_history_now,
+    /// A deleted Task's record is gone from history and memory: MCP releases
+    /// the reference it held for the Task, and its draft and what AgentCore
+    /// kept for its Session are removed.
+    task_removed: RemovedTask,
+    /// The deleted Task's checkpoint, file change and attachment blobs are
+    /// removed: they belong to this history.
+    delete_task_storage,
+    /// Task scrubbed its projections and preserved history of a retired
+    /// credential and released it: what was shown is revoked when anything
+    /// was rewritten, and the history store learns the set without it.
+    credential_retired: CredentialRetired,
+};
+
+pub const RemovedTask = struct {
+    /// The Session its checkpoint named, while that is a Session's id.
+    session_id: ?checkpoint_record.SessionId,
 };
 
 // ---------------------------------------------------------------- facts
@@ -123,12 +164,41 @@ pub const TaskFacts = struct {
     binding: ?BindingFacts,
     /// The Task's own Workspace and epoch, as Workspace answers a Run.
     workspace: WorkspaceRun,
+    /// Whether nobody knows yet if the directory of that Workspace is there.
+    workspace_checking: bool = false,
     /// The history writer cannot take this Task's work now.
     history_blocked: bool,
     /// The history writer lets a Session be detached for a checkpoint now.
     checkpoint_detach_open: bool,
     /// The Skill catalog of the Task's Workspace, as Skill answers it.
     workspace_catalog: WorkspaceCatalog,
+    /// What a deletion waits on outside Task.
+    removal: RemovalFacts = .{},
+    /// A permission review or an automatic title of this Task is in one of
+    /// Control's job lanes: a retired credential it may carry is not
+    /// released.
+    auxiliary_call_pending: bool = false,
+    /// An Automatic Task's first catalog, in Control's initial-catalog pass.
+    initial_catalog: ?InitialCatalogFacts = null,
+};
+
+/// What the Workspace and Skill say of an Automatic Task's first catalog.
+pub const InitialCatalogFacts = struct {
+    scope: CatalogScope,
+    /// Product Control has a user home to read Skills from.
+    home: bool,
+    /// The Workspace is available.
+    workspace_available: bool,
+    /// What Skill says of the Workspace's catalog now.
+    catalog: enum { loading, ready, unavailable },
+};
+
+pub const RemovalFacts = struct {
+    /// Skill's catalog job for the Task's Automatic Workspace and the file
+    /// change lane's jobs for the Task have drained.
+    quiescent: bool = false,
+    /// The checkpoint store can still cancel what a deletion waits on.
+    checkpoint_store_available: bool = false,
 };
 
 pub const WorkspaceCatalog = union(enum) {
@@ -160,12 +230,16 @@ pub const ProjectionAuthority = struct {
     checkpoint_store_ready: bool,
     execution_admission: task_recovery.ExecutionAdmission,
     workspace_identity_exact: bool,
+    workspace_root: task_view.RootKind = .chosen,
     automatic_owner_exact: bool,
     /// What the Agent answers about one more Session for this Task. Whether
     /// that is enough is Task's to decide.
     restore_capacity: RestoreCapacity,
     authority_stable: bool,
     model_selection_availability: task_view.ModelSelectionAvailability,
+    /// For the projection: the effort of the Task's next Run, null when its
+    /// model offers none.
+    reasoning_effort: ?models_contract.ReasoningEffort = null,
     model_rebind_required: bool = false,
     /// What a Metask use may do now, for a Task that uses Metask. Null when
     /// no Account governs the use.
@@ -180,7 +254,7 @@ pub const RestoreCapacity = struct {
     /// collection would yield (`idleReleaseRouteId`) makes room.
     releasable: bool = false,
 
-    pub const Admission = enum { available, mcp_busy, capacity_reached, unavailable };
+    pub const Admission = enum { available, capacity_reached, unavailable };
 };
 
 /// One Account sample and the Models answer for the account it follows:
@@ -207,6 +281,26 @@ pub const BindingFacts = struct {
 };
 
 // ---------------------------------------------------------------- work
+
+pub const TurnStartIdentity = union(enum) {
+    queued: struct { bytes: [64]u8, len: u8 },
+    continuation: u64,
+    command,
+};
+
+/// A by-value request. The Task lends neither its input record nor an
+/// attachment slice to the asynchronous reader.
+pub const TurnStartRequest = struct {
+    workspace_id: u64,
+    workspace_epoch: u64,
+    binding_epoch: u64,
+    unattended: bool,
+    identity: TurnStartIdentity,
+    references: [agent.multimodal_input_limits.max_parts]u64 = @splat(0),
+    reference_count: u8 = 0,
+};
+
+pub const TurnStartResult = union(enum) { ready, pending, missing_reference, refused: anyerror };
 
 pub const CatalogScope = struct { workspace_id: u64, workspace_epoch: u64 };
 
@@ -242,7 +336,16 @@ pub const Persist = enum {
     /// a candidate's binding. Its outcome when unknown is frozen until a
     /// readback decides it (§1.5, `restore_adoption`).
     restore_adoption,
+    /// An approval change's confirmed write of its baseline or its new
+    /// mode, captured by the writer and queued by Task on its approval lane.
+    /// Its outcome when unknown is frozen until a readback decides it (§1.5).
+    approval_confirmation,
 };
+
+pub const Removal = struct { workspace_id: u64 };
+
+/// A credential Task holds no more, borrowed until `settle`.
+pub const RetiringCredential = struct { value: []const u8 };
 
 pub const RestoreRequest = union(enum) {
     /// A restore's start.
@@ -265,9 +368,6 @@ pub const RestoreAdmit = struct {
     workspace_epoch: u64,
     /// The new execution generation follows this one.
     source_execution_generation: u64,
-    /// A queued message's restore asks MCP again whether it holds restores
-    /// back (D3): what it answers there is MCP's own refusal.
-    recheck_mcp: bool,
 };
 
 // ---------------------------------------------------------------- outcomes
@@ -336,14 +436,31 @@ pub const RunResourcesResult = union(enum) {
 /// attachment acceptance come with `settle` as leaf capabilities.
 pub const RunResources = struct {
     image: *?task_state.OwnedImageExecution,
-    video: *?task_state.OwnedVideoExecution,
+    video: *?task_state.OwnedMediaJobExecution,
+    audio: *?task_state.OwnedMediaJobExecution,
     delivery: *?task_state.OwnedFileDelivery,
     instructions: *const product_instructions.Preparation,
+    /// The memory the Run is to carry; null for none.
+    memory: ?*const task_state.MemoryPreparation = null,
     reasoning_effort: ?models_contract.ReasoningEffort,
     /// The command's input, when the need asked for it.
     command_input: ?task_state.RunInput = null,
     /// Accepting the command's attachment batch cannot be undone.
     command_input_irreversible: bool = false,
+};
+
+/// Credentials every Task scrubs itself of: values lent for the call, or
+/// another owner's own read-only walk over the values it holds.
+pub const LearnedCredentials = union(enum) {
+    values: []const []const u8,
+    source: CredentialSource,
+};
+
+/// Another owner's walk over the credentials it holds (Account's tokens),
+/// each value lent for the visit only. Task visits with its own scrub.
+pub const CredentialSource = struct {
+    context: *anyopaque,
+    visit_fn: *const fn (*anyopaque, *anyopaque, *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void,
 };
 
 /// What every Task scrubbed of the credentials Control registered while it
@@ -353,6 +470,67 @@ pub const CredentialsScrubbed = struct {
     rewrote: bool = false,
     /// A preserved history record could not be rewritten.
     history_write_failed: bool = false,
+};
+
+/// The history writer's own facts about a removal's write.
+pub const RemovalResult = enum {
+    committed,
+    failed,
+    outcome_unknown,
+    /// The writer cannot take a required write now; nothing was written.
+    writer_busy,
+};
+
+/// What a deletion step or settle reports to the deletion pass.
+pub const RemovalReport = struct {
+    /// A person sees something new.
+    changed: bool = false,
+    failed: ?RemovalFailure = null,
+};
+
+pub const RemovalFailure = struct {
+    task_id: u64,
+    /// Null when the Session could not be released.
+    write: ?enum { failed, outcome_unknown } = null,
+    /// Why the Session could not be released.
+    err: ?anyerror = null,
+};
+
+/// One step of an Automatic Task's first catalog.
+pub const InitialCatalogStep = union(enum) {
+    /// Let Skill query the Workspace and start its catalog.
+    begin: CatalogScope,
+    /// Offer the ready catalog for the Task to install.
+    install: CatalogScope,
+};
+
+pub const InitialCatalogResult = union(enum) {
+    begun,
+    install: CatalogOffer,
+    /// Skill's or Workspace's own refusal.
+    refused: anyerror,
+};
+
+pub const RetirementResult = union(enum) {
+    /// Schedule cannot let the credential go yet: it stays held, scrubbed of
+    /// nothing, and is asked again on a later pass.
+    deferred,
+    /// Schedule prepared and every projection outside Task was scrubbed.
+    scrubbed_outside_task: ScrubbedOutsideTask,
+};
+
+/// Control's report that Schedule let a retired credential go and every
+/// projection outside Task was scrubbed of it.
+pub const ScrubbedOutsideTask = struct {
+    /// A projection outside Task was rewritten.
+    rewrote: bool,
+};
+
+pub const CredentialRetired = struct {
+    /// A projection was rewritten, in Task or outside it.
+    rewrote: bool,
+    /// A preserved history record could not be rewritten.
+    history_write_failed: bool,
 };
 
 pub const PersistResult = union(enum) {
@@ -432,7 +610,6 @@ pub const RestoreAuthority = struct {
 pub const RestoreFilters = struct {
     skill: ?*agent.SkillRestoreInputs,
     mcp: ?*agent.McpSelection,
-    mcp_catalog_generation: ?u64,
 };
 
 pub const RestoreWorkspace = struct {

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -44,7 +43,7 @@ if (!HTMLElement.prototype.setPointerCapture)
 if (!HTMLElement.prototype.releasePointerCapture)
   HTMLElement.prototype.releasePointerCapture = () => undefined;
 
-const { act, cleanup, render, screen, waitFor, within } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const { default: userEvent } = await import("@testing-library/user-event");
 
@@ -57,6 +56,18 @@ const vite = await createServer({
 const { AccountIdentity } = await vite.ssrLoadModule(
   "/src/features/account/AccountIdentity.tsx",
 );
+const { AccountAvatar } = await vite.ssrLoadModule(
+  "/src/features/account/AccountAvatar.tsx",
+);
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
+);
+const { AccountSettingsContent } = await vite.ssrLoadModule(
+  "/src/features/account/AccountSettingsContent.tsx",
+);
 const SettingsPage = await loadSettingsPage(vite);
 const { AboutSettingsContent } = await vite.ssrLoadModule(
   "/src/features/account/AboutSettingsContent.tsx",
@@ -65,9 +76,18 @@ const {
   initialAppState: { snapshot },
 } = await vite.ssrLoadModule("/src/stores/store.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { decodeUpdateStatus } = await vite.ssrLoadModule(
+  "/src/contracts/update-status.ts",
+);
+const { snapshotWriter } = await vite.ssrLoadModule(
+  "/src/stores/snapshot-writer.ts",
+);
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
-test.afterEach(() => cleanup());
+test.afterEach(() => {
+  cleanup();
+  snapshotWriter.clear();
+});
 test.after(async () => {
   await vite.close();
   dom.window.close();
@@ -91,25 +111,23 @@ const account = {
 };
 const productVersion = readNativePackageManifest(process.cwd()).metadata
   .version;
-const updateAvailable = JSON.parse(
-  readFileSync(
-    new URL("../src/product/update.fixture", import.meta.url),
-    "utf8",
-  ),
-);
-const updateFailed = JSON.parse(
-  readFileSync(
-    new URL("../src/product/update_failed.fixture", import.meta.url),
-    "utf8",
-  ),
-);
-const updateControls = {
-  disabled: false,
-  generation: "1",
-  check: async () => true,
-  download: async () => true,
-  website: async () => true,
-};
+// SDK status records, as `native-sdk.updates.status` writes them.
+const upToDate = `state up_to_date\ninstalled ${productVersion}\nchannel stable\n`;
+const release = (state, extra = "") =>
+  `state ${state}\ninstalled ${productVersion}\nchannel stable\nversion 9.0.0\nsize 100\n${extra}`;
+
+/** The app layer's updater, holding `text` and recording what is asked. */
+function updatesWith(text, overrides = {}) {
+  const acted = [];
+  return {
+    status: text === null ? null : decodeUpdateStatus(text),
+    pending: null,
+    refused: null,
+    act: (action) => acted.push(action),
+    acted,
+    ...overrides,
+  };
+}
 
 function identityElement(callbacks, accountView = account, locale = "en-US") {
   return createElement(
@@ -122,27 +140,9 @@ function identityElement(callbacks, accountView = account, locale = "en-US") {
       },
     },
     createElement(AccountIdentity, {
-      account: accountView,
-      updates: {
-        checkState: "unchecked",
-        checkError: "none",
-        checkDiagnostic: null,
-        latestVersion: null,
-        updateAvailable: false,
-        downloadAvailable: false,
-        downloadState: "idle",
-        downloadError: "none",
-        installAvailable: false,
-        installState: "idle",
-        installError: "none",
-      },
-      updateControls: {
-        disabled: false,
-        generation: "1",
-        check: async () => true,
-        download: async () => true,
-        website: async () => true,
-      },
+      account: { summary: { vipLevel: null }, ...accountView },
+      updates: updatesWith(upToDate),
+      onOpenWebsite() {},
       active: false,
       disabled: false,
       cancelDisabled: false,
@@ -157,6 +157,20 @@ function identityElement(callbacks, accountView = account, locale = "en-US") {
 
 function renderIdentity(callbacks, accountView = account, locale = "en-US") {
   return render(identityElement(callbacks, accountView, locale));
+}
+
+/** The update marker above the account entry, whatever its name says. */
+function updateMarkerButton() {
+  return document.querySelector(".account-update-trigger");
+}
+
+/** The marker's icons, by the glyph class Lucide puts on each. */
+function markerIcons(marker) {
+  return [...marker.querySelectorAll("svg")].map((svg) =>
+    ["download", "refresh-cw"].find((glyph) =>
+      svg.classList.contains(`lucide-${glyph}`),
+    ),
+  );
 }
 
 function assertFocused(target) {
@@ -194,13 +208,29 @@ function renderAboutSettings(
         focusTarget: "title",
         automaticErrorReports,
         aboutContent: createElement(AboutSettingsContent, {
-          updates: { ...snapshot.updates, checkState: "unchecked" },
-          updateControls,
+          updates: updatesWith(upToDate),
+          onOpenExternalLink: async () => true,
           ...aboutProps,
         }),
       }),
     ),
   );
+}
+
+// Check the rendered classes: a text color can otherwise displace a custom
+// font size when the component merges its Tailwind utilities.
+function assertDialogTypography(dialog) {
+  const heading = within(dialog).getByRole("heading");
+  const description = document.getElementById(
+    dialog.getAttribute("aria-describedby"),
+  );
+  assert.ok(heading.classList.contains("text-[length:var(--text-title)]"));
+  assert.ok(heading.classList.contains("font-medium"));
+  assert.ok(description.classList.contains("text-[length:var(--text-label)]"));
+  assert.ok(description.classList.contains("text-(--ui-content-muted)"));
+  for (const action of within(dialog).getAllByRole("button")) {
+    assert.ok(action.classList.contains("text-[length:var(--text-control)]"));
+  }
 }
 
 test("authenticated account identity shows a compact person avatar without an icon picker", async () => {
@@ -221,11 +251,55 @@ test("authenticated account identity shows a compact person avatar without an ic
   assert.equal(trigger.getAttribute("aria-description"), "Metask User");
   await user.click(trigger);
   const menu = await screen.findByRole("menu");
-  assert.match(menu.textContent, /Metask User/);
+  assert.ok(menu.classList.contains("text-[length:var(--text-control)]"));
+  assert.ok(menu.classList.contains("text-(--ui-content-primary)"));
+  const heading = menu.querySelector(".account-menu-heading");
+  assert.ok(heading.querySelector('.account-avatar[aria-hidden="true"]'));
+  assert.match(heading.textContent, /Metask User/);
   assert.doesNotMatch(menu.textContent, /Metask connected/);
 
   assert.equal(within(menu).queryByRole("radiogroup"), null);
   assert.equal(within(menu).queryByRole("radio"), null);
+});
+
+test("the account menu shows the VIP level the Host learned, and nothing while it is not known", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const name = "A display name far too long for one line of the account menu";
+  for (const [vipLevel, label] of [
+    [0, "VIP0"],
+    [1, "VIP1"],
+    [5, "VIP5"],
+    [null, null],
+  ]) {
+    renderIdentity(
+      {},
+      {
+        state: "authenticated",
+        actions: actions({ logout: true }),
+        displayName: name,
+        summary: { vipLevel },
+      },
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Account and application menu" }),
+    );
+    const menu = await screen.findByRole("menu");
+    const heading = menu.querySelector(".account-menu-heading");
+    // The whole name, and the level after it.
+    assert.equal(heading.querySelector("strong").title, name);
+    assert.equal(heading.textContent, name + (label ?? ""));
+    assert.doesNotMatch(menu.textContent, /membership|Recharge/i);
+    cleanup();
+  }
+  // Signing out shows none, whatever the last account had.
+  renderIdentity(
+    {},
+    { state: "signed_out", actions: actions({ login: true }) },
+  );
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  assert.doesNotMatch((await screen.findByRole("menu")).textContent, /VIP/);
 });
 
 test("authenticated account without a username uses its email hint", () => {
@@ -367,6 +441,7 @@ test("account-menu sign out confirms in place without opening settings", async (
   await user.click(signOutItem);
 
   const confirmation = await screen.findByRole("alertdialog");
+  assertDialogTypography(confirmation);
   assert.match(
     confirmation.textContent,
     /local tasks and history, and workspace files will remain/i,
@@ -391,180 +466,9 @@ test("account-menu sign out confirms in place without opening settings", async (
   assert.equal(screen.queryByRole("alertdialog"), null);
 });
 
-test("checking for updates closes the menu and reports progress, retry and the result in a compact dialog", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const signedOut = { ...account, state: "signed_out" };
-  const requests = [];
-  const props = {
-    updateControls: {
-      ...updateControls,
-      check: () => new Promise((resolve) => requests.push(resolve)),
-    },
-  };
-  const view = renderIdentity(props, signedOut, "zh-CN");
-  const trigger = screen.getByRole("button", { name: /账户与应用菜单/ });
-  await user.click(trigger);
-  const item = await screen.findByRole("menuitem", {
-    name: `检查更新 v${productVersion}`,
-  });
-  assert.ok(item.querySelector("svg.lucide-circle-arrow-up"));
-  const items = screen.getAllByRole("menuitem");
-  assert.equal(
-    items[items.indexOf(item) - 1],
-    screen.getByRole("menuitem", { name: "设置" }),
-  );
-  assert.equal(screen.queryByRole("menuitem", { name: /关于/ }), null);
-  await user.click(item);
-  await screen.findByText("正在检查更新…");
-  const dialog = screen.getByRole("dialog", { name: "检查更新" });
-  assert.equal(screen.queryByRole("menu"), null);
-  assert.equal(dialog.querySelector("dl"), null);
-  assert.equal(requests.length, 1);
-  requests[0](false);
-  await screen.findByText("暂时无法执行此操作，请查看当前状态后重试。");
-  await user.click(screen.getByRole("button", { name: "重试检查" }));
-  assert.equal(requests.length, 2);
-  view.rerender(
-    identityElement(
-      {
-        ...props,
-        updates: {
-          ...updateAvailable,
-          updateAvailable: false,
-          downloadAvailable: false,
-        },
-      },
-      signedOut,
-      "zh-CN",
-    ),
-  );
-  requests[1](true);
-  await screen.findByText("当前已是最新版本。");
-  assert.ok(screen.getByRole("button", { name: "在浏览器下载" }));
-  await user.click(screen.getByRole("button", { name: "确定" }));
-  await waitFor(() => assertFocused(trigger));
-  await user.click(trigger);
-  assert.equal(screen.queryByText("当前已是最新版本。"), null);
-  await screen.findByRole("menuitem", { name: "设置" });
-  assert.equal(requests.length, 2);
-});
-
-test("the update dialog offers an explicit download or website handoff", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const handoffs = [];
-  const controls = {
-    ...updateControls,
-    download: async (version) => {
-      handoffs.push(version);
-      return true;
-    },
-    website: async () => {
-      handoffs.push("website");
-      return true;
-    },
-  };
-  const view = renderIdentity({
-    updates: updateAvailable,
-    updateControls: controls,
-  });
-  await user.click(
-    screen.getByRole("button", { name: "Account and application menu" }),
-  );
-  const check = await screen.findByRole("menuitem", {
-    name: /Check for updates/,
-  });
-  assert.equal(
-    screen.queryByRole("menuitem", { name: "Download in browser" }),
-    null,
-  );
-  await user.click(check);
-  await screen.findByText("Version 0.2.10 is available");
-  assert.deepEqual(handoffs, []);
-  await user.click(screen.getByRole("button", { name: "Download in browser" }));
-  view.rerender(
-    identityElement({
-      updates: { ...updateAvailable, downloadState: "opened" },
-      updateControls: controls,
-    }),
-  );
-  await screen.findByText("Sent to your browser. Check the download there.");
-  view.rerender(
-    identityElement({
-      updates: { ...updateAvailable, downloadAvailable: false },
-      updateControls: controls,
-    }),
-  );
-  await screen.findByText(translate("en-US", "updates.package_missing"));
-  await user.click(
-    screen.getByRole("button", {
-      name: translate("en-US", "updates.download"),
-    }),
-  );
-  assert.deepEqual(handoffs, ["0.2.10", "website"]);
-  await user.keyboard("{Escape}");
-  assert.equal(screen.queryByRole("dialog"), null);
-});
-
-test("closing an update check ignores its late response and allows a fresh check", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const requests = [];
-  renderIdentity({
-    updateControls: {
-      ...updateControls,
-      check: () => new Promise((resolve) => requests.push(resolve)),
-    },
-  });
-  const trigger = screen.getByRole("button", {
-    name: "Account and application menu",
-  });
-  async function check() {
-    await user.click(trigger);
-    await user.click(
-      await screen.findByRole("menuitem", { name: /Check for updates/ }),
-    );
-    await screen.findByText(translate("en-US", "updates.checking"));
-  }
-  await check();
-  await user.keyboard("{Escape}");
-  await waitFor(() => assertFocused(trigger));
-  await check();
-  assert.equal(requests.length, 2);
-  await act(async () => requests[0](false));
-  assert.equal(
-    screen.getByRole("status").textContent,
-    translate("en-US", "updates.checking"),
-  );
-  await act(async () => requests[1](false));
-  await screen.findByText(translate("en-US", "updates.action_unavailable"));
-});
-
-test("the menu offers settings and feedback while update checks are unavailable", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  let feedbackRequests = 0;
-  renderIdentity({
-    updateControls: { ...updateControls, disabled: true },
-    onFeedback: () => {
-      feedbackRequests += 1;
-    },
-  });
-  await user.click(
-    screen.getByRole("button", { name: "Account and application menu" }),
-  );
-  const item = await screen.findByRole("menuitem", {
-    name: `Check for updates v${productVersion}`,
-  });
-  assert.equal(item.getAttribute("aria-disabled"), "true");
-  assert.ok(screen.getByRole("menuitem", { name: "Settings" }));
-  await user.click(screen.getByRole("menuitem", { name: "Send feedback" }));
-  assert.equal(feedbackRequests, 1);
-});
-
 test("About follows Archived tasks in settings and shows offline metadata in the content pane", async () => {
   const user = userEvent.setup({ document: dom.window.document });
-  renderAboutSettings(
-    { updateControls: { ...updateControls, disabled: true } },
-    "zh-CN",
-  );
+  renderAboutSettings({}, "zh-CN");
   const trigger = screen.getByRole("link", { name: "关于", exact: true });
   assert.equal(
     trigger.previousElementSibling,
@@ -586,24 +490,23 @@ test("About follows Archived tasks in settings and shows offline metadata in the
   assert.equal(rows.length, 2);
   assert.ok(within(rows[0]).getByText("当前版本"));
   assert.ok(within(rows[0]).getByText(`v${productVersion}`));
-  const check = within(rows[0]).getByRole("button", { name: "检查更新" });
-  const download = within(rows[0]).getByRole("button", {
-    name: "在浏览器下载",
-  });
-  assert.ok(check.parentElement === download.parentElement);
-  assert.equal(check.disabled, true);
+  // Up to date, the in-app update works: a check, and no website download.
+  assert.deepEqual(
+    within(rows[0])
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+    ["检查更新"],
+  );
+  assert.equal(
+    within(rows[0]).getByRole("button", { name: "检查更新" }).disabled,
+    false,
+  );
   assert.ok(within(rows[1]).getByText("关于我们"));
   assert.equal(within(rows[1]).getAllByRole("button").length, 2);
+  assert.ok(within(rows[1]).getByRole("button", { name: "前往官网" }));
+  assert.ok(within(rows[1]).getByRole("button", { name: "联系我们" }));
   assert.equal(
-    within(rows[1]).getByRole("button", { name: "前往官网" }).disabled,
-    true,
-  );
-  assert.equal(
-    within(rows[1]).getByRole("button", { name: "联系我们" }).disabled,
-    true,
-  );
-  assert.equal(
-    within(section).queryByRole("button", { name: "反馈建议" }),
+    within(section).queryByRole("button", { name: "反馈意见" }),
     null,
   );
   await user.click(screen.getByRole("link", { name: "通用" }));
@@ -635,8 +538,13 @@ test("General settings owns the automatic diagnostic reporting preference", asyn
   assert.ok(within(items[0]).getByText("模型错误"));
   assert.ok(within(items[1]).getByText("异常退出"));
   assert.ok(within(items[2]).getByText("每份报告都包含"));
+  assert.ok(
+    items[2].textContent.includes(
+      "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构；登录后还包含你的 Metask 账号。",
+    ),
+  );
   const exclusions = within(diagnostics).getByText(
-    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
+    "错误消息原文、对话内容和日志都不会随诊断报告发送。",
   );
   assert.ok(reportContents.nextElementSibling === exclusions);
   await user.click(toggle);
@@ -831,7 +739,7 @@ test("native drag exclusions cover mounted menu/dialog portals and their backdro
     await screen.findByRole("menuitem", { name: /Check for updates/ }),
   );
   const dialog = await screen.findByRole("dialog", {
-    name: "Check for updates",
+    name: "You're up to date",
   });
   const portal = dialog.closest("[data-base-ui-portal]");
   assert.ok(portal.hasAttribute("data-native-window-drag-exclude"));
@@ -841,378 +749,797 @@ test("native drag exclusions cover mounted menu/dialog portals and their backdro
   );
 });
 
-test("new version uses a separate corner button without a dropdown arrow or accidental menu", async () => {
+test("the menu offers settings and feedback while the updater is not configured", async () => {
   const user = userEvent.setup({ document: dom.window.document });
-  let download;
+  let feedbackRequests = 0;
   renderIdentity({
-    updates: updateAvailable,
-    updateControls: {
-      ...updateControls,
-      download: async (version) => {
-        download = version;
-        return true;
-      },
+    updates: updatesWith(
+      `state unsupported\ninstalled ${productVersion}\nreason not_configured\n`,
+    ),
+    onFeedback: () => {
+      feedbackRequests += 1;
     },
   });
+  assert.equal(updateMarkerButton(), null);
+  await user.click(
+    screen.getByRole("button", { name: "Account and application menu" }),
+  );
+  const item = await screen.findByRole("menuitem", {
+    name: `Check for updates v${productVersion}`,
+  });
+  assert.equal(item.getAttribute("aria-disabled"), "true");
+  assert.ok(screen.getByRole("menuitem", { name: "Settings" }));
+  await user.click(screen.getByRole("menuitem", { name: "Send feedback" }));
+  assert.equal(feedbackRequests, 1);
+});
+
+test("checking from the menu asks the SDK once and shows what it reports", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const updates = updatesWith(upToDate);
+  const rendered = renderIdentity({ updates });
+  await user.click(
+    screen.getByRole("button", { name: "Account and application menu" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: /Check for updates/ }),
+  );
+  assert.equal(screen.queryByRole("menu"), null);
+  assert.deepEqual(updates.acted, ["check"]);
+  // Up to date: the title says so, the text names the version, and the
+  // only button closes the dialog.
+  const dialog = await screen.findByRole("dialog", {
+    name: "You're up to date",
+  });
+  assert.equal(
+    within(dialog).getByRole("status").textContent,
+    `You're up to dateMetaWork v${productVersion} is the latest version.`,
+  );
+  assert.deepEqual(
+    within(dialog)
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+    ["OK"],
+  );
+  rendered.rerender(
+    identityElement({
+      updates: { ...updates, status: decodeUpdateStatus(release("checking")) },
+    }),
+  );
+  assert.ok(screen.getByRole("dialog", { name: "Checking for updates…" }));
+  assert.deepEqual(
+    within(dialog)
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+    ["Close"],
+  );
+  rendered.rerender(identityElement({ updates }));
+  await user.click(within(dialog).getByRole("button", { name: "OK" }));
+  await waitFor(() =>
+    assertFocused(
+      screen.getByRole("button", { name: "Account and application menu" }),
+    ),
+  );
+});
+
+test("the check dialog's title, text and buttons follow the SDK state", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const opened = [];
+  const updates = updatesWith(release("available"));
+  const callbacks = (text) => ({
+    updates: { ...updates, status: decodeUpdateStatus(text) },
+    onOpenWebsite: () => opened.push("website"),
+  });
+  const rendered = renderIdentity(callbacks(release("available")));
+  await user.click(
+    screen.getByRole("button", { name: "Account and application menu" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: /Check for updates/ }),
+  );
+  assert.deepEqual(updates.acted, ["check"]);
+  const dialog = await screen.findByRole("dialog", {
+    name: "New version v9.0.0 is available",
+  });
+  const buttons = () =>
+    within(dialog)
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+  assert.match(dialog.textContent, new RegExp(`You have v${productVersion}`));
+  assert.deepEqual(buttons(), ["Later", "Download update"]);
+  await user.click(
+    within(dialog).getByRole("button", { name: "Download update" }),
+  );
+  assert.deepEqual(updates.acted, ["check", "download"]);
+  rendered.rerender(
+    identityElement(
+      callbacks(release("downloading", "received 37\npercent 37\n")),
+    ),
+  );
+  assert.ok(screen.getByRole("dialog", { name: "Downloading v9.0.0" }));
+  const progress = within(dialog).getByRole("progressbar", {
+    name: "Download progress",
+  });
+  assert.equal(progress.getAttribute("aria-valuenow"), "37");
+  // The progress is shown, not announced.
+  assert.equal(
+    within(dialog).getByRole("status").textContent.includes("37"),
+    false,
+  );
+  assert.match(dialog.textContent, /37%/u);
+  assert.deepEqual(buttons(), ["Cancel"]);
+  rendered.rerender(identityElement(callbacks(release("ready"))));
+  assert.ok(screen.getByRole("dialog", { name: "v9.0.0 is ready to install" }));
+  assert.match(dialog.textContent, /the next time you open it/u);
+  assert.deepEqual(buttons(), ["Later", "Restart to update"]);
+  rendered.rerender(
+    identityElement(callbacks(release("error", "error archive_digest\n"))),
+  );
+  assert.deepEqual(buttons(), ["Download from the website", "Try again"]);
+  await user.click(
+    within(dialog).getByRole("button", { name: "Download from the website" }),
+  );
+  assert.deepEqual(opened, ["website"]);
+  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+});
+
+test("the marker follows the SDK state: a new version, its download and a ready release", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const updates = updatesWith(release("available"));
+  const rendered = renderIdentity({ updates });
   const accountTrigger = screen.getByRole("button", {
     name: "Account and application menu",
   });
-  assert.equal(accountTrigger.querySelectorAll("svg").length, 1);
-  assert.ok(accountTrigger.querySelector(".account-avatar svg"));
-  assert.equal(accountTrigger.querySelector("button"), null);
-  const updateTrigger = screen.getByRole("button", {
-    name: "View new version 0.2.10",
-  });
-  assert.equal(updateTrigger.parentElement, accountTrigger.parentElement);
-  assert.equal(updateTrigger.parentElement.firstElementChild, updateTrigger);
-  assert.ok(updateTrigger.querySelector("svg"));
-  assert.equal(updateTrigger.textContent, "Update");
-  await user.tab();
-  assertFocused(updateTrigger);
-  assert.equal(
-    (await screen.findByText("Update available")).dataset.instant,
-    "focus",
-  );
-  await user.click(accountTrigger);
-  assert.ok(await screen.findByRole("menu"));
-  await user.click(updateTrigger);
-  assert.equal(screen.queryByRole("menu"), null);
+  // An icon only: the state is the button's name and tooltip.
+  const marker = screen.getByRole("button", { name: "New version v9.0.0" });
+  assert.equal(marker.parentElement, accountTrigger.parentElement);
+  assert.equal(marker.parentElement.firstElementChild, marker);
+  assert.equal(marker.textContent, "");
+  assert.deepEqual(markerIcons(marker), ["download"]);
+  await user.click(marker);
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
-  assert.match(dialog.textContent, /Version 0.2.10 is available/u);
-  assert.equal(download, undefined);
-  await user.click(screen.getByRole("button", { name: "Download in browser" }));
-  await waitFor(() => assert.equal(download, "0.2.10"));
+  assert.match(dialog.textContent, /New version v9\.0\.0 is available/u);
+  // The version row names the installed version; the update area does not
+  // repeat it.
+  assert.equal(
+    within(dialog).getByRole("status").textContent,
+    "New version v9.0.0 is available",
+  );
+  assert.equal(
+    within(dialog).queryByRole("button", { name: "Download from the website" }),
+    null,
+  );
+  await user.click(
+    within(dialog).getByRole("button", { name: "Download update" }),
+  );
+  assert.deepEqual(updates.acted, ["download"]);
+  rendered.rerender(
+    identityElement({
+      updates: {
+        ...updates,
+        status: decodeUpdateStatus(
+          release("downloading", "received 40\npercent 40\n"),
+        ),
+      },
+    }),
+  );
+  // A download in progress keeps the new-version marker.
+  assert.equal(marker.getAttribute("aria-label"), "New version v9.0.0");
+  assert.deepEqual(markerIcons(marker), ["download"]);
+  assert.match(dialog.textContent, /Downloading v9\.0\.040%/u);
+  assert.equal(
+    within(dialog).getByRole("progressbar").getAttribute("aria-valuenow"),
+    "40",
+  );
+  await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  assert.deepEqual(updates.acted, ["download", "cancel"]);
+  rendered.rerender(
+    identityElement({
+      updates: { ...updates, status: decodeUpdateStatus(release("ready")) },
+    }),
+  );
+  // The open dialog hides the rest of the page from the accessibility tree.
+  assert.equal(
+    marker.getAttribute("aria-label"),
+    "Restart to update to v9.0.0",
+  );
+  assert.equal(marker.textContent, "");
+  assert.deepEqual(markerIcons(marker), ["refresh-cw"]);
+  assert.match(dialog.textContent, /v9\.0\.0 is ready to install/u);
+  assert.match(dialog.textContent, /the next time you open it/u);
+  await user.click(
+    within(dialog).getByRole("button", { name: "Restart to update" }),
+  );
+  assert.deepEqual(updates.acted, ["download", "cancel", "restart"]);
   await user.keyboard("{Escape}");
-  await waitFor(() => assertFocused(updateTrigger));
+  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  assert.equal(
+    screen.getByRole("button", { name: "Restart to update to v9.0.0" }),
+    marker,
+  );
+  for (const text of [upToDate, release("error", "error network\n")]) {
+    rendered.rerender(
+      identityElement({
+        updates: { ...updates, status: decodeUpdateStatus(text) },
+      }),
+    );
+    assert.equal(updateMarkerButton(), null, text);
+  }
 });
 
-test("invalid download offers an explicit website action without automatically opening it", async () => {
+test("a protected macOS install asks before downloading and says what a restart needs", async () => {
   const user = userEvent.setup({ document: dom.window.document });
-  let websites = 0;
-  renderIdentity({
-    updates: {
-      ...updateAvailable,
-      downloadState: "failed",
-      downloadError: "invalid_link",
-    },
-    updateControls: {
-      ...updateControls,
-      website: async () => {
-        websites++;
-        return true;
+  const updates = updatesWith(release("available", "authorization required\n"));
+  const rendered = renderIdentity({ updates });
+  await user.click(screen.getByRole("button", { name: "New version v9.0.0" }));
+  const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
+  assert.match(
+    dialog.textContent,
+    /requires this Mac's administrator password/u,
+  );
+  await user.click(within(dialog).getByRole("button", { name: "Update" }));
+  assert.deepEqual(updates.acted, ["download"]);
+  rendered.rerender(
+    identityElement({
+      updates: {
+        ...updates,
+        status: decodeUpdateStatus(
+          release("ready", "authorization required\n"),
+        ),
       },
-    },
-  });
-  await user.click(
-    screen.getByRole("button", { name: "View new version 0.2.10" }),
+    }),
   );
   assert.match(
-    screen.getByRole("alert").textContent,
-    /download link is unavailable/iu,
+    dialog.textContent,
+    /restart and enter this Mac's administrator password/u,
   );
-  assert.equal(websites, 0);
-  await user.click(screen.getByRole("button", { name: "Download in browser" }));
-  await waitFor(() => assert.equal(websites, 1));
-});
-
-test("browser download stays usable after feed and archive failures and during background download", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  for (const patch of [
-    {
-      checkState: "failed",
-      checkError: "invalid_manifest",
-      installAvailable: false,
-    },
-    {
-      installAvailable: true,
-      installState: "failed",
-      installError: "verification_failed",
-    },
-    { installAvailable: true, installState: "failed", installError: "network" },
-    { installAvailable: true, installState: "downloading" },
-    { installAvailable: false, downloadAvailable: true },
-  ]) {
-    const calls = [];
-    renderIdentity({
-      updates: { ...updateAvailable, downloadAvailable: false, ...patch },
-      updateControls: {
-        ...updateControls,
-        website: async () => {
-          calls.push("website");
-          return true;
-        },
-        download: async (version) => {
-          calls.push(version);
-          return true;
-        },
-        cancel: async (version) => {
-          calls.push("cancel " + version);
-          return true;
-        },
+  assert.match(dialog.textContent, /has to be downloaded again/u);
+  await user.click(
+    within(dialog).getByRole("button", { name: "Restart and install" }),
+  );
+  assert.deepEqual(updates.acted, ["download", "restart"]);
+  rendered.rerender(
+    identityElement({
+      updates: {
+        ...updates,
+        status: decodeUpdateStatus(release("ready", "authorization pending\n")),
       },
-    });
-    await user.click(
-      screen.getByRole("button", { name: "View new version 0.2.10" }),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Download in browser" }),
-    );
-    assert.deepEqual(calls, [patch.downloadAvailable ? "0.2.10" : "website"]);
-    if (!patch.installAvailable) {
-      assert.equal(
-        screen.queryByRole("button", { name: "Download and install" }),
-        null,
-      );
-      assert.equal(
-        screen.queryByRole("button", { name: "Restart to update" }),
-        null,
-      );
-    }
-    if (patch.installState === "downloading") {
-      await user.click(screen.getByRole("button", { name: "Cancel download" }));
-      assert.equal(calls.at(-1), "cancel 0.2.10");
-    }
-    cleanup();
-  }
-});
-
-test("update statuses distinguish a missing package, last confirmed release and browser handoff", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  for (const [patch, message] of [
-    [
-      { downloadAvailable: false },
-      /package for this platform is not available/iu,
-    ],
-    [
-      { checkState: "failed", checkError: "network" },
-      /last confirmed version/iu,
-    ],
-    [{ downloadState: "opened" }, /Sent to your browser/iu],
-  ]) {
-    renderIdentity({ updates: { ...updateAvailable, ...patch } });
-    await user.click(
-      screen.getByRole("button", { name: "View new version 0.2.10" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
-    assert.match(dialog.textContent, message);
-    assert.doesNotMatch(
-      dialog.textContent,
-      /download complete|installed|up to date/iu,
-    );
-    assert.ok(screen.getByRole("button", { name: "Download in browser" }));
-    cleanup();
-  }
-});
-
-test("checking from Settings opens the compact dialog once and restores focus", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  let complete;
-  let calls = 0;
-  renderAboutSettings({
-    updateControls: {
-      ...updateControls,
-      check: () => {
-        calls++;
-        return new Promise((resolve) => {
-          complete = resolve;
-        });
-      },
-    },
-  });
-  await user.click(screen.getByRole("link", { name: "About", exact: true }));
-  const check = screen.getByRole("button", { name: "Check for updates" });
-  assert.equal(calls, 0);
-  await user.dblClick(check);
-  assert.equal(calls, 1);
-  assert.equal(check.disabled, true);
-  const dialog = await screen.findByRole("dialog", {
-    name: "Check for updates",
-  });
-  assert.match(screen.getByRole("status").textContent, /Checking for updates/u);
-  complete(true);
-  await waitFor(() => assert.equal(check.disabled, false));
-  assert.doesNotMatch(screen.getByRole("status").textContent, /up to date/iu);
-  await user.click(within(dialog).getByRole("button", { name: "OK" }));
-  await waitFor(() => assertFocused(check));
-});
-
-test("Visit website hands off only on click and allows retry after a browser error", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const calls = [];
-  renderAboutSettings({
-    updateControls: {
-      ...updateControls,
-      website: async () => {
-        calls.push("website");
-        return calls.length === 2;
-      },
-      check: async () => {
-        calls.push("check");
-        return true;
-      },
-    },
-  });
-  await user.click(screen.getByRole("link", { name: "About", exact: true }));
-  const visit = screen.getByRole("button", { name: "Visit website" });
-  assert.deepEqual(calls, []);
-  await user.click(visit);
-  await screen.findByText(translate("en-US", "updates.browser_failed"));
-  await user.click(visit);
-  await waitFor(() => assert.equal(screen.queryByRole("alert"), null));
-  assert.deepEqual(calls, ["website", "website"]);
+    }),
+  );
+  assert.match(dialog.textContent, /Waiting for administrator approval/u);
   assert.equal(
-    screen.queryByRole("dialog", { name: "Check for updates" }),
+    within(dialog).queryByRole("button", { name: "Restart and install" }),
     null,
   );
 });
 
-test("Contact us opens the contact page once per click and can retry a failed handoff", async () => {
+test("a release the last restart could not install says so where the ready text was", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  for (const [locale, marker, title, body, buttons] of [
+    [
+      "en-US",
+      "Restart to update to v9.0.0",
+      "v9.0.0 wasn't installed",
+      "Another program may be using MetaWork's files. Try again. If it still doesn't work, restart your computer and open MetaWork; it will install the update again on its own.",
+      ["Later", "Restart to update"],
+    ],
+    [
+      "zh-CN",
+      "重启以更新到 v9.0.0",
+      "v9.0.0 没有装上",
+      "可能有其他程序占用了 MetaWork 的文件。请再试一次；如果还是不行，请重启电脑，再打开 MetaWork，它会自动重新安装。",
+      ["稍后", "重启以更新"],
+    ],
+  ]) {
+    const updates = updatesWith(
+      release("ready", `install failed ${productVersion} 9.0.0\n`),
+    );
+    const rendered = renderIdentity({ updates }, account, locale);
+    // About, from the marker the ready release already had.
+    await user.click(screen.getByRole("button", { name: marker }));
+    const about = await screen.findByRole("dialog", { name: "MetaWork" });
+    assert.ok(about.textContent.includes(title), locale);
+    assert.ok(about.textContent.includes(body), locale);
+    await user.click(within(about).getByRole("button", { name: buttons[1] }));
+    assert.deepEqual(updates.acted, ["restart"]);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      assert.equal(screen.queryAllByRole("dialog").length, 0),
+    );
+    // The check dialog.
+    await user.click(
+      screen.getByRole("button", {
+        name: translate(locale, "app.account_and_application_menu"),
+      }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", {
+        name: new RegExp(translate(locale, "updates.check"), "u"),
+      }),
+    );
+    const check = await screen.findByRole("dialog", { name: title });
+    assert.ok(check.textContent.includes(body), locale);
+    assert.deepEqual(
+      within(check)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+      buttons,
+    );
+    rendered.unmount();
+  }
+});
+
+test("a restart while tasks are running asks first", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  act(() =>
+    snapshotWriter.accept({
+      ...snapshot,
+      taskIndex: [{ currentRunPhase: "running" }, { currentRunPhase: null }],
+    }),
+  );
+  const updates = updatesWith(release("ready"));
+  renderIdentity({ updates }, account, "zh-CN");
+  const marker = screen.getByRole("button", { name: "重启以更新到 v9.0.0" });
+  assert.deepEqual(markerIcons(marker), ["refresh-cw"]);
+  await user.click(marker);
+  const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
+  await user.click(within(dialog).getByRole("button", { name: "重启以更新" }));
+  const confirm = await screen.findByRole("alertdialog", {
+    name: "现在重启以完成更新？",
+  });
+  assert.match(confirm.textContent, /有 1 个任务正在运行，重启会中断它们。/u);
+  assert.deepEqual(updates.acted, []);
+  await user.click(within(confirm).getByRole("button", { name: "稍后" }));
+  assert.deepEqual(updates.acted, []);
+  await user.click(within(dialog).getByRole("button", { name: "重启以更新" }));
+  await user.click(
+    within(
+      await screen.findByRole("alertdialog", { name: "现在重启以完成更新？" }),
+    ).getByRole("button", { name: "重启" }),
+  );
+  assert.deepEqual(updates.acted, ["restart"]);
+});
+
+test("each failure reads as one sentence and its retry repeats what failed", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  // Only a failure a retry may not fix offers the website.
+  const cases = [
+    [
+      "error network\n",
+      false,
+      /Can't reach the update server/u,
+      "check",
+      false,
+    ],
+    [
+      "error http_status\n",
+      false,
+      /Can't reach the update server/u,
+      "check",
+      false,
+    ],
+    [
+      "error signature_invalid\n",
+      false,
+      /didn't pass verification, so the update was stopped/u,
+      "check",
+      true,
+    ],
+    [
+      "error archive_digest\n",
+      true,
+      /downloaded update didn't pass verification/u,
+      "download",
+      true,
+    ],
+    ["error disk\n", true, /Check your disk space/u, "download", false],
+  ];
+  for (const [line, withRelease, message, retry, website] of cases) {
+    const text = withRelease
+      ? release("error", line)
+      : `state error\ninstalled ${productVersion}\nchannel stable\n${line}`;
+    const updates = updatesWith(text);
+    renderIdentity({ updates });
+    await user.click(
+      screen.getByRole("button", { name: "Account and application menu" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Check for updates/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: withRelease
+        ? "Couldn't download the update"
+        : "Couldn't check for updates",
+    });
+    // The menu asks for a check; the dialog's retry repeats what failed.
+    assert.deepEqual(updates.acted, ["check"]);
+    assert.match(within(dialog).getByRole("status").textContent, message);
+    assert.deepEqual(
+      within(dialog)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+      [website ? "Download from the website" : "Close", "Try again"],
+      line,
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Try again" }));
+    assert.deepEqual(updates.acted, ["check", retry], line);
+    cleanup();
+  }
+});
+
+test("an install that cannot update itself explains why, and a refused action says so", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  for (const [reason, message] of [
+    ["read_only", /Drag it to the Applications folder/u],
+    ["not_installed", /wasn't installed with the installer/u],
+  ]) {
+    const updates = updatesWith(
+      `state unsupported\ninstalled ${productVersion}\nreason ${reason}\n`,
+    );
+    renderAboutSettings({ updates });
+    await user.click(screen.getByRole("link", { name: "About", exact: true }));
+    assert.equal(
+      screen.getByRole("button", { name: "Check for updates" }).disabled,
+      true,
+    );
+    // The in-app update cannot get the new version: the website can.
+    assert.ok(
+      screen.getByRole("button", { name: "Download from the website" }),
+    );
+    cleanup();
+    renderIdentity({ updates });
+    await user.click(
+      screen.getByRole("button", { name: "Account and application menu" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Check for updates/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Can't update automatically",
+    });
+    assert.match(within(dialog).getByRole("status").textContent, message);
+    assert.deepEqual(
+      within(dialog)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+      ["OK", "Download from the website"],
+    );
+    assert.deepEqual(updates.acted, []);
+    cleanup();
+  }
+  renderIdentity({
+    updates: updatesWith(release("ready"), { refused: "restart" }),
+  });
+  await user.click(
+    screen.getByRole("button", { name: "Restart to update to v9.0.0" }),
+  );
+  assert.equal(
+    (await screen.findByRole("alert")).textContent,
+    "Couldn't restart to finish the update. Try again later.",
+  );
+});
+
+test("the launch after an update shows no marker; the menu names the version", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  renderIdentity({
+    updates: updatesWith(`${upToDate}last updated 0.1.0 ${productVersion}\n`),
+  });
+  assert.equal(updateMarkerButton(), null);
+  await user.click(
+    screen.getByRole("button", { name: "Account and application menu" }),
+  );
+  assert.ok(
+    await screen.findByRole("menuitem", {
+      name: `Check for updates v${productVersion}`,
+    }),
+  );
+});
+
+test("checking from Settings opens the compact dialog and restores focus", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const updates = updatesWith(upToDate);
+  renderAboutSettings({ updates });
+  await user.click(screen.getByRole("link", { name: "About", exact: true }));
+  const check = screen.getByRole("button", { name: "Check for updates" });
+  await user.click(check);
+  assert.deepEqual(updates.acted, ["check"]);
+  const dialog = await screen.findByRole("dialog", {
+    name: "You're up to date",
+  });
+  await user.click(within(dialog).getByRole("button", { name: "OK" }));
+  await waitFor(() => assertFocused(check));
+});
+
+test("the website and contact links hand off once per click and can retry a failed handoff", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const calls = [];
   let finish;
   renderAboutSettings({
+    updates: updatesWith(
+      `state unsupported\ninstalled ${productVersion}\nreason read_only\n`,
+    ),
     onOpenExternalLink: (url) => {
       calls.push(url);
       return new Promise((resolve) => {
         finish = resolve;
       });
     },
-    updateControls: {
-      ...updateControls,
-      website: async () => {
-        calls.push("homepage");
-        return true;
-      },
-    },
   });
   await user.click(screen.getByRole("link", { name: "About", exact: true }));
+  const download = screen.getByRole("button", {
+    name: "Download from the website",
+  });
   const visit = screen.getByRole("button", { name: "Visit website" });
   const contact = screen.getByRole("button", { name: "Contact us" });
   assert.equal(visit.nextElementSibling, contact);
   assert.deepEqual(calls, []);
-  const url = "https://metawork.metask-ai.com/contact.html";
+  const site = "https://metawork.metask-ai.com";
+  const page = `${site}/contact.html`;
   await user.dblClick(contact);
-  assert.deepEqual(calls, [url]);
+  assert.deepEqual(calls, [page]);
   assert.equal(contact.disabled, true);
   await act(async () => finish(false));
-  await screen.findByText(translate("en-US", "updates.browser_failed"));
+  await screen.findByText(translate("en-US", "about.browser_failed"));
   await user.click(contact);
   await act(async () => finish(true));
   assert.equal(screen.queryByRole("alert"), null);
+  await user.click(visit);
+  await act(async () => finish(true));
+  await user.click(download);
+  await act(async () => finish(true));
+  assert.deepEqual(calls, [page, page, site, site]);
   assert.equal(
     screen.queryByRole("dialog", { name: "Check for updates" }),
     null,
   );
-  await user.click(visit);
-  assert.deepEqual(calls, [url, url, "homepage"]);
 });
 
-test(
-  "closing About invalidates late action feedback and a disappeared update restores account focus",
-  { timeout: 10000 },
-  async () => {
-    const user = userEvent.setup({ document: dom.window.document });
-    let complete;
-    const controls = {
-      ...updateControls,
-      download: () =>
-        new Promise((resolve) => {
-          complete = resolve;
-        }),
-    };
-    const rendered = renderIdentity({
-      updates: updateAvailable,
-      updateControls: controls,
-    });
-    await user.click(
-      screen.getByRole("button", { name: "View new version 0.2.10" }),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Download in browser" }),
-    );
-    await user.keyboard("{Escape}");
-    await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
-    await user.click(
-      screen.getByRole("button", { name: "View new version 0.2.10" }),
-    );
-    complete(false);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(screen.queryByRole("alert"), null);
-    rendered.rerender(
-      identityElement({
-        updates: {
-          ...updateAvailable,
-          updateAvailable: false,
-          downloadAvailable: false,
-        },
-      }),
-    );
-    await user.keyboard("{Escape}");
-    await waitFor(() =>
-      assertFocused(
-        screen.getByRole("button", { name: "Account and application menu" }),
-      ),
-    );
-  },
-);
+/** The Host's side of the picture: each thumbnail request waits for a reply. */
+function avatarHost(ctx) {
+  // No connection is made: the test answers the requests itself.
+  ctx.mock.method(AppConnection.prototype, "start", () => Promise.resolve());
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const requests = [];
+  const thumbnail = ctx.mock.fn((target, options) => {
+    const reply = Promise.withResolvers();
+    requests.push({ target, options, reply });
+    return reply.promise;
+  });
+  return { client: { media: { thumbnail } }, requests };
+}
 
-test("update entry works signed out in Chinese and never depends on account command availability", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  renderIdentity(
-    { updates: updateAvailable, disabled: true },
-    {
-      state: "signed_out",
-      actions: actions({ login: true }),
-      displayName: "",
-      emailHint: "",
-      phoneHint: "",
+/** A delivered picture, which a newer security epoch may revoke. */
+function deliveredAvatar(ctx, id) {
+  let valid = true;
+  const listeners = new Set();
+  const release = ctx.mock.fn();
+  return {
+    release,
+    revoke() {
+      valid = false;
+      for (const listener of listeners) listener();
     },
-    "zh-CN",
+    result: {
+      state: "ready",
+      source: null,
+      release,
+      image: {
+        id,
+        width: 192,
+        height: 192,
+        original: null,
+        src: `data:image/webp;base64,${id}`,
+        valid: () => valid,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        beginDecode: async () => () => {},
+      },
+    },
+  };
+}
+
+function avatarView(overrides = {}) {
+  return {
+    ...snapshot.account,
+    ...account,
+    state: "authenticated",
+    accountId: "user-1",
+    avatarRevision: "3",
+    summary: { ...snapshot.account.summary, usageEligibility: "disabled" },
+    ...overrides,
+  };
+}
+
+function avatarTree(
+  host,
+  {
+    view = avatarView(),
+    generation = "1",
+    securityEpoch = "1",
+    onOpenAccountPage = () => {},
+  } = {},
+) {
+  return createElement(
+    HostProvider,
+    { client: host.client },
+    createElement(
+      AccountAvatar,
+      { account: view, generation, securityEpoch },
+      identityElement({}, view),
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(AccountSettingsContent, {
+          account: view,
+          metaskStopTargets: 0,
+          disabled: false,
+          accountDisabled: false,
+          cancelDisabled: false,
+          onCancel() {},
+          onBeginLogin() {},
+          onRetryRefresh() {},
+          onRefreshAccountSummary() {},
+          onOpenRecharge() {},
+          onOpenAccountPage,
+          onLogout() {},
+        }),
+      ),
+    ),
   );
-  await user.click(screen.getByRole("button", { name: "查看新版本 0.2.10" }));
-  assert.match(screen.getByRole("dialog").textContent, /新版本 0.2.10 可用/u);
-  assert.equal(
-    screen.getByRole("button", { name: "在浏览器下载" }).disabled,
-    false,
+}
+
+const avatarSources = (container) =>
+  [...container.querySelectorAll(".account-avatar-image")].map((image) =>
+    image.getAttribute("src"),
   );
+
+test("the pencil opens the Metask account page, and the Host's picture shows in Settings and the account entry", async (ctx) => {
+  const host = avatarHost(ctx);
+  const opened = ctx.mock.fn();
+  const { container, rerender } = render(
+    avatarTree(host, { onOpenAccountPage: opened }),
+  );
+  const edit = await screen.findByRole("button", {
+    name: "Change avatar on the Metask website",
+  });
+  // Nothing is picked or decoded here: the picture is the Host's.
+  assert.ok(
+    container.querySelector('input[type="file"]') === null,
+    "no file input is offered",
+  );
+  await waitFor(() => assert.equal(host.requests.length, 1));
+  assert.deepEqual(host.requests[0].target, {
+    kind: "accountAvatar",
+    revision: "3",
+  });
+  // Until it arrives, the neutral picture shows.
+  assert.deepEqual(avatarSources(container), []);
+  const picture = deliveredAvatar(ctx, "first");
+  await act(async () => host.requests[0].reply.resolve(picture.result));
+  const src = "data:image/webp;base64,first";
+  assert.deepEqual(avatarSources(container), [src, src]);
+  fireEvent.click(edit);
+  assert.equal(opened.mock.callCount(), 1);
+  // The same picture is not asked for again.
+  rerender(avatarTree(host, { onOpenAccountPage: opened }));
+  assert.equal(host.requests.length, 1);
+  assert.deepEqual(avatarSources(container), [src, src]);
+  // A revoked picture shows the neutral one.
+  act(() => picture.revoke());
+  assert.deepEqual(avatarSources(container), []);
+  cleanup();
+  assert.equal(picture.release.mock.callCount(), 1);
 });
 
-test("a failed check keeps one sentence and hides the technical detail behind a disclosure", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  renderAboutSettings({ updates: updateFailed });
-  await user.click(screen.getByRole("link", { name: "About", exact: true }));
-  await user.click(screen.getByRole("button", { name: "Check for updates" }));
-  const dialog = await screen.findByRole("dialog", {
-    name: "Check for updates",
+test("no picture, signing out and every boundary of what was delivered show the neutral picture", async (ctx) => {
+  const host = avatarHost(ctx);
+  const { container, rerender } = render(
+    avatarTree(host, { view: avatarView({ avatarRevision: null }) }),
+  );
+  await screen.findByRole("button", {
+    name: "Change avatar on the Metask website",
   });
-  assert.match(
-    screen.getByRole("status").textContent,
-    /^Couldn.t check for updates\. Try again later\.$/u,
-  );
-  const details = dialog.querySelector("details.feedback-diagnostics");
-  assert.equal(details.open, false);
-  assert.equal(details.querySelector("summary").textContent, "Check details");
-  assert.equal(details.querySelector("pre"), null);
-  await user.click(details.querySelector("summary"));
-  await waitFor(() => assert.ok(details.querySelector("pre")));
-  const detail = details.querySelector("pre").textContent;
-  assert.match(detail, /Stage: connecting/u);
-  assert.match(detail, /Reason: the secure connection failed/u);
-  assert.match(detail, /Took: a few seconds/u);
-  assert.doesNotMatch(
-    detail,
-    /https?:|\/\/|\d+\.\d+\.\d+\.\d+|authorization|metask|manifest/iu,
-  );
-});
+  assert.equal(host.requests.length, 0);
+  assert.deepEqual(avatarSources(container), []);
 
-test("a check that did not fail shows no diagnostics entry at all", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  renderAboutSettings({ updates: updateAvailable });
-  await user.click(screen.getByRole("link", { name: "About", exact: true }));
-  await user.click(screen.getByRole("button", { name: "Check for updates" }));
-  const dialog = await screen.findByRole("dialog", {
-    name: "Check for updates",
-  });
-  assert.equal(dialog.querySelector("details.feedback-diagnostics"), null);
-  assert.doesNotMatch(dialog.textContent, /Check details/u);
+  // Each boundary releases what the last one delivered and asks again.
+  let current = deliveredAvatar(ctx, "r3");
+  rerender(avatarTree(host));
+  await waitFor(() => assert.equal(host.requests.length, 1));
+  await act(async () => host.requests[0].reply.resolve(current.result));
+  assert.equal(avatarSources(container).length, 2);
+  for (const [boundary, revision] of [
+    [{ view: avatarView({ avatarRevision: "4" }) }, "4"],
+    [{ view: avatarView({ avatarRevision: "4", accountId: "user-2" }) }, "4"],
+    [
+      {
+        view: avatarView({ avatarRevision: "4", accountId: "user-2" }),
+        securityEpoch: "2",
+      },
+      "4",
+    ],
+    [
+      {
+        view: avatarView({ avatarRevision: "4", accountId: "user-2" }),
+        securityEpoch: "2",
+        generation: "2",
+      },
+      "4",
+    ],
+  ]) {
+    const asked = host.requests.length;
+    rerender(avatarTree(host, boundary));
+    assert.equal(current.release.mock.callCount(), 1);
+    assert.deepEqual(avatarSources(container), []);
+    await waitFor(() => assert.equal(host.requests.length, asked + 1));
+    assert.equal(host.requests.at(-1).target.revision, revision);
+    current = deliveredAvatar(ctx, `after-${asked}`);
+    await act(async () => host.requests.at(-1).reply.resolve(current.result));
+    assert.equal(avatarSources(container).length, 2);
+  }
+
+  // A picture the Host no longer has, or a late answer, shows nothing.
+  const late = deliveredAvatar(ctx, "late");
+  const asked = host.requests.length;
+  rerender(
+    avatarTree(host, {
+      view: avatarView({ avatarRevision: "5", accountId: "user-2" }),
+      securityEpoch: "2",
+      generation: "2",
+    }),
+  );
+  await waitFor(() => assert.equal(host.requests.length, asked + 1));
+  await act(async () =>
+    host.requests.at(-1).reply.resolve({ state: "missing" }),
+  );
+  assert.deepEqual(avatarSources(container), []);
+  rerender(
+    avatarTree(host, {
+      view: avatarView({ avatarRevision: "6", accountId: "user-2" }),
+      securityEpoch: "2",
+      generation: "2",
+    }),
+  );
+  await waitFor(() => assert.equal(host.requests.length, asked + 2));
+  const stale = host.requests.at(-1);
+  // No connection: nothing is asked, and an answer that comes anyway is
+  // released rather than shown.
+  rerender(
+    avatarTree(host, {
+      view: avatarView({ avatarRevision: "6", accountId: "user-2" }),
+      securityEpoch: "2",
+      generation: null,
+    }),
+  );
+  await act(async () => stale.reply.resolve(late.result));
+  assert.equal(late.release.mock.callCount(), 1);
+  assert.deepEqual(avatarSources(container), []);
+  assert.equal(host.requests.length, asked + 2);
+
+  // Signed out: no picture, no pencil, nothing asked.
+  rerender(
+    avatarTree(host, {
+      view: {
+        ...snapshot.account,
+        state: "signed_out",
+        actions: actions({ login: true }),
+      },
+    }),
+  );
+  await screen.findByRole("button", { name: /Account and application menu/ });
+  assert.ok(
+    screen.queryByRole("button", {
+      name: "Change avatar on the Metask website",
+    }) === null,
+    "a signed-out account offers no avatar edit",
+  );
+  assert.deepEqual(avatarSources(container), []);
+  assert.equal(host.requests.length, asked + 2);
 });

@@ -260,8 +260,7 @@ export async function runApprovalReadabilityVertical({
       if (!card) return null;
       card.scrollIntoView({block:'start'});
       const toggle = card.querySelector('.approval-details-toggle');
-      const command = [...card.querySelectorAll('pre.code-block-preview')].find(code => !code.closest('.approval-request-details'));
-      const actions = [...card.querySelectorAll('.ai-intervention-actions button')];
+      const actions = [...card.querySelectorAll('.approval-actions button')];
       const canvas = document.createElement('canvas').getContext('2d');
       const color = value => {
         canvas.clearRect(0,0,1,1); canvas.fillStyle=value; canvas.fillRect(0,0,1,1);
@@ -272,15 +271,18 @@ export async function runApprovalReadabilityVertical({
         for(let item=element;item;item=item.parentElement) layers.push(color(getComputedStyle(item).backgroundColor));
         return layers.reverse().reduce((base,layer) => base.map((value,index) => layer[index]*layer[3]+value*(1-layer[3])), [255,255,255]);
       };
-      const appearance = [...card.querySelectorAll('h3,.approval-purpose,.approval-purpose span,.approval-target,.approval-concern,.approval-concern span,.approval-unavailable,.approval-operation-preview,.approval-preview-note,.approval-details-toggle,.ai-intervention-actions button')]
+      const appearance = [...card.querySelectorAll('h3,.approval-purpose,.approval-purpose span,.approval-target,.approval-concern,.approval-concern span,.approval-unavailable,.approval-once-only,.approval-command-toggle,.approval-session-scope,.approval-actions button')]
         .filter(item => item.textContent.trim() && item.getClientRects().length)
         .map(item => ({label:item.textContent.slice(0,80),foreground:color(getComputedStyle(item).color),background:background(item)}));
       return { title: card.querySelector('h3').textContent, text: card.textContent,
         fieldCount:card.querySelectorAll('.detail-field-label').length,
-        mainRows:1+card.querySelector('.ai-intervention-content').children.length,
-        visibleCode: command?.textContent ?? null, collapsed: toggle.getAttribute('aria-expanded') === 'false',
+        mainRows:1+card.querySelectorAll('.ai-intervention-content > :not(.approval-details-toggle)').length,
+        visibleCode:card.querySelector('pre')?.textContent ?? null, collapsed:toggle.getAttribute('aria-expanded') === 'false',
+        scope:card.querySelector('.approval-session-scope')?.textContent ?? null,
+        finePointer:matchMedia('(hover: hover) and (pointer: fine)').matches,
+        layout:card.closest('.approval-frame').dataset.layout,
         width: innerWidth, pageWidth: document.documentElement.scrollWidth,
-        buttons: actions.map(button => {const r=button.getBoundingClientRect(); return {label:button.getAttribute('aria-label') || button.textContent.trim(),left:r.left,right:r.right,height:r.height};}),
+        buttons: actions.map(button => {const r=button.getBoundingClientRect(); return {choice:button.dataset.choice,label:button.textContent.trim(),left:r.left,right:r.right,height:r.height};}),
         appearance, reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches,
         theme:document.documentElement.dataset.theme, locale:document.documentElement.lang };
     })()`),
@@ -303,8 +305,41 @@ export async function runApprovalReadabilityVertical({
     assert.equal(view.pageWidth, width);
     assert.equal(view.reducedMotion, true);
     assert.equal(view.fieldCount, 0);
-    assert.ok(view.mainRows <= (!expected.manual ? 5 : 4));
+    // The command and the reason a card allows only once take a row each.
+    assert.ok(view.mainRows <= (!expected.manual ? 7 : 6));
     assert.equal(view.collapsed, true);
+    // The command is on the card; a long one shows its first part.
+    if (expected.command)
+      assert.ok(
+        view.visibleCode !== null &&
+          expected.command.startsWith(view.visibleCode.replace(/ …$/, "")),
+      );
+    else assert.equal(view.visibleCode, null);
+    assert.ok(!view.text.includes(task.pendingUi.args));
+    assert.ok(["compact", "vertical"].includes(view.layout));
+    const labels = {
+      allow_once: "approval.allow_once",
+      deny_once: "approval.deny",
+      allow_session: "approval.allow_session",
+    };
+    assert.deepEqual(
+      view.buttons.map((button) => button.choice).sort(),
+      [...task.pendingUi.availableChoices].sort(),
+    );
+    const remembered =
+      task.pendingUi.availableChoices.includes("allow_session");
+    assert.equal(
+      view.scope,
+      remembered
+        ? translate(
+            locale,
+            expected.tool === "Write"
+              ? "approval.scope_file_session"
+              : "approval.scope_command_session",
+            { tool: "Write" },
+          )
+        : null,
+    );
     for (const item of view.appearance) {
       item.contrast = textContrast(item.foreground, item.background);
       assert.ok(item.contrast >= 4.5, JSON.stringify(item));
@@ -314,15 +349,19 @@ export async function runApprovalReadabilityVertical({
         button.left >= -1 && button.right <= width + 1,
         JSON.stringify(button),
       );
-      assert.ok(button.height >= 44, JSON.stringify(button));
+      assert.equal(button.label, translate(locale, labels[button.choice]));
+      const minHeight = view.finePointer
+        ? view.layout === "vertical"
+          ? 36
+          : 32
+        : 44;
+      assert.ok(button.height >= minHeight, JSON.stringify(button));
     }
     assert.ok(view.buttons.length >= 2);
     for (const id of [
       "approval.manual_mode",
       "approval.handoff.reviewer_concern",
       "approval.command_effects",
-      "approval.scope_once",
-      "approval.session_expiry",
       "approval.why_again",
     ])
       assert.ok(
@@ -334,19 +373,6 @@ export async function runApprovalReadabilityVertical({
         view.text.includes(translate(locale, "approval.agent_purpose")),
         !expected.fallback,
       );
-      if (expected.partial) {
-        assert.ok(view.visibleCode.startsWith(expected.command.slice(0, 160)));
-        assert.ok(view.visibleCode.endsWith(expected.command.slice(-80)));
-        assert.ok(Array.from(view.visibleCode).length <= 243);
-        assert.ok(
-          view.text.includes(translate(locale, "approval.partial_preview")),
-        );
-      } else {
-        assert.equal(
-          view.visibleCode,
-          expected.fallback ? null : expected.command,
-        );
-      }
       if (expected.fallback) {
         assert.ok(
           view.text.includes(translate(locale, "approval.command_unavailable")),
@@ -375,7 +401,7 @@ export async function runApprovalReadabilityVertical({
       await key("Tab", "Tab", 9);
       assert.equal(
         await webview.evaluate(
-          `document.activeElement === document.querySelector(${JSON.stringify(selector + " .ai-intervention-actions button")})`,
+          `document.activeElement === document.querySelector(${JSON.stringify(selector + " .approval-actions button")})`,
         ),
         true,
       );
@@ -397,7 +423,6 @@ export async function runApprovalReadabilityVertical({
         `document.querySelector(${JSON.stringify(selector + " .approval-request-details")}).textContent`,
       );
       assert.ok(expanded.includes(task.pendingUi.args));
-      if (expected.partial) assert.ok(expanded.includes(expected.command));
       if (expected.manual)
         assert.ok(expanded.includes(translate(locale, "approval.manual_mode")));
       if (expected.tool !== "Write")
@@ -441,7 +466,7 @@ export async function runApprovalReadabilityVertical({
     view.reachableActions = await wait(
       () =>
         webview.evaluate(`(() => {
-      const buttons=[...document.querySelectorAll(${JSON.stringify(selector + " .ai-intervention-actions button")})];
+      const buttons=[...document.querySelectorAll(${JSON.stringify(selector + " .approval-actions button")})];
       buttons.at(-1).scrollIntoView({block:'center'});
       const points=buttons.map(button => {
         const r=button.getBoundingClientRect(), hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
@@ -460,77 +485,6 @@ export async function runApprovalReadabilityVertical({
       await writeFile(
         path.join(evidenceDir, `${name}-actions.png`),
         Buffer.from(actions.data, "base64"),
-      );
-    }
-    if (expected.tool === "Write" || name === `review-${locale}-1320-light`) {
-      await click(
-        `${selector} button`,
-        translate(locale, "approval.more_allow_options"),
-      );
-      const labels = [
-        ...(task.pendingUi.availableChoices.includes("allow_session")
-          ? [
-              translate(
-                locale,
-                expected.tool === "Write"
-                  ? "approval.allow_session_file"
-                  : "approval.allow_session",
-              ),
-            ]
-          : []),
-        ...(task.pendingUi.availableChoices.includes("deny_session")
-          ? [
-              translate(
-                locale,
-                expected.tool === "Write"
-                  ? "approval.deny_session_file"
-                  : "approval.deny_session",
-              ),
-            ]
-          : []),
-      ];
-      await wait(
-        () =>
-          webview.evaluate(`(() => {
-        const items=[...document.querySelectorAll('.approval-choice-menu [role="menuitem"]')].filter(item=>item.getClientRects().length);
-        const labels=${JSON.stringify(labels)};
-        return items.length===labels.length && items.every(item=>labels.includes(item.textContent.trim()));
-      })()`),
-        "Session menu preserves exact available choice",
-      );
-      const menuText = await webview.evaluate(
-        "document.querySelector('.approval-choice-menu').textContent",
-      );
-      assert.ok(
-        menuText.includes(
-          translate(
-            locale,
-            expected.tool === "Write"
-              ? "approval.scope_file_session"
-              : "approval.scope_session_available",
-            { tool: "Write" },
-          ),
-        ),
-      );
-      assert.ok(
-        menuText.includes(translate(locale, "approval.session_expiry")),
-      );
-      view.menuText = menuText;
-      const menuPng = await webview.send("Page.captureScreenshot", {
-        format: "png",
-        captureBeyondViewport: false,
-      });
-      await writeFile(
-        path.join(evidenceDir, `${name}-menu.png`),
-        Buffer.from(menuPng.data, "base64"),
-      );
-      await key("Escape", "Escape", 27);
-      await wait(
-        () =>
-          webview.evaluate(
-            `document.activeElement?.getAttribute('aria-label') === ${JSON.stringify(translate(locale, "approval.more_allow_options"))}`,
-          ),
-        "file Session menu restores focus",
       );
     }
     observations.push({ name, ...view });
@@ -633,7 +587,6 @@ export async function runApprovalReadabilityVertical({
         "light",
         {
           manual: true,
-          partial: true,
           command: previewCommand,
         },
       );

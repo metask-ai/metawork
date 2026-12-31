@@ -1,7 +1,10 @@
 import { createServer } from "node:http";
 
 // Synthetic requests only. No model service, credentials or proposed tools run.
-const state = { calls: 0, active: 0, cancelled: 0 };
+// `holding`: what the server had sent on the response it now holds, or -1
+// while it holds none.
+const state = { calls: 0, active: 0, cancelled: 0, holding: -1 };
+let holder = null;
 const server = createServer(async (request, response) => {
   if (request.url === "/state") {
     response.end(JSON.stringify(state));
@@ -26,11 +29,24 @@ const server = createServer(async (request, response) => {
     response.once("close", () => {
       state.active--;
       if (mode === "hold" || mode === "partial-hold") state.cancelled++;
+      if (holder === response) {
+        holder = null;
+        state.holding = -1;
+      }
     });
-    if (mode === "hold") return;
+    if (mode === "hold") {
+      holder = response;
+      state.holding = 0;
+      return;
+    }
     if (mode === "partial-hold") {
+      const before = response.socket.bytesWritten;
       response.writeHead(200, { "content-type": "application/json" });
-      response.write('{"type":"message","content":[');
+      response.write('{"type":"message","content":[', () => {
+        if (response.destroyed) return;
+        holder = response;
+        state.holding = response.socket.bytesWritten - before;
+      });
       return;
     }
     if (mode === "reject-503") {

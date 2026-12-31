@@ -1,22 +1,39 @@
 import type { RunManifest, RunView } from "../../contracts/contracts.ts";
 import { runMessage } from "../../stores/run-input.ts";
 
-/** One row of the conversation rail: a projected Run in manifest order. */
+/**
+ * One row of the conversation rail: a projected Run in manifest order. A
+ * retry has no message to name a row by; it reads under the turn it retried.
+ */
 export type RailEntry = {
   runId: string;
-  /** 1-based turn number in the Task, counted over projected Runs only. */
+  /** 1-based turn number in the Task, counted over the rows. */
   turn: number;
   excerpt: string | null;
   submittedAtUnixMs: string | null;
 };
 
 export function railEntries(manifest: readonly RunManifest[]): RailEntry[] {
-  return manifest.map((run, index) => ({
-    runId: run.id,
-    turn: index + 1,
-    excerpt: run.excerpt,
-    submittedAtUnixMs: run.submittedAtUnixMs,
-  }));
+  return manifest
+    .filter((run) => run.excerpt !== "")
+    .map((run, index) => ({
+      runId: run.id,
+      turn: index + 1,
+      excerpt: run.excerpt,
+      submittedAtUnixMs: run.submittedAtUnixMs,
+    }));
+}
+
+/** The index of the first row whose Run is loaded, given the first loaded. */
+export function railLoadedFrom(
+  entries: readonly RailEntry[],
+  firstRunId: string | undefined,
+): number {
+  if (firstRunId === undefined) return 0;
+  const first = entries.findIndex(
+    (entry) => BigInt(entry.runId) >= BigInt(firstRunId),
+  );
+  return first < 0 ? entries.length : first;
 }
 
 /** Entries are display facts only; equal facts never need a new rail. */
@@ -56,9 +73,13 @@ export function railCurrentRun(
 ): string | null {
   if (followingLatest || anchorRunId === null)
     return entries.at(-1)?.runId ?? null;
-  return entries.some((entry) => entry.runId === anchorRunId)
-    ? anchorRunId
-    : (entries.at(-1)?.runId ?? null);
+  // A Run with no row of its own belongs to the row before it.
+  return (
+    entries.filter((entry) => BigInt(entry.runId) <= BigInt(anchorRunId)).at(-1)
+      ?.runId ??
+    entries.at(-1)?.runId ??
+    null
+  );
 }
 
 const pageStep = 10;

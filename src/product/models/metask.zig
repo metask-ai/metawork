@@ -1,4 +1,5 @@
-//! Models-owned Metask provider catalog policy.
+//! Models-owned Metask provider policy: the catalog, and what the model menu
+//! reads of its models.
 const std = @import("std");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
@@ -6,6 +7,8 @@ const models_ports = @import("product_models_ports");
 const transport_api = @import("metask_transport");
 
 pub const models_url = "https://www.metask-ai.com/v1/models";
+pub const model_load_url = "https://www.metask-ai.com/v1/model-load";
+pub const model_ratios_url = "https://www.metask-ai.com/api/models/ratios";
 pub const anthropic_messages_url = contract.metask_anthropic_messages_url;
 
 pub const Limits = struct {
@@ -91,8 +94,27 @@ const ModelEntry = struct {
     protocol: ?contract.Protocol = null,
     image_generation: bool = false,
     video_generation: bool = false,
+    video_lengths: contract.VideoLengths = @splat(@splat(0)),
+    audio_generation: bool = false,
     /// What a dialogue model offers to choose; nothing for any other.
     reasoning: contract.ReasoningEffortChoices = .{},
+    vip_lock: ?contract.VipLock = null,
+
+    fn seesImages(self: *const ModelEntry) bool {
+        return self.protocol != null and contract.ModelFacts.fromMetadata(self.metadata).image_input == true;
+    }
+
+    fn generatesImages(self: *const ModelEntry) bool {
+        return self.image_generation;
+    }
+
+    fn generatesVideos(self: *const ModelEntry) bool {
+        return self.video_generation;
+    }
+
+    fn generatesAudio(self: *const ModelEntry) bool {
+        return self.audio_generation;
+    }
 };
 
 /// One account's catalog as Metask answered it. It holds no token: whoever
@@ -136,7 +158,10 @@ pub const CatalogSession = struct {
     ) Error!void {
         self.http = .{};
         const validated_account_id = try AccountId.init(account_id);
-        var replacement = try fetchModels(
+        var replacement = try fetch(
+            ParsedModels,
+            parseModels,
+            .models,
             self.allocator,
             transport,
             oauth_access_token,
@@ -233,6 +258,7 @@ pub const CatalogSession = struct {
                 .id = entry.id.view(),
                 .display_name = entry.display_name.view(),
                 .metadata = entry.metadata,
+                .vip_lock = entry.vip_lock,
             };
             count += 1;
         }
@@ -269,31 +295,32 @@ pub const CatalogSession = struct {
         return .fromMetadata(self.models.items[index].metadata);
     }
 
-    pub fn firstImageModelId(self: *const CatalogSession) ?[]const u8 {
-        for (self.models.items) |*entry| if (entry.image_generation) return entry.id.view();
-        return null;
-    }
-
-    pub fn hasImageModel(self: *const CatalogSession, id: []const u8) bool {
-        const index = self.findModel(id) orelse return false;
-        return self.models.items[index].image_generation;
-    }
-
     pub fn selectVisionModel(self: *const CatalogSession) ?[]const u8 {
-        var first: ?[]const u8 = null;
-        for (self.models.items) |*entry| {
-            if (entry.protocol == null or contract.ModelFacts.fromMetadata(entry.metadata).image_input != true) continue;
-            const id = entry.id.view();
-            if (std.mem.eql(u8, id, contract.metask_default_vision_model)) return id;
-            if (first == null) first = id;
-        }
-        return first;
+        return self.selectModel(contract.metask_default_vision_model, ModelEntry.seesImages);
+    }
+
+    pub fn selectImageModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
+        return self.selectModel(preferred, ModelEntry.generatesImages);
     }
 
     pub fn selectVideoModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
+        return self.selectModel(preferred, ModelEntry.generatesVideos);
+    }
+
+    pub fn videoLengths(self: *const CatalogSession, model_id: []const u8) contract.VideoLengths {
+        return if (self.findModel(model_id)) |index| self.models.items[index].video_lengths else @splat(@splat(0));
+    }
+
+    pub fn selectAudioModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
+        return self.selectModel(preferred, ModelEntry.generatesAudio);
+    }
+
+    /// The preferred model, else the first one that serves. One the account
+    /// may not use is as good as absent.
+    fn selectModel(self: *const CatalogSession, preferred: []const u8, comptime serves: fn (*const ModelEntry) bool) ?[]const u8 {
         var first: ?[]const u8 = null;
         for (self.models.items) |*entry| {
-            if (!entry.video_generation) continue;
+            if (entry.vip_lock != null or !serves(entry)) continue;
             const id = entry.id.view();
             if (std.mem.eql(u8, id, preferred)) return id;
             if (first == null) first = id;
@@ -407,6 +434,7 @@ const PublicModel = struct {
     image_generation: bool = false,
     dialogue: bool = false,
     reasoning: contract.ReasoningEffortChoices = .{},
+    vip_lock: ?contract.VipLock = null,
 };
 
 /// Secret-free, fixed-capacity Models projection. Network workers mutate the
@@ -441,6 +469,7 @@ pub const PublicCatalog = struct {
             storage.image_generation = source.image_generation;
             storage.dialogue = source.protocol != null;
             storage.reasoning = source.reasoning;
+            storage.vip_lock = source.vip_lock;
             if (source.image_generation) self.image_model_count += 1;
             if (storage.dialogue) self.model_count += 1;
         }
@@ -493,10 +522,12 @@ pub const PublicCatalog = struct {
                 .id = storage.id.view(),
                 .display_name = storage.display_name.view(),
                 .metadata = storage.metadata,
-                .reasoning_effort = if (image_generation or storage.reasoning.len == 0) null else .{
-                    .efforts = storage.reasoning.slice(),
-                    .selected = storage.reasoning.selected(contract.rememberedReasoningEffort(remembered, storage.id.view())),
+                .reasoning_effort = reasoning: {
+                    if (image_generation) break :reasoning null;
+                    const selected = storage.reasoning.selected(contract.rememberedReasoningEffort(remembered, storage.id.view())) orelse break :reasoning null;
+                    break :reasoning .{ .efforts = storage.reasoning.slice(), .selected = selected };
                 },
+                .vip_lock = storage.vip_lock,
             };
             count += 1;
         }
@@ -542,6 +573,7 @@ pub const TestSupport = if (builtin.is_test) struct {
                 .metadata = model.metadata,
                 .protocol = .anthropic_messages,
                 .reasoning = reasoning,
+                .vip_lock = model.vip_lock,
             }) catch return error.OutOfMemory;
         }
     }
@@ -557,14 +589,18 @@ const ParsedModels = struct {
     }
 };
 
-fn fetchModels(
+/// One bearer GET to the gateway, and the strict reading of its answer.
+fn fetch(
+    comptime Answer: type,
+    comptime parse: fn (std.mem.Allocator, []const u8) Error!Answer,
+    kind: transport_api.RequestKind,
     allocator: std.mem.Allocator,
     transport: transport_api.Transport,
     access_token: []const u8,
     principal: []const u8,
     control: ?transport_api.RequestControl,
     http: *contract.CatalogHttp,
-) Error!ParsedModels {
+) Error!Answer {
     const response_buffer = allocator.alloc(
         u8,
         Limits.response_bytes,
@@ -574,15 +610,119 @@ fn fetchModels(
         allocator.free(response_buffer);
     }
     const response = transport.perform(.{
-        .kind = .models,
+        .kind = kind,
         .principal = principal,
         .bearer = access_token,
         .control = if (control) |c| .{ .cancellation = c.cancellation, .deadline = c.deadline, .observation = http } else null,
     }, response_buffer) catch |err| return transportError(err);
     http.received(response.status, response.request_id);
     try requireSuccess(response.status);
-    return parseModels(allocator, response.body);
+    return parse(allocator, response.body);
 }
+
+/// What the gateway answered of one menu fact, once. A model it left out, or
+/// said nothing usable of, is not in it; an answer of another shape is refused
+/// whole.
+pub fn MenuAnswer(comptime fact: contract.MenuFact) type {
+    const Wire = switch (fact) {
+        .load => LoadsWire,
+        .ratio => RatiosWire,
+    };
+    return struct {
+        arena: std.heap.ArenaAllocator,
+        models: []const Model,
+
+        const Self = @This();
+        const Model = fact.Model();
+
+        /// Asks with the token of this request, which is not kept.
+        pub fn load(
+            allocator: std.mem.Allocator,
+            transport: transport_api.Transport,
+            access_token: []const u8,
+            principal: []const u8,
+            control: ?transport_api.RequestControl,
+            http: *contract.CatalogHttp,
+        ) Error!Self {
+            return fetch(Self, parse, Wire.kind, allocator, transport, access_token, principal, control, http);
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+
+        fn parse(allocator: std.mem.Allocator, body: []const u8) Error!Self {
+            var scratch = try JsonScratch.init(allocator, body);
+            defer scratch.deinit();
+            const entries = try (try scratch.parse(Wire, body)).entries();
+            if (entries.len > contract.Limits.model_entries) return error.CatalogTooLarge;
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer arena.deinit();
+            const models = arena.allocator().alloc(Model, entries.len) catch return error.OutOfMemory;
+            var count: usize = 0;
+            for (entries, 0..) |entry, index| {
+                const id = try ModelId.init(@field(entry, Wire.id_field));
+                for (entries[0..index]) |existing| if (std.mem.eql(u8, @field(existing, Wire.id_field), id.view()))
+                    return error.ProtocolInvalid;
+                const owned = arena.allocator().dupe(u8, id.view()) catch return error.OutOfMemory;
+                models[count] = entry.model(owned) orelse continue;
+                count += 1;
+            }
+            return .{ .arena = arena, .models = models[0..count] };
+        }
+    };
+}
+
+const LoadsWire = struct {
+    object: []const u8,
+    data: []const Entry,
+
+    const kind: transport_api.RequestKind = .model_load;
+    const id_field = "model_id";
+
+    fn entries(self: LoadsWire) Error![]const Entry {
+        if (!std.mem.eql(u8, self.object, "list")) return error.ProtocolInvalid;
+        return self.data;
+    }
+
+    const Entry = struct {
+        model_id: []const u8,
+        level: []const u8,
+
+        /// A level this version does not know says nothing.
+        fn model(self: Entry, owned_id: []const u8) ?contract.ModelLoad {
+            return .{ .model_id = owned_id, .level = std.meta.stringToEnum(contract.ModelLoadLevel, self.level) orelse return null };
+        }
+    };
+};
+
+const RatiosWire = struct {
+    models: []const Entry,
+
+    const kind: transport_api.RequestKind = .model_ratios;
+    const id_field = "id";
+
+    fn entries(self: RatiosWire) Error![]const Entry {
+        return self.models;
+    }
+
+    const Entry = struct {
+        id: []const u8,
+        ratio: std.json.Value = .null,
+
+        /// Only a finite positive number is a ratio.
+        fn model(self: Entry, owned_id: []const u8) ?contract.ModelRatio {
+            const text = switch (self.ratio) {
+                .number_string => |text| text,
+                else => return null,
+            };
+            const ratio = std.fmt.parseFloat(f64, text) catch return null;
+            if (!std.math.isFinite(ratio) or ratio <= 0) return null;
+            return .{ .model_id = owned_id, .ratio = ratio };
+        }
+    };
+};
 
 const ModelsResponse = struct {
     object: []const u8,
@@ -598,6 +738,65 @@ const ModelWire = struct {
     max_input_tokens: std.json.Value = .null,
     max_tokens: std.json.Value = .null,
     capabilities: ?ModelCapabilitiesWire = null,
+    generation_limits: GenerationLimitsWire = .{},
+    vip_locked: std.json.Value = .null,
+    min_vip_level: std.json.Value = .null,
+
+    /// `vip_locked` alone locks the model; the level only words it. What this
+    /// version cannot read locks nothing: the gateway decides all the same.
+    fn vipLock(self: ModelWire) ?contract.VipLock {
+        if (self.vip_locked != .bool or !self.vip_locked.bool) return null;
+        const text = switch (self.min_vip_level) {
+            .number_string => |text| text,
+            else => return .{},
+        };
+        for (text) |byte| if (!std.ascii.isDigit(byte)) return .{};
+        const level = std.fmt.parseInt(u8, text, 10) catch return .{};
+        return .{ .min_level = if (level == 0 or level > contract.VipLock.max_level) null else level };
+    }
+};
+
+/// What a model can be asked to make, kept as its own bytes and decoded
+/// apart: nothing in it can fail the list it came in.
+const GenerationLimitsWire = struct {
+    bytes: []const u8 = "null",
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !GenerationLimitsWire {
+        // Moves to where the value begins.
+        _ = try source.peekNextTokenType();
+        const start = source.cursor;
+        try source.skipValue();
+        return .{ .bytes = source.input[start..source.cursor] };
+    }
+
+    /// The fixed lengths when the model has some, else the range. Whatever
+    /// cannot be read or makes no sense says nothing: the gateway decides.
+    fn videoLengths(self: GenerationLimitsWire, allocator: std.mem.Allocator) Error!contract.VideoLengths {
+        const unsaid: contract.VideoLengths = @splat(@splat(0));
+        const parsed = std.json.parseFromSlice(struct {
+            minSeconds: std.json.Value = .null,
+            maxSeconds: std.json.Value = .null,
+            durationSeconds: std.json.Value = .null,
+        }, allocator, self.bytes, .{ .ignore_unknown_fields = true }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else unsaid;
+        defer parsed.deinit();
+        var lengths = unsaid;
+        const fixed: []const std.json.Value = switch (parsed.value.durationSeconds) {
+            .null => &.{},
+            .array => |values| values.items,
+            else => return unsaid,
+        };
+        if (fixed.len > lengths.len) return unsaid;
+        for (fixed, lengths[0..fixed.len]) |value, *length| length.* = @splat(seconds(value) orelse return unsaid);
+        if (fixed.len > 0) return lengths;
+        lengths[0] = .{ seconds(parsed.value.minSeconds) orelse return unsaid, seconds(parsed.value.maxSeconds) orelse return unsaid };
+        return if (lengths[0][0] <= lengths[0][1]) lengths else unsaid;
+    }
+
+    fn seconds(value: std.json.Value) ?u16 {
+        if (value != .integer or value.integer < 1) return null;
+        return std.math.cast(u16, value.integer);
+    }
 };
 
 const CapabilityWire = struct { supported: ?bool = null };
@@ -608,6 +807,7 @@ const ModelEndpointsWire = struct {
     chat_completions: ?CapabilityWire = null,
     images_generations: ?CapabilityWire = null,
     videos: ?CapabilityWire = null,
+    audio_generations: ?CapabilityWire = null,
     embeddings: ?CapabilityWire = null,
 
     fn selectedProtocol(self: ModelEndpointsWire) ?contract.Protocol {
@@ -752,28 +952,9 @@ fn parseModels(
     allocator: std.mem.Allocator,
     body: []const u8,
 ) Error!ParsedModels {
-    if (body.len == 0 or body.len > Limits.response_bytes)
-        return error.CatalogTooLarge;
-    const scratch = allocator.alloc(
-        u8,
-        jsonScratchSize(body.len),
-    ) catch return error.OutOfMemory;
-    defer {
-        std.crypto.secureZero(u8, scratch);
-        allocator.free(scratch);
-    }
-    var fba = std.heap.FixedBufferAllocator.init(scratch);
-    const response = std.json.parseFromSliceLeaky(
-        ModelsResponse,
-        fba.allocator(),
-        body,
-        .{
-            .ignore_unknown_fields = true,
-            .parse_numbers = false,
-            .max_value_len = contract.Limits.model_display_name_bytes,
-            .allocate = .alloc_if_needed,
-        },
-    ) catch |err| return parseError(err);
+    var scratch = try JsonScratch.init(allocator, body);
+    defer scratch.deinit();
+    const response = try scratch.parse(ModelsResponse, body);
     if (!std.mem.eql(u8, response.object, "list") or
         response.has_more)
         return error.ProtocolInvalid;
@@ -800,13 +981,16 @@ fn parseModels(
                 .max_output_tokens = try tokenLimit(model.max_tokens),
                 .capabilities = capabilities.projection(),
             },
+            .vip_lock = model.vipLock(),
         };
         // Endpoint declarations own both model purpose and execution protocol.
         // A dialogue endpoint does not admit a mixed media-generation model.
         const endpoints: ModelEndpointsWire = capabilities.endpoints orelse .{};
         entry.image_generation = supported(endpoints.images_generations);
         entry.video_generation = supported(endpoints.videos);
-        if (!entry.image_generation and !entry.video_generation) {
+        if (entry.video_generation) entry.video_lengths = try model.generation_limits.videoLengths(allocator);
+        entry.audio_generation = supported(endpoints.audio_generations);
+        if (!entry.image_generation and !entry.video_generation and !entry.audio_generation) {
             entry.protocol = endpoints.selectedProtocol() orelse continue;
             if (capabilities.reasoning) |reasoning| entry.reasoning = reasoning.choices();
         }
@@ -814,6 +998,38 @@ fn parseModels(
     }
     return result;
 }
+
+/// The bounded memory one gateway answer is decoded in. What it decodes is
+/// lent until it goes.
+const JsonScratch = struct {
+    allocator: std.mem.Allocator,
+    bytes: []u8,
+
+    fn init(allocator: std.mem.Allocator, body: []const u8) Error!JsonScratch {
+        if (body.len == 0 or body.len > Limits.response_bytes)
+            return error.CatalogTooLarge;
+        return .{
+            .allocator = allocator,
+            .bytes = allocator.alloc(u8, jsonScratchSize(body.len)) catch return error.OutOfMemory,
+        };
+    }
+
+    fn parse(self: *JsonScratch, comptime T: type, body: []const u8) Error!T {
+        var fba = std.heap.FixedBufferAllocator.init(self.bytes);
+        return std.json.parseFromSliceLeaky(T, fba.allocator(), body, .{
+            .ignore_unknown_fields = true,
+            .parse_numbers = false,
+            .max_value_len = contract.Limits.model_display_name_bytes,
+            .allocate = .alloc_if_needed,
+        }) catch |err| return parseError(err);
+    }
+
+    fn deinit(self: *JsonScratch) void {
+        std.crypto.secureZero(u8, self.bytes);
+        self.allocator.free(self.bytes);
+        self.* = undefined;
+    }
+};
 
 fn jsonScratchSize(body_len: usize) usize {
     const minimum = 64 * 1024;
@@ -968,6 +1184,8 @@ test "a Metask dialogue model offers the efforts its reasoning declaration names
         \\{"id":"DeepSeek-V4.1-Flash-1017","object":"model","type":"model","capabilities":{"endpoints":{"chat_completions":{"supported":true}},"effort":{"supported":false},"thinking":{"supported":false},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"high"}}},
         \\{"id":"kimi-k3.1-pro","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"max"}}},
         \\{"id":"glm-5.3","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}},"reasoning":{"supported":true,"disable":{"supported":false},"efforts":["low","high","max"],"default_effort":"max"}}},
+        \\{"id":"no-default","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"disable":{"supported":false},"efforts":["low","high","max"]}}},
+        \\{"id":"off-by-default","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","medium","high"],"default_effort":"none"}}},
         \\{"id":"one-effort","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["none","high"],"default_effort":"high"}}},
         \\{"id":"undeclared","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true}}}},
         \\{"id":"painter","object":"model","type":"model","capabilities":{"endpoints":{"images_generations":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high"]}}}]}
@@ -980,6 +1198,8 @@ test "a Metask dialogue model offers the efforts its reasoning declaration names
         .{ .id = "DeepSeek-V4.1-Flash-1017", .efforts = &.{ .low, .high, .max }, .default = .high },
         .{ .id = "kimi-k3.1-pro", .efforts = &.{ .low, .high, .max }, .default = .max },
         .{ .id = "glm-5.3", .efforts = &.{ .low, .high, .max }, .default = .max },
+        .{ .id = "no-default", .efforts = &.{ .low, .high, .max }, .default = null },
+        .{ .id = "off-by-default", .efforts = &.{ .low, .medium, .high }, .default = null },
         .{ .id = "one-effort", .efforts = &.{}, .default = null },
         .{ .id = "undeclared", .efforts = &.{}, .default = null },
         .{ .id = "painter", .efforts = &.{}, .default = null },
@@ -996,15 +1216,17 @@ test "a Metask dialogue model offers the efforts its reasoning declaration names
         .{ .model_id = "hy4", .effort = .max },
     };
     const views = public.modelViews(&remembered);
-    try std.testing.expectEqual(@as(usize, 6), views.len);
+    try std.testing.expectEqual(@as(usize, 8), views.len);
     for (views) |view| {
         if (std.mem.eql(u8, view.id, "kimi-k3.1-pro")) {
             try std.testing.expectEqualSlices(contract.ReasoningEffort, &.{ .low, .high, .max }, view.reasoning_effort.?.efforts);
-            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), view.reasoning_effort.?.selected);
-        } else if (std.mem.eql(u8, view.id, "hy4")) {
-            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), view.reasoning_effort.?.selected);
+            try std.testing.expectEqual(contract.ReasoningEffort.low, view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "hy4") or std.mem.eql(u8, view.id, "no-default")) {
+            try std.testing.expectEqual(contract.ReasoningEffort.high, view.reasoning_effort.?.selected);
         } else if (std.mem.eql(u8, view.id, "glm-5.3")) {
-            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), view.reasoning_effort.?.selected);
+            try std.testing.expectEqual(contract.ReasoningEffort.max, view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "off-by-default")) {
+            try std.testing.expectEqual(contract.ReasoningEffort.medium, view.reasoning_effort.?.selected);
         } else if (std.mem.eql(u8, view.id, "one-effort") or std.mem.eql(u8, view.id, "undeclared")) {
             try std.testing.expect(view.reasoning_effort == null);
         }
@@ -1185,6 +1407,147 @@ test "catalog request flow uses OAuth access token directly" {
     try std.testing.expectEqual(@as(usize, 1), fake.step);
 }
 
+test "the models' load keeps the levels it knows and leaves every other model out" {
+    var loads = try MenuAnswer(.load).parse(std.testing.allocator,
+        \\{"object":"list","revision":2,"data":[
+        \\{"model_id":"calm","level":"normal","sampled_at":"2026-12-23T01:16:13.000Z"},
+        \\{"model_id":"busy","level":"busy","sampled_at":null},
+        \\{"model_id":"new","level":"melting"},
+        \\{"model_id":"full","level":"congested"},
+        \\{"model_id":"back","level":"recovering","queue":{"depth":3}},
+        \\{"model_id":"gone","level":"unavailable"}]}
+    );
+    defer loads.deinit();
+    const expected = [_]contract.ModelLoad{
+        .{ .model_id = "calm", .level = .normal },
+        .{ .model_id = "busy", .level = .busy },
+        .{ .model_id = "full", .level = .congested },
+        .{ .model_id = "back", .level = .recovering },
+        .{ .model_id = "gone", .level = .unavailable },
+    };
+    try std.testing.expectEqual(expected.len, loads.models.len);
+    for (expected, loads.models) |want, got| {
+        try std.testing.expectEqualStrings(want.model_id, got.model_id);
+        try std.testing.expectEqual(want.level, got.level);
+    }
+    // No model has anything to say: an answer, not a failure.
+    var empty = try MenuAnswer(.load).parse(std.testing.allocator, "{\"object\":\"list\",\"data\":[]}");
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.models.len);
+}
+
+test "a malformed or oversized load answer is refused whole" {
+    for ([_][]const u8{
+        "not json",
+        "[]",
+        "{\"object\":\"list\"}",
+        "{\"object\":\"model\",\"data\":[]}",
+        "{\"object\":\"list\",\"data\":{}}",
+        "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\"}]}",
+        "{\"object\":\"list\",\"data\":[{\"level\":\"busy\"}]}",
+        "{\"object\":\"list\",\"data\":[{\"model_id\":\"\",\"level\":\"busy\"}]}",
+        "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":3}]}",
+        "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":\"busy\"},{\"model_id\":\"a\",\"level\":\"normal\"}]}",
+        "{\"error\":{\"code\":\"token_expired\",\"message\":\"expired\",\"type\":\"auth\"}}",
+    }) |body| try std.testing.expectError(error.ProtocolInvalid, MenuAnswer(.load).parse(std.testing.allocator, body));
+    try std.testing.expectError(error.CatalogFieldTooLarge, MenuAnswer(.load).parse(std.testing.allocator, "{\"object\":\"list\",\"data\":[{\"model_id\":\"" ++ "m" ** (contract.Limits.model_id_bytes + 1) ++ "\",\"level\":\"busy\"}]}"));
+    var body: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer body.deinit();
+    try body.writer.writeAll("{\"object\":\"list\",\"data\":[");
+    for (0..contract.Limits.model_entries + 1) |index|
+        try body.writer.print("{s}{{\"model_id\":\"m{d}\",\"level\":\"busy\"}}", .{ if (index == 0) "" else ",", index });
+    try body.writer.writeAll("]}");
+    try std.testing.expectError(error.CatalogTooLarge, MenuAnswer(.load).parse(std.testing.allocator, body.written()));
+}
+
+test "the models' ratios keep each finite positive number exactly and skip every other one" {
+    var ratios = try MenuAnswer(.ratio).parse(std.testing.allocator,
+        \\{"models":[
+        \\{"id":"kimi-k3.1-pro","name":"kimi-k3.1-pro","ratio":1.19,"peak":null,"offpeak":null,"peak_hours":null},
+        \\{"id":"small","name":"small","ratio":0.1,"peak":0.2,"offpeak":0.1,"peak_hours":[{"from":"09:00"}]},
+        \\{"id":"finer","ratio":0.059},
+        \\{"id":"zero","ratio":0},
+        \\{"id":"negative","ratio":-1.5},
+        \\{"id":"huge","ratio":1e999},
+        \\{"id":"tiny","ratio":1e-999},
+        \\{"id":"text","ratio":"1.19"},
+        \\{"id":"none","ratio":null},
+        \\{"id":"left-out"},
+        \\{"id":"nested","ratio":{"now":2}},
+        \\{"id":"glm-5.3","ratio":0.84}]}
+    );
+    defer ratios.deinit();
+    const expected = [_]contract.ModelRatio{
+        .{ .model_id = "kimi-k3.1-pro", .ratio = 1.19 },
+        .{ .model_id = "small", .ratio = 0.1 },
+        .{ .model_id = "finer", .ratio = 0.059 },
+        .{ .model_id = "glm-5.3", .ratio = 0.84 },
+    };
+    try std.testing.expectEqual(expected.len, ratios.models.len);
+    for (expected, ratios.models) |want, got| {
+        try std.testing.expectEqualStrings(want.model_id, got.model_id);
+        try std.testing.expectEqual(want.ratio, got.ratio);
+    }
+    var empty = try MenuAnswer(.ratio).parse(std.testing.allocator, "{\"models\":[]}");
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.models.len);
+    for ([_][]const u8{
+        "not json",
+        "[]",
+        "{}",
+        "{\"models\":null}",
+        "{\"models\":{}}",
+        "{\"models\":[1.19]}",
+        "{\"models\":[{\"ratio\":1.19}]}",
+        "{\"models\":[{\"id\":\"\",\"ratio\":1.19}]}",
+        "{\"models\":[{\"id\":\"a\",\"ratio\":1},{\"id\":\"a\",\"ratio\":2}]}",
+        "{\"error\":{\"code\":\"ratios_unavailable\"}}",
+    }) |body| try std.testing.expectError(error.ProtocolInvalid, MenuAnswer(.ratio).parse(std.testing.allocator, body));
+}
+
+test "a menu read is one request with the account's own token, and fails by what came back" {
+    const Fake = struct {
+        kind: transport_api.RequestKind,
+        answer: transport_api.TransportError!u16,
+        requests: usize = 0,
+
+        fn perform(context: *anyopaque, request: transport_api.Request, output: []u8) transport_api.TransportError!transport_api.Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.requests += 1;
+            if (request.kind != self.kind or !std.mem.eql(u8, request.bearer.?, "oauth-access") or !std.mem.eql(u8, request.principal.?, "account-1"))
+                return error.ProtocolFailed;
+            const body = if (self.kind == .model_load) "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":\"busy\"}]}" else "{\"models\":[{\"id\":\"a\",\"ratio\":1.19}]}";
+            @memcpy(output[0..body.len], body);
+            return .{ .status = try self.answer, .body = output[0..body.len], .request_id = transport_api.RequestId.init("gw-menu") };
+        }
+    };
+    for ([_]struct { transport_api.TransportError!u16, ?Error }{
+        .{ 200, null },
+        .{ 401, error.Unauthorized },
+        .{ 403, error.Forbidden },
+        .{ 404, error.ProtocolInvalid },
+        .{ 429, error.RateLimited },
+        .{ 503, error.ServiceUnavailable },
+        .{ error.NetworkNotSent, error.ServiceUnavailable },
+        .{ error.DeadlineExceeded, error.DeadlineExceeded },
+        .{ error.ResponseTooLarge, error.CatalogTooLarge },
+    }) |case| inline for (.{ .load, .ratio }, .{ .model_load, .model_ratios }) |fact, kind| {
+        var fake: Fake = .{ .kind = kind, .answer = case[0] };
+        var http: contract.CatalogHttp = .{};
+        var result = MenuAnswer(fact).load(std.testing.allocator, .{ .context = &fake, .perform_fn = Fake.perform }, "oauth-access", "account-1", null, &http);
+        if (case[1]) |expected| try std.testing.expectError(expected, result) else {
+            var answer = try result;
+            defer answer.deinit();
+            try std.testing.expectEqualStrings("a", answer.models[0].model_id);
+        }
+        _ = &result;
+        // Nothing is asked again here, whatever came back.
+        try std.testing.expectEqual(@as(usize, 1), fake.requests);
+        const status: ?u16 = case[0] catch null;
+        try std.testing.expectEqual(status, http.http_status);
+    };
+}
+
 test "one OAuth catalog request owns both purpose projections across reset and image-only replacement" {
     const mixed =
         \\{"object":"list","has_more":false,"data":[
@@ -1192,7 +1555,8 @@ test "one OAuth catalog request owns both purpose projections across reset and i
         \\{"id":"mixed","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true},"images_generations":{"supported":true},"videos":{"supported":true}}}},
         \\{"id":"chat","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true},"responses":{"supported":true}}}},
         \\{"id":"video","object":"model","type":"model","capabilities":{"endpoints":{"videos":{"supported":true}}}},
-        \\{"id":"no-endpoint","object":"model","type":"model","capabilities":{"output":{"image":{"supported":true}}}}
+        \\{"id":"audio","object":"model","type":"model","capabilities":{"endpoints":{"audio_generations":{"supported":true}},"output":{"audio":{"supported":true}}}},
+        \\{"id":"no-endpoint","object":"model","type":"model","capabilities":{"output":{"image":{"supported":true},"audio":{"supported":true}}}}
         \\]}
     ;
     const image_only =
@@ -1216,15 +1580,20 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     defer session.deinit();
     try session.loadModels(transport, "catalog-only-secret", "principal", null);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    try std.testing.expectEqual(@as(usize, 4), session.models.items.len);
+    try std.testing.expectEqual(@as(usize, 5), session.models.items.len);
+    // The endpoint alone makes an audio model; what a model puts out does not.
+    for ([_][]const u8{ "audio", "missing", "no-endpoint", "chat" }) |preferred|
+        try std.testing.expectEqualStrings("audio", session.selectAudioModel(preferred).?);
+    try std.testing.expect(!session.hasModel("audio"));
+    try std.testing.expectError(error.ModelNotFound, session.prepareSourceCandidate("audio", 1, "catalog-only-secret"));
     try std.testing.expectEqualStrings("video", session.selectVideoModel("video").?);
     try std.testing.expectEqualStrings("mixed", session.selectVideoModel("missing").?);
     try std.testing.expectEqualStrings("chat", session.firstModelId().?);
     try std.testing.expectEqual(contract.Protocol.anthropic_messages, session.modelProtocol("chat").?);
     try std.testing.expect(!session.hasModel("image"));
     try std.testing.expectError(error.ModelNotFound, session.prepareSourceCandidate("image", 1, "catalog-only-secret"));
-    try std.testing.expect(session.hasImageModel("image"));
-    try std.testing.expect(!session.hasImageModel("chat"));
+    try std.testing.expectEqualStrings("image", session.selectImageModel("image").?);
+    try std.testing.expect(!std.mem.eql(u8, "chat", session.selectImageModel("chat").?));
     var image_storage: [contract.Limits.model_entries]contract.ModelView = undefined;
     try std.testing.expectEqual(@as(usize, 2), session.writeImageModelViews(&image_storage).len);
     try std.testing.expectEqual(@as(?u64, 42), image_storage[0].metadata.max_output_tokens);
@@ -1244,6 +1613,7 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     try std.testing.expect(!public.hasImageModel("no-endpoint"));
     try std.testing.expect(!public.hasImageModel("video"));
     try std.testing.expect(!public.hasModel("video"));
+    try std.testing.expect(!public.hasModel("audio") and !public.hasImageModel("audio"));
     fake.body = image_only;
     try session.loadModels(transport, "catalog-only-secret", "principal", null);
     public.replaceFromSession(&session);
@@ -1297,7 +1667,7 @@ test "empty catalog is a valid authoritative result" {
 }
 
 test "one catalog classifies image generation independently and preserves dialogue exclusions" {
-    const cases = [_]struct { endpoints: []const u8, count: usize, images: usize = 0, video: bool = false }{
+    const cases = [_]struct { endpoints: []const u8, count: usize, images: usize = 0, video: bool = false, audio: bool = false }{
         .{ .endpoints = "{\"messages\":{\"supported\":true}}", .count = 1 },
         .{ .endpoints = "{\"messages\":{\"supported\":true},\"images_generations\":null,\"videos\":{}}", .count = 1 },
         .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"images_generations\":{\"supported\":null}}", .count = 1 },
@@ -1309,6 +1679,10 @@ test "one catalog classifies image generation independently and preserves dialog
         .{ .endpoints = "{\"images_generations\":{\"supported\":false}}", .count = 0 },
         .{ .endpoints = "{\"images_generations\":{\"status\":\"supported\"}}", .count = 0 },
         .{ .endpoints = "{\"videos\":{\"supported\":true}}", .count = 0, .video = true },
+        .{ .endpoints = "{\"audio_generations\":{\"supported\":true}}", .count = 0, .audio = true },
+        .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"audio_generations\":{\"supported\":true}}", .count = 0, .audio = true },
+        .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"audio_generations\":{\"supported\":false}}", .count = 1 },
+        .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"audio_generations\":null}", .count = 1 },
         .{ .endpoints = "{\"embeddings\":{\"supported\":true}}", .count = 0 },
     };
     for (cases) |case| {
@@ -1316,13 +1690,14 @@ test "one catalog classifies image generation independently and preserves dialog
         defer std.testing.allocator.free(body);
         var parsed = try parseModels(std.testing.allocator, body);
         defer parsed.deinit();
-        try std.testing.expectEqual(case.count + case.images + @intFromBool(case.video), parsed.entries.items.len);
+        try std.testing.expectEqual(case.count + case.images + @intFromBool(case.video) + @intFromBool(case.audio), parsed.entries.items.len);
         var image_count: usize = 0;
         for (parsed.entries.items) |entry| {
             if (entry.image_generation) {
                 try std.testing.expect(entry.protocol == null);
                 image_count += 1;
-            } else try std.testing.expect(entry.protocol != null or entry.video_generation);
+            } else try std.testing.expect((entry.protocol == null) == (entry.video_generation or entry.audio_generation));
+            try std.testing.expectEqual(case.audio, entry.audio_generation);
         }
         try std.testing.expectEqual(case.images, image_count);
     }
@@ -1332,6 +1707,7 @@ test "excluded media models cannot hide invalid catalog metadata or duplicate id
     const cases = [_][]const u8{
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":\"true\"}}}}]}",
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"videos\":true}}}]}",
+        "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"audio_generations\":true}}}]}",
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"max_tokens\":-1,\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}}]}",
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}},{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\"}]}",
     };
@@ -1348,7 +1724,7 @@ test "image endpoints exclude dialogue resolution and enter only the public imag
     session.models = parsed.entries;
     parsed.entries = .empty;
     try std.testing.expect(!session.hasModel("media"));
-    try std.testing.expect(session.hasImageModel("media"));
+    try std.testing.expectEqualStrings("media", session.selectImageModel("missing").?);
     try std.testing.expect(session.modelProtocol("media") == null);
     try std.testing.expectError(error.ModelNotFound, session.prepareSourceCandidate("media", 1, "oauth-access"));
     try std.testing.expectEqualStrings("chat", session.firstModelId().?);
@@ -1609,6 +1985,12 @@ test "catalog content is the same models with the same declarations, in any orde
         \\{"id":"b","object":"model","type":"model","display_name":"B","capabilities":{"endpoints":{"images_generations":{"supported":true}}}}
         \\]}
         ,
+        // A model the account may not use any more.
+        \\{"object":"list","has_more":false,"data":[
+        \\{"id":"a","object":"model","type":"model","display_name":"A","max_tokens":10,"min_vip_level":3,"vip_locked":true,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}},
+        \\{"id":"b","object":"model","type":"model","display_name":"B","capabilities":{"endpoints":{"images_generations":{"supported":true}}}}
+        \\]}
+        ,
         // A model gone.
         \\{"object":"list","has_more":false,"data":[
         \\{"id":"a","object":"model","type":"model","display_name":"A","max_tokens":10,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}}
@@ -1634,5 +2016,132 @@ test "catalog content is the same models with the same declarations, in any orde
         try TestSupport.loadCatalogResponse(&other, "principal", "token", body);
         try std.testing.expect(!current.sameContent(&other));
         try std.testing.expect(!other.sameContent(&current));
+    }
+}
+
+test "a video model's lengths are read apart: whatever they are, the rest of the list stands" {
+    const Case = struct { limits: []const u8, lengths: []const [2]u16 };
+    for ([_]Case{
+        .{ .limits = "", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4,\"maxSeconds\":15}", .lengths = &.{.{ 4, 15 }} },
+        .{ .limits = " { \"maxSeconds\" : 8 , \"minSeconds\" : 8 , \"resolutions\" : [\"720p\"] } ", .lengths = &.{.{ 8, 8 }} },
+        // Fixed lengths go before the range.
+        .{ .limits = "{\"minSeconds\":5,\"maxSeconds\":10,\"durationSeconds\":[5,10]}", .lengths = &.{ .{ 5, 5 }, .{ 10, 10 } } },
+        .{ .limits = "{\"minSeconds\":5,\"maxSeconds\":10,\"durationSeconds\":[]}", .lengths = &.{.{ 5, 10 }} },
+        // Nothing that can be used.
+        .{ .limits = "null", .lengths = &.{} },
+        .{ .limits = "{}", .lengths = &.{} },
+        .{ .limits = "[4,15]", .lengths = &.{} },
+        .{ .limits = "\"4-15\"", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":\"4\",\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4.5,\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":15,\"maxSeconds\":4}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":0,\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":-4,\"maxSeconds\":99999999999999999999}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4,\"minSeconds\":4,\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4,\"maxSeconds\":15,\"durationSeconds\":5}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[5,\"10\"]}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[5,0]}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[" ++ "5," ** 32 ++ "5]}", .lengths = &.{} },
+        // Longer than any value the list itself takes.
+        .{ .limits = "\"" ++ "9" ** 4096 ++ "\"", .lengths = &.{} },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.limits});
+        const field = if (case.limits.len == 0) "" else ",\"generation_limits\":";
+        const body = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"object":"list","has_more":false,"data":[
+            \\{{"id":"chat","object":"model","type":"model","capabilities":{{"endpoints":{{"messages":{{"supported":true}}}}}}{0s}{1s}}},
+            \\{{"id":"clip","object":"model","type":"model"{0s}{1s},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
+            \\{{"id":"plain","object":"model","type":"model","capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}}
+            \\]}}
+        , .{ field, case.limits });
+        defer std.testing.allocator.free(body);
+        var session = CatalogSession.init(std.testing.allocator);
+        defer session.deinit();
+        try TestSupport.loadCatalogResponse(&session, "principal", "token", body);
+        try std.testing.expectEqual(@as(usize, 3), session.models.items.len);
+        try std.testing.expectEqualStrings("clip", session.selectVideoModel("clip").?);
+        try std.testing.expect(session.hasModel("chat"));
+        var lengths: contract.VideoLengths = @splat(@splat(0));
+        // They are a video model's alone.
+        try std.testing.expectEqual(lengths, session.videoLengths("chat"));
+        try std.testing.expectEqual(lengths, session.videoLengths("plain"));
+        @memcpy(lengths[0..case.lengths.len], case.lengths);
+        try std.testing.expectEqual(lengths, session.videoLengths("clip"));
+    }
+}
+
+test "a model is locked by vip_locked alone, and its level only words it" {
+    const Case = struct { fields: []const u8, lock: ?contract.VipLock };
+    for ([_]Case{
+        // An answer from before the VIP levels, and one that locks nothing.
+        .{ .fields = "", .lock = null },
+        .{ .fields = ",\"min_vip_level\":null,\"vip_locked\":false", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":false", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3", .lock = null },
+        .{ .fields = ",\"min_vip_level\":1,\"vip_locked\":true", .lock = .{ .min_level = 1 } },
+        .{ .fields = ",\"min_vip_level\":5,\"vip_locked\":true", .lock = .{ .min_level = 5 } },
+        // Locked, with no level to name.
+        .{ .fields = ",\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":null,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":0,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":-3,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":2.5,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":\"3\",\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":1000,\"vip_locked\":true", .lock = .{} },
+        // Not a statement this version reads: the catalog stands without it.
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":null", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":1", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":\"true\"", .lock = null },
+        .{ .fields = ",\"min_vip_level\":{\"level\":3},\"vip_locked\":{\"locked\":true}", .lock = null },
+    }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"object\":\"list\",\"has_more\":false,\"data\":[{{\"id\":\"m\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{{\"endpoints\":{{\"messages\":{{\"supported\":true}}}}}}{s}}}]}}", .{case.fields});
+        defer std.testing.allocator.free(body);
+        var session = CatalogSession.init(std.testing.allocator);
+        defer session.deinit();
+        try TestSupport.loadCatalogResponse(&session, "principal", "token", body);
+        var public: PublicCatalog = .{};
+        public.replaceFromSession(&session);
+        var storage: [1]contract.ModelView = undefined;
+        // A locked model stays in the list, in its place, and still resolves.
+        try std.testing.expectEqual(case.lock, public.modelViews(&.{})[0].vip_lock);
+        try std.testing.expectEqual(case.lock, session.writeModelViews(&storage)[0].vip_lock);
+        try std.testing.expect(session.hasModel("m") and public.hasModel("m"));
+        var candidate = try session.prepareSourceCandidate("m", 1, "oauth-access");
+        candidate.deinit();
+    }
+}
+
+test "what picks a model by itself passes over the locked ones" {
+    const body_format =
+        \\{{"object":"list","has_more":false,"data":[
+        \\{{"id":"see-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"input":{{"image":{{"supported":true}}}}}}}},
+        \\{{"id":"{s}","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"input":{{"image":{{"supported":true}}}}}}}},
+        \\{{"id":"draw-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"images_generations":{{"supported":true}}}}}}}},
+        \\{{"id":"draw","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"images_generations":{{"supported":true}}}}}}}},
+        \\{{"id":"film-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
+        \\{{"id":"film","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
+        \\{{"id":"speak-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"audio_generations":{{"supported":true}}}}}}}},
+        \\{{"id":"speak","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"audio_generations":{{"supported":true}}}}}}}}
+        \\]}}
+    ;
+    const vision = contract.metask_default_vision_model;
+    const Case = struct { first: bool, preferred: bool, vision: ?[]const u8, image: ?[]const u8, video: ?[]const u8, audio: ?[]const u8 };
+    for ([_]Case{
+        .{ .first = false, .preferred = false, .vision = vision, .image = "draw", .video = "film", .audio = "speak" },
+        .{ .first = true, .preferred = false, .vision = vision, .image = "draw", .video = "film", .audio = "speak" },
+        .{ .first = false, .preferred = true, .vision = "see-first", .image = "draw-first", .video = "film-first", .audio = "speak-first" },
+        .{ .first = true, .preferred = true, .vision = null, .image = null, .video = null, .audio = null },
+    }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, body_format, .{ case.first, vision, case.preferred, case.first, case.preferred, case.first, case.preferred, case.first, case.preferred });
+        defer std.testing.allocator.free(body);
+        var session = CatalogSession.init(std.testing.allocator);
+        defer session.deinit();
+        try TestSupport.loadCatalogResponse(&session, "principal", "token", body);
+        try std.testing.expectEqualDeep(case.vision, session.selectVisionModel());
+        try std.testing.expectEqualDeep(case.image, session.selectImageModel("draw"));
+        try std.testing.expectEqualDeep(case.video, session.selectVideoModel("film"));
+        try std.testing.expectEqualDeep(case.audio, session.selectAudioModel("speak"));
     }
 }

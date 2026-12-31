@@ -14,7 +14,7 @@ export const Tabs = {
   Tab: ({ className, ...props }: ComponentProps<typeof BaseTabs.Tab>) => (
     <BaseTabs.Tab
       className={cn(
-        "relative -mb-px px-3 py-2 text-sm text-(--ui-content-muted) outline-none data-active:border-b-2 data-active:border-(--ui-action-primary) data-active:text-(--ui-content-primary) hover:text-(--ui-content-primary)",
+        "relative -mb-px px-3 py-2 text-[length:var(--text-control)] text-(--ui-content-muted) outline-none data-active:border-b-2 data-active:border-(--ui-action-primary) data-active:text-(--ui-content-primary) hover:text-(--ui-content-primary)",
         focusRing,
         className,
       )}

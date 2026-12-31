@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import type {
-  FileReferenceView,
   TaskView,
   RunManifest,
   WorkspaceView,
@@ -8,7 +7,6 @@ import type {
 import {
   activeTaskPanelTab,
   closeTaskPanelTab,
-  createTaskPanelPreviewTab,
   createTaskPanelWorkspaceTab,
   createTaskPanelReviewTab,
   emptyTaskPanelSession,
@@ -28,17 +26,19 @@ export function useTaskPanelTarget(
   workspace: WorkspaceView | null = null,
 ) {
   const [stored, setSession] = useState(emptyTaskPanelSession);
-  function authorized(current: typeof stored) {
-    const tabs = current.tabs.filter(
-      (tab) =>
-        tab.kind !== "workspace" ||
-        (task?.lifecycle === "open" &&
-          task.deletionStatus === "idle" &&
-          workspace?.authorization === "available" &&
-          !workspace.redacted &&
-          tab.workspaceId === workspace.id &&
-          tab.workspaceEpoch === workspace.epoch),
+  function authorizedTab(tab: TaskPanelTab) {
+    if (tab.kind !== "workspace") return true;
+    return (
+      task?.deletionStatus === "idle" &&
+      workspace?.authorization === "available" &&
+      !workspace.redacted &&
+      workspace.id === task.workspaceId &&
+      tab.workspaceId === workspace.id &&
+      tab.workspaceEpoch === workspace.epoch
     );
+  }
+  function authorized(current: typeof stored) {
+    const tabs = current.tabs.filter(authorizedTab);
     return tabs.length === current.tabs.length ? current : { ...current, tabs };
   }
   const session = reconcileTaskPanelSession(
@@ -60,35 +60,17 @@ export function useTaskPanelTarget(
   }, [task, typedFileChanges, manifest, workspace]);
 
   function openTab(next: TaskPanelTab | null) {
-    if (!next) return;
-    if (
-      next.kind === "workspace" &&
-      (task?.lifecycle !== "open" ||
-        task.deletionStatus !== "idle" ||
-        workspace?.authorization !== "available" ||
-        workspace.redacted ||
-        next.workspaceId !== workspace.id ||
-        next.workspaceEpoch !== workspace.epoch)
-    )
-      return;
+    if (!next || !authorizedTab(next)) return null;
     setSession((current) =>
       openTaskPanelTab(current, next, task, typedFileChanges, manifest),
     );
+    return next;
   }
 
   return {
     session,
     activeTab,
-    waitingForRun: Boolean(
-      activeTab &&
-      activeTab.kind !== "workspace" &&
-      activeTab.kind !== "outputs" &&
-      !task?.runs.some((run) => run.id === activeTab.runId),
-    ),
     target: activeTab ?? emptyTaskPanelTarget,
-    openPreview(taskId: string, runId: string, reference: FileReferenceView) {
-      openTab(createTaskPanelPreviewTab(taskId, runId, reference));
-    },
     openWorkspace(
       taskId: string,
       workspaceId: string,
@@ -99,7 +81,7 @@ export function useTaskPanelTarget(
         createTaskPanelWorkspaceTab(taskId, workspaceId, workspaceEpoch, path),
       );
     },
-    openReview(taskId: string, runId: string) {
+    openReview(taskId: string, runId: string | null) {
       openTab(createTaskPanelReviewTab(taskId, runId));
     },
     selectTab(tabId: string) {
@@ -111,9 +93,9 @@ export function useTaskPanelTarget(
     selectTarget(next: TaskPanelTarget) {
       if (next.kind === "empty") {
         setSession(emptyTaskPanelSession);
-        return;
+        return null;
       }
-      openTab(targetToTaskPanelTab(next, task));
+      return openTab(targetToTaskPanelTab(next, task));
     },
     clearTarget() {
       setSession(emptyTaskPanelSession);

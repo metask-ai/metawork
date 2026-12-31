@@ -1,5 +1,5 @@
 //! A Run's terminal facts, and the one set of rules that says which are legal
-//! (S2 of docs/plans/product-owner-architecture.md). Task's acceptance of a
+//! (docs/product-architecture.md §1.1). Task's acceptance of a
 //! terminal brings what is out of bounds within them, because a terminal
 //! commits no-fail and write-once (docs/product-architecture.md §4.2): it
 //! never refuses. History validation refuses what breaks them, through these

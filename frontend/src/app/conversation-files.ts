@@ -7,10 +7,13 @@ import type {
 } from "../contracts/contracts.ts";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import { referencePlugin } from "../components/ai/markdown-file-links.ts";
-import { runFileReferenceLinks } from "../stores/run-file-references.ts";
+import { markdownSyntax } from "../components/ai/markdown-syntax.ts";
+import {
+  replyFilePath,
+  replyOutput,
+  runFileReferenceLinks,
+} from "../stores/run-file-references.ts";
 import { resolveWorkspaceFileLink } from "../stores/workspace-file-links.ts";
 import { deriveAssistantOutputParts } from "../features/tasks/assistant-output.ts";
 import { fileTargetShown } from "../features/tasks/reply-files.ts";
@@ -48,10 +51,7 @@ export function conversationFileReferable(
   );
 }
 
-const replyParser = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkMath, { singleDollarTextMath: false });
+const replyParser = unified().use(remarkParse).use(markdownSyntax);
 
 type Mention = readonly ["reference" | "workspace", string];
 
@@ -93,6 +93,39 @@ export function replyMentions(
   return mentions;
 }
 
+/// The files the Task keeps of one sent message, as each can be put into a
+/// draft again. What a message only referred to is in the Workspace, not kept.
+export function messageFiles(
+  taskId: string,
+  message: MessageIdentity,
+  input: RunInputView,
+  time: string | null = null,
+): ConversationFile[] {
+  if (input.kind !== "multimodal") return [];
+  return input.attachments.flatMap((file, index) => {
+    if (file.redacted || file.referenced) return [];
+    const attachment = {
+      kind: "messageAttachment" as const,
+      taskId,
+      message,
+      index,
+    };
+    return [
+      {
+        key: JSON.stringify(attachment),
+        name: file.displayName,
+        time,
+        imageFormat:
+          file.kind === "image" && file.media ? file.format : undefined,
+        available: Boolean(
+          file.canReference || (file.kind === "image" && file.media),
+        ),
+        source: { kind: "message_file" as const, attachment },
+      },
+    ];
+  });
+}
+
 /// The files a Task's conversation offers for reference: what was uploaded,
 /// delivered or linked in a reply. It reads Task replies for the Composer's
 /// picker, so it is composed here rather than in either feature.
@@ -109,27 +142,7 @@ export function conversationFiles(
     message: MessageIdentity,
     time: string | null,
   ) {
-    if (input.kind !== "multimodal") return;
-    input.attachments.forEach((file, index) => {
-      if (file.redacted || file.referenced) return;
-      const attachment = {
-        kind: "messageAttachment" as const,
-        taskId: task.id,
-        message,
-        index,
-      };
-      add({
-        key: JSON.stringify(attachment),
-        name: file.displayName,
-        time,
-        imageFormat:
-          file.kind === "image" && file.media ? file.format : undefined,
-        available: Boolean(
-          file.canReference || (file.kind === "image" && file.media),
-        ),
-        source: { kind: "message_file", attachment },
-      });
-    });
+    messageFiles(task.id, message, input, time).forEach(add);
   }
   for (const entry of [...task.inputSubmissions].reverse()) {
     if (entry.state === "waiting")
@@ -154,20 +167,6 @@ export function conversationFiles(
             run.submittedAtUnixMs,
           ),
         );
-    for (const file of run.fileReferences?.media ?? [])
-      if (file.displayPath)
-        add(
-          workspaceConversationFile(
-            {
-              kind: "reference",
-              taskId: task.id,
-              runId: run.id,
-              fileReferenceId: file.id,
-            },
-            file.displayPath,
-            run.submittedAtUnixMs,
-          ),
-        );
     const aliases = runFileReferenceLinks(run);
     for (const [kind, value] of replyMentions(
       task.id,
@@ -180,7 +179,12 @@ export function conversationFiles(
           ? resolveWorkspaceFileLink(value, workspace?.canonicalRoot ?? null)
           : null;
       if (path?.kind === "unavailable") continue;
-      const ref = aliases.get(path?.path ?? value);
+      const link = aliases.get(path?.path ?? value);
+      const named = path?.path ?? (link && replyFilePath(run, value, link));
+      // An output is listed above, where it is now.
+      if (named === undefined || replyOutput(run, named) !== undefined)
+        continue;
+      const ref = link?.path === named ? link : undefined;
       if (ref) {
         add(
           workspaceConversationFile(
@@ -190,7 +194,7 @@ export function conversationFiles(
               runId: run.id,
               fileReferenceId: ref.id,
             },
-            ref.displayPath,
+            ref.path,
             run.submittedAtUnixMs,
           ),
         );

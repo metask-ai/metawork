@@ -2,6 +2,7 @@ import { MetaWorkError } from "../contracts/metawork-error.ts";
 import type {
   FilePreviewImage,
   PreviewMediaType,
+  PreviewSourceSize,
 } from "../contracts/contracts.ts";
 import { Slots, PreviewCapacityError } from "./preview-slots.ts";
 
@@ -43,6 +44,9 @@ export class PreviewImagePool {
       sizeBytes: number;
       width: number;
       height: number;
+      /// The original's size when this is the Host's fit of it.
+      original?: PreviewSourceSize | null;
+      version?: string;
       securityEpoch: string;
     },
     priority = false,
@@ -60,12 +64,15 @@ export class PreviewImagePool {
     this.bytes += descriptor.sizeBytes;
     this.pixels += pixels;
     let source = "",
+      bytes: Blob | null = null,
       valid = true;
     const listeners = new Set<() => void>();
     const release = () => {
       if (!valid) return;
       valid = false;
+      if (bytes) URL.revokeObjectURL(source);
       source = "";
+      bytes = null;
       this.bytes -= descriptor.sizeBytes;
       this.pixels -= pixels;
       this.resources.delete(release);
@@ -77,10 +84,15 @@ export class PreviewImagePool {
       mediaType: descriptor.mediaType,
       width: descriptor.width,
       height: descriptor.height,
+      original: descriptor.original ?? null,
       securityEpoch: descriptor.securityEpoch,
       get src() {
         return source;
       },
+      get bytes() {
+        return bytes;
+      },
+      ...(descriptor.version ? { version: descriptor.version } : {}),
       valid: () => valid,
       current: () => this.epoch === descriptor.securityEpoch,
       subscribe: (listener) => {
@@ -102,8 +114,10 @@ export class PreviewImagePool {
     return {
       image,
       release,
-      setSource: (value: string) => {
-        if (valid) source = value;
+      setSource: (value: string | Blob) => {
+        if (!valid) return;
+        bytes = typeof value === "string" ? null : value;
+        source = typeof value === "string" ? value : URL.createObjectURL(value);
       },
     };
   }

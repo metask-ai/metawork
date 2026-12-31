@@ -44,6 +44,8 @@ pub const ImageGenerationTestOptions = struct {
 pub const ImageGenerationRunInput = struct {
     binding: image_generation.BindingInput,
     transport: image_http.Transport,
+    /// Reads the pictures a call names; without it no call can send any.
+    images: ?@import("../view_image.zig").Reader = null,
 };
 /// Extra same-turn re-issues this Host grants a Run whose accepted stream
 /// failed without an answer after it showed output: a stall, a stream that
@@ -74,7 +76,10 @@ pub const PermissionModeUpdate = struct {
 ///
 /// Measured against the real Core: a compaction leaves `message_count`
 /// unchanged and only raises `compact_boundary`, so a position recorded once
-/// stays valid for as long as its message is above the boundary.
+/// stays valid in this Session for as long as its message is above the
+/// boundary. It does not outlive the Session: one restored from a checkpoint
+/// holds what the last compaction kept, behind at most one summary message,
+/// and counts from 1 again with nothing compacted.
 pub const ConversationBounds = struct {
     message_count: u64,
     /// Positions at or below this have been summarized away. The invariant
@@ -102,11 +107,25 @@ pub const RewindRefusal = enum {
     not_user_message,
 };
 
+/// What a rewind left on the disk. Core answers OK whether or not the shorter
+/// Conversation was saved.
+pub const RewindSaved = enum {
+    /// The saved Conversation is the shorter one: what was dropped is gone.
+    written,
+    /// The save failed, or Core did not say. The disk has the whole
+    /// Conversation from before, never a part of either. Core saves the shorter
+    /// one again when the next Run ends, before it lets go of the Session and
+    /// as the Session closes; until then whoever opens it finds the whole one.
+    unwritten,
+    /// Core keeps no Conversation of this Session on the disk.
+    unkept,
+};
+
 pub const RewindOutcome = union(enum) {
     /// Core dropped the named user message and everything after it. Only the
     /// Conversation changed: files and other effects of the dropped turns
     /// stay, which is the one thing a caller's confirmation step has to say.
-    rewound,
+    rewound: RewindSaved,
     /// The Conversation already ends before the named position, so there was
     /// nothing to drop and Core was not called. A Run whose input never
     /// reached Core leaves its recorded position exactly here.
@@ -126,6 +145,8 @@ pub const RewindOutcome = union(enum) {
 /// checks the result.
 pub const max_instruction_text_bytes: usize = 32 * 1024;
 pub const max_instruction_path_bytes: usize = 4096;
+/// The longest memory section a caller may supply (`Instructions.memory`).
+pub const max_memory_section_bytes: usize = 24 * 1024;
 
 /// A file of the user's own instructions, as the caller read it. The Agent
 /// decides how it becomes a prompt section; the caller never names one.
@@ -151,6 +172,10 @@ pub const Instructions = struct {
     /// scheduled occurrence's Run. The profile then says so (Host text, not
     /// a document), so the model reports what it could not do.
     unattended: bool = false,
+    /// The `host:memory` section the next Run carries, as the caller
+    /// rendered it: non-empty UTF-8 with no NUL, at most
+    /// `max_memory_section_bytes`. Null carries none.
+    memory: ?[]const u8 = null,
 };
 
 /// Which supplied documents Core accepted. Core refuses a profile as a whole;
@@ -158,6 +183,7 @@ pub const Instructions = struct {
 pub const InstructionsApplied = struct {
     global: bool = false,
     project: bool = false,
+    memory: bool = false,
 };
 
 /// Whether `path` can be a document's source line: non-empty UTF-8 with no
@@ -172,6 +198,11 @@ pub fn validInstructionPath(path: []const u8) bool {
 }
 
 pub fn validateInstructions(value: Instructions) error{InvalidInstructions}!void {
+    if (value.memory) |text| {
+        if (text.len == 0 or text.len > max_memory_section_bytes or
+            !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null)
+            return error.InvalidInstructions;
+    }
     for ([_]?InstructionDocument{ value.global, value.project }) |entry| {
         const document = entry orelse continue;
         if (!validInstructionPath(document.path)) return error.InvalidInstructions;
@@ -250,7 +281,73 @@ pub const RunInput = union(enum) {
         catalog_revision: []const u8,
         argument_values: []const []const u8,
     },
+    /// A Run that continues a turn the Conversation lost (#701): the
+    /// message the user sees, plus Product's account of that turn, sent as
+    /// the Run's one Host context block. Product writes the note; nothing
+    /// a Renderer sends can name a block (`recovery_note`).
+    recovery: RecoveryInput,
+    /// Asks the model again from the Conversation as it stands: Core's
+    /// `RUN_INPUT_CONTINUE_HISTORY` (#701). It adds no message, so it carries
+    /// nothing and takes no context block.
+    continue_history,
+    /// Works on toward this objective: Core's `RUN_INPUT_GOAL_CONTINUATION`,
+    /// whose message Core writes from the goal it is given right before.
+    goal: []const u8,
 };
+
+pub const RecoveryInput = struct {
+    text: []const u8,
+    note: []const u8,
+};
+
+/// The label of the one block a recovery Run carries.
+pub const recovery_note_label = "MetaWork recovery";
+/// Core's bound for one block's text (AGENTCORE_BINARY_ABI.md,
+/// `RunOptionsV1.context_blocks`).
+pub const max_recovery_note_bytes = 64 * 1024;
+
+pub const RecoveryNoteError = error{InvalidRecoveryNote};
+
+/// What Core accepts as a block's text: non-empty UTF-8 of at most 64 KiB
+/// without a `<system-reminder` tag, opening or closing, in any case.
+pub fn validateRecoveryNote(note: []const u8) RecoveryNoteError!void {
+    if (note.len == 0 or note.len > max_recovery_note_bytes) return error.InvalidRecoveryNote;
+    if (!std.unicode.utf8ValidateSlice(note)) return error.InvalidRecoveryNote;
+    if (containsReservedTag(note)) return error.InvalidRecoveryNote;
+}
+
+/// Whether text holds `<system-reminder` or `</system-reminder`, in any case:
+/// the tag Core wraps context blocks in and refuses inside one.
+pub fn containsReservedTag(text: []const u8) bool {
+    var index: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, index, '<')) |open| : (index = open + 1) {
+        if (reservedTagLen(text[open..]) != 0) return true;
+    }
+    return false;
+}
+
+/// The length of the reserved tag `text` begins with, 0 when it does not.
+pub fn reservedTagLen(text: []const u8) usize {
+    const tag = "system-reminder";
+    if (text.len == 0 or text[0] != '<') return 0;
+    const start: usize = if (text.len > 1 and text[1] == '/') 2 else 1;
+    if (text.len - start < tag.len or !std.ascii.eqlIgnoreCase(text[start..][0..tag.len], tag)) return 0;
+    return start + tag.len;
+}
+
+test "a recovery note is refused when Core would refuse its block" {
+    try validateRecoveryNote("The previous turn ended.");
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote(""));
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote("bad \xff"));
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote("x <System-Reminder> y"));
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote("x </SYSTEM-REMINDER"));
+    try validateRecoveryNote("a < system-reminder is not the tag");
+    const long = try std.testing.allocator.alloc(u8, max_recovery_note_bytes + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'a');
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote(long));
+    try validateRecoveryNote(long[0..max_recovery_note_bytes]);
+}
 
 pub const OperationIdFloor = struct {
     last_run_id: u64 = 0,
@@ -305,6 +402,75 @@ pub const SessionOpenOptions = struct {
     /// Product history may contain operations intentionally excluded from the
     /// Conversation checkpoint. They still consume public operation ids.
     operation_id_floor: OperationIdFloor = .{},
+    saved_session: SavedSession = .none,
+    /// AgentCore refuses every change to a saved Session, and writes nothing
+    /// to it, until `confirmSynced`.
+    sync_gate: bool = false,
+    /// Whether the Host knows of anything the shared directory was there for.
+    /// Then a Session that is not saved yet is not begun where it is missing.
+    shared_directory_used: bool = true,
+};
+
+/// Whether AgentCore also saves the Conversation in the shared sessions
+/// directory, where another product can continue it.
+pub const SavedSession = union(enum) {
+    none,
+    /// A new saved Session under an id its caller made and recorded first.
+    create: [24]u8,
+    /// The saved Session under this id, as it is on disk.
+    open: [24]u8,
+    /// Only with a checkpoint: the checkpoint, saving to the Session it names.
+    /// Refused as `CheckpointSuperseded` when somebody else wrote since.
+    resume_checkpoint: enum {
+        /// It was saved there before. One that is missing is not made again.
+        saved_before,
+        /// Nothing was ever saved there, so it need not be.
+        never_saved,
+    },
+};
+
+/// What `confirmSynced` found.
+pub const SyncConfirmation = union(enum) {
+    /// The caller showed what is on disk. What waited is written, and the
+    /// Session is open for changes.
+    synced: struct {
+        /// The version now on disk.
+        content_id: ContentId,
+        wrote: Wrote,
+    },
+    /// Somebody wrote since the caller read. It reads and confirms again.
+    changed_elsewhere,
+
+    pub const Wrote = enum { none, repaired, appended_own, initial };
+
+    pub const ContentId = checkpoint.ContentId;
+};
+
+/// Where the turns of a saved Conversation begin, all of one version.
+pub const SavedTurns = struct {
+    content_id: SyncConfirmation.ContentId,
+    count: u64,
+    /// `saved_session.messageDigest` of message `from - 1` and of the last
+    /// one. Null when there is no such message.
+    before_digest: ?[32]u8,
+    last_digest: ?[32]u8,
+    turns: []const Turn,
+    /// `saved_session.inputUnclear` of message `from`: whose it is cannot be told
+    /// by its text.
+    first_unclear: bool = false,
+
+    /// A message somebody typed. `input` is `saved_session.inputDigest`, null
+    /// where that cannot be told (`saved_session.inputUnclear`).
+    pub const Turn = struct { at: u64, input: ?[32]u8 };
+
+    /// Of a Conversation that was never saved.
+    pub const none: SavedTurns = .{ .content_id = ContentId.from("none").?, .count = 0, .before_digest = null, .last_digest = null, .turns = &.{} };
+    const ContentId = SyncConfirmation.ContentId;
+
+    pub fn deinit(self: *SavedTurns, allocator: std.mem.Allocator) void {
+        allocator.free(self.turns);
+        self.* = undefined;
+    }
 };
 
 pub const SkillPolicyInput = struct {
@@ -435,4 +601,25 @@ pub const Error = error{
     CheckpointUnsupported,
     CheckpointIncompatible,
     LogicalSessionConflict,
+    /// A status this build does not know, to a saved Session that was to be
+    /// opened. It is treated as one somebody else has: `saved_session.refusalOf`.
+    SavedSessionAnswerUnknown,
+    /// The saved Session is being handed over; see `saved_session.Refusal`.
+    SessionHandoffInProgress,
+    /// The saved conversation is not the one the checkpoint was taken from.
+    CheckpointSuperseded,
+    /// A newer product saved the Session in a format this build cannot read.
+    TranscriptFormatUnsupported,
+    /// Nothing can be saved in the shared sessions directory, or this Runtime
+    /// was given none. The same Session opens without being saved.
+    SavedSessionUnavailable,
+    /// AgentCore would not make a Session under this id. A Conversation is
+    /// already saved under it, or the rest of the options are wrong. Or the
+    /// saved Conversation a checkpoint is to go on with is not there.
+    SavedSessionRefused,
+    /// Somebody deleted the saved Session. Opening it would bring it back.
+    SavedSessionDeleted,
+    /// The shared directory was used and is not there, or cannot be told. The
+    /// Session was not begun in its place.
+    SharedDirectoryMissing,
 };

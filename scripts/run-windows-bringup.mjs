@@ -17,7 +17,6 @@ const steps = [
   ["run-lifecycle-tests.mjs", []],
   ["build.mjs", ["debug"]],
   ["test-custom-provider-readiness-windows.mjs", []],
-  ["run-agentcore-permission-probe.mjs", []],
   ["run-agentcore-restore-probe.mjs", []],
   ["run-agentcore-vertical-windows.mjs", []],
   ["build.mjs", ["release"]],
@@ -36,5 +35,5 @@ for (const [script, args] of steps) {
 }
 
 console.log(
-  "Windows integration baseline passed: installed MSVC package, package version checks, lifecycle, Custom Provider readiness, permission and restore probes, 70 KiB/256 KiB response clipboard, Native Debug/Release, and AgentCore vertical automation.",
+  "Windows integration baseline passed: installed MSVC package, package version checks, lifecycle, Custom Provider readiness, restore probe, 70 KiB/256 KiB response clipboard, Native Debug/Release, and AgentCore vertical automation.",
 );

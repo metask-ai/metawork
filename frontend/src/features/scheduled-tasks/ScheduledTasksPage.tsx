@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type {
   ApprovalMode,
+  ReasoningEffort,
   ScheduledTaskCalendarFrequency,
   ScheduledTaskMutation,
   ScheduledTaskView,
@@ -10,6 +11,7 @@ import type {
 import {
   modelOptionId,
   readyModelOptions,
+  vipLockText,
 } from "../../stores/new-task-model-selection.ts";
 import { metaskAdmission } from "../../stores/model-setup.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -40,6 +42,8 @@ import { calendarInstant } from "./calendar-time.ts";
 type Draft = {
   modelId: string;
   modelChanged: boolean;
+  /** Picked in this form for the draft's model; null leaves it to the Host. */
+  effort: ReasoningEffort | null;
   title: string;
   text: string;
   approvalMode: ApprovalMode;
@@ -75,6 +79,7 @@ function defaultDraft(approvalMode: ApprovalMode): Draft {
   return {
     modelId: "",
     modelChanged: true,
+    effort: null,
     title: "",
     text: "",
     approvalMode,
@@ -125,6 +130,7 @@ function draftFromTask(task: ScheduledTaskView): Draft {
       task.admission === "model_unavailable" ||
       task.admission === "source_changed" ||
       task.admission === "other_account",
+    effort: null,
     title: task.title,
     text: task.input.text,
     approvalMode: task.approvalMode,
@@ -157,6 +163,32 @@ function modelOptions(snapshot: AppSnapshot) {
   ].flatMap((provider) => readyModelOptions(snapshot.models, provider.id));
 }
 
+/**
+ * The efforts the draft's model offers, the one picked here, and the one the
+ * plan would run with: that pick, or the plan's own while it keeps its model,
+ * or what a new Task on the model starts at.
+ */
+function draftEffort(
+  draft: Draft,
+  plan: ScheduledTaskView | null,
+  option: ReturnType<typeof modelOptions>[number] | undefined,
+) {
+  const choice = option?.reasoningEffort;
+  if (!choice) return null;
+  const offered = (effort: ReasoningEffort | null | undefined) =>
+    effort && choice.efforts.includes(effort) ? effort : null;
+  const picked = offered(draft.effort);
+  const own =
+    plan && modelOptionId(plan.binding.modelRef) === draft.modelId
+      ? offered(plan.binding.reasoningEffort)
+      : null;
+  return {
+    efforts: choice.efforts,
+    picked,
+    shown: picked ?? own ?? choice.selected,
+  };
+}
+
 function draftUnixSeconds(draft: Draft): number | null {
   if (draft.originalStart !== null) return draft.originalStart;
   if (draft.recurrenceKind === "interval")
@@ -182,6 +214,7 @@ function toMutation(
   draft: Draft,
   start: number | null,
   availableModels: ReturnType<typeof modelOptions>,
+  reasoningEffort: ReasoningEffort | null,
 ): ScheduledTaskMutation | null {
   const absolute =
     draft.recurrenceKind === "once" || draft.recurrenceKind === "interval";
@@ -209,7 +242,9 @@ function toMutation(
   );
   if (
     draft.modelChanged &&
-    (!option || metaskAdmission(snapshot.newTaskAdmission, option.modelRef))
+    (!option ||
+      option.vipLock ||
+      metaskAdmission(snapshot.newTaskAdmission, option.modelRef))
   )
     return null;
   return {
@@ -222,6 +257,7 @@ function toMutation(
             expectedCatalogGeneration: option.catalogGeneration,
           }
         : null,
+    reasoningEffort,
     approvalMode: draft.approvalMode,
     input: { kind: "text", text: draft.text.trim() },
     recurrence:
@@ -307,6 +343,7 @@ function runNowErrorMessageId(error: unknown): MessageId {
     case "ScheduledTaskPersistenceUnavailable":
     case "ScheduledTaskPersistenceFailed":
     case "TaskPersistenceFailed":
+    case "TaskPersistenceUnavailable":
       return "scheduled.reason.persistence_failed";
     default:
       return "scheduled.error";
@@ -377,30 +414,51 @@ export function ScheduledTasksPage({
     selected.epoch !== editingEpoch &&
     !busy;
   const hasScheduledTasks = snapshot.scheduledTasks.length > 0;
-  const hasNextRun = snapshot.scheduledTasks.some(
-    (task) => task.nextRunAtUnixSeconds !== null,
-  );
+  const nextRuns = snapshot.scheduledTasks
+    .map((task) => task.nextRunAtUnixSeconds)
+    .filter((next) => next !== null)
+    .join();
+  // Reads the clock again when the first countdown has a minute less to show.
+  // Not every plan falls on a whole minute: "every 10 minutes" counts from
+  // the moment it was made.
   useEffect(() => {
-    if (!hasNextRun) return;
-    setNow(Date.now());
-    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(interval);
-  }, [hasNextRun]);
+    if (!nextRuns) return;
+    const dues = nextRuns.split(",").map((next) => Number(next) * 1000);
+    let timer = 0;
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      const changes = dues
+        .filter((due) => due > current)
+        .map((due) => (due - current) % 60_000 || 60_000);
+      timer = window.setTimeout(tick, Math.min(60_000, ...changes));
+    };
+    tick();
+    return () => window.clearTimeout(timer);
+  }, [nextRuns]);
   const isOnce = draft.recurrenceKind === "once";
   const timeLabel = t("scheduled.time");
   const availableModels = modelOptions(snapshot);
   const draftStart = draftUnixSeconds(draft);
   const expiredOnce = isExpiredOnce(draft, draftStart, Date.now());
+  const draftModel = availableModels.find(
+    (option) => option.selectionId === draft.modelId,
+  );
+  const effort = draftEffort(draft, selected, draftModel);
   const mutation = expiredOnce
     ? null
-    : toMutation(snapshot, draft, draftStart, availableModels);
-  const modelHeldBack = draft.modelChanged
-    ? metaskAdmission(
-        snapshot.newTaskAdmission,
-        availableModels.find((option) => option.selectionId === draft.modelId)
-          ?.modelRef,
-      )
-    : null;
+    : toMutation(
+        snapshot,
+        draft,
+        draftStart,
+        availableModels,
+        effort?.picked ?? null,
+      );
+  const modelHeldBack = !draft.modelChanged
+    ? null
+    : draftModel?.vipLock
+      ? "model_locked"
+      : metaskAdmission(snapshot.newTaskAdmission, draftModel?.modelRef);
   const absolute = isOnce || draft.recurrenceKind === "interval";
   const invalidStart = absolute && draftStart === null;
   const timeError = invalidStart
@@ -636,7 +694,10 @@ export function ScheduledTasksPage({
       occurrence.taskOutcome === "stopped" ||
       occurrence.taskOutcome === "cancelled"
     )
-      return t("scheduled.occurrence.stopped");
+      return occurrence.taskOutcome === "stopped" &&
+        occurrence.taskCause === "tool_failure"
+        ? t("run.stopped.tool_loop")
+        : t("scheduled.occurrence.stopped");
     if (occurrence.taskOutcome === "interrupted")
       return t("scheduled.occurrence.interrupted");
     if (occurrence.taskOutcome)
@@ -1205,16 +1266,7 @@ export function ScheduledTasksPage({
                           ariaLabel={t("account.model")}
                           placeholder={t("account.choose_model")}
                           disabled={false}
-                          leading={
-                            <BrandIcon
-                              brand={
-                                availableModels.find(
-                                  (option) =>
-                                    option.selectionId === draft.modelId,
-                                )?.vendor
-                              }
-                            />
-                          }
+                          leading={<BrandIcon brand={draftModel?.vendor} />}
                           triggerClassName="composer-model-trigger w-auto"
                           compact
                           contentClassName="scheduled-editor-neutral composer-model-menu"
@@ -1235,6 +1287,10 @@ export function ScheduledTasksPage({
                               value: option.selectionId,
                               label: option.displayName,
                               leading: <BrandIcon brand={option.vendor} />,
+                              disabled: Boolean(option.vipLock),
+                              trailing:
+                                option.vipLock &&
+                                vipLockText(option.vipLock, t),
                             })),
                           ]}
                           onValueChange={(modelId) =>
@@ -1242,9 +1298,34 @@ export function ScheduledTasksPage({
                               ...value,
                               modelId,
                               modelChanged: true,
+                              effort:
+                                modelId === value.modelId ? value.effort : null,
                             }))
                           }
                         />
+                        {effort && (
+                          <SelectionMenu
+                            value={effort.shown}
+                            ariaLabel={t("model_picker.reasoning_effort")}
+                            placeholder={t("model_picker.reasoning_effort")}
+                            title={t("model_picker.reasoning_effort")}
+                            helper={t("model_picker.reasoning_effort")}
+                            disabled={false}
+                            triggerClassName="composer-model-trigger w-auto shrink-0"
+                            compact
+                            contentClassName="scheduled-editor-neutral composer-model-menu"
+                            options={effort.efforts.map((value) => ({
+                              value,
+                              label: t(`model_picker.effort.${value}`),
+                            }))}
+                            onValueChange={(value) =>
+                              setDraft((current) => ({
+                                ...current,
+                                effort: value as ReasoningEffort,
+                              }))
+                            }
+                          />
+                        )}
                       </div>
                     </div>
                   </section>

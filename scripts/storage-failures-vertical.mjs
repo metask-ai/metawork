@@ -1,13 +1,5 @@
 import assert from "node:assert/strict";
-import {
-  chmod,
-  cp,
-  readFile,
-  rename,
-  rm,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, cp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -24,7 +16,7 @@ export async function verifyStorageFailures({
   const clean = join(fixtureRoot, "clean-storage");
   await rename(dataRoot, clean);
   const failures = [];
-  async function restart(label, prepare, check, restorePermissions) {
+  async function restart(label, prepare, check) {
     await cp(clean, dataRoot, { recursive: true });
     try {
       await prepare();
@@ -48,9 +40,25 @@ export async function verifyStorageFailures({
         assert.match(events[0].fields.error, error);
         failures.push(events[0]);
       }
-      check(state, expectFailure);
+      // A damaged configuration is set aside, and its owner starts again.
+      function expectSetAside(store, kind) {
+        const events = rows.filter(
+          (row) =>
+            row.fields.store === store && row.event.startsWith("storage."),
+        );
+        assert.deepEqual(
+          events.map((row) => [row.event, row.level]),
+          [
+            ["storage.quarantined", "warn"],
+            ["storage.opened", "info"],
+          ],
+          label,
+        );
+        assert.equal(events[0].fields.kind, kind);
+        failures.push(events[0]);
+      }
+      check(state, expectFailure, expectSetAside);
     } finally {
-      if (restorePermissions) await restorePermissions();
       await rm(dataRoot, { recursive: true, force: true });
     }
   }
@@ -84,24 +92,18 @@ export async function verifyStorageFailures({
   await restart(
     "invalid Workbench and schedule JSON",
     async () => {
-      for (const name of [
-        "automatic-workspace-root.store",
-        "scheduled-tasks.json",
-      ])
-        await writeFile(join(dataRoot, "workbench", name), "{");
+      for (const name of ["workspace-location.json", "scheduled-tasks.json"])
+        await writeFile(join(dataRoot, "settings", name), "{");
     },
-    (state, expectFailure) => {
-      assert.equal(state.automaticWorkspaceRoot.health, "corrupt");
-      assert.equal(
-        state.capabilities.scheduledTaskPersistenceHealth,
-        "corrupt",
-      );
-      expectFailure("workbench_config", "unknown", /^StoreCorrupt$/);
-      expectFailure("schedules", "unknown", /^ScheduledTaskStoreCorrupt$/);
+    (state, _, expectSetAside) => {
+      assert.equal(state.automaticWorkspaceRoot.health, "ready");
+      assert.equal(state.capabilities.scheduledTaskPersistenceHealth, "ready");
+      expectSetAside("workbench_config", "automatic_workspaces");
+      expectSetAside("schedules", "scheduled_tasks");
     },
   );
 
-  const models = join(dataRoot, "account", "models.json");
+  const models = join(dataRoot, "settings", "models.json");
   await restart(
     "newer Models schema",
     async () => {
@@ -109,14 +111,14 @@ export async function verifyStorageFailures({
       assert.equal(current.schema, 3);
       await writeFile(models, JSON.stringify({ ...current, schema: 4 }));
     },
-    (_, expectFailure) => expectFailure("models", "user", /^VersionUnknown$/),
+    (_state, _, expectSetAside) => expectSetAside("models", "custom_models"),
   );
 
   if (process.platform === "darwin") {
     const workspaceRootStore = join(
       dataRoot,
-      "workbench",
-      "automatic-workspace-root.store",
+      "settings",
+      "workspace-location.json",
     );
     await restart(
       "Workbench configuration read denied",
@@ -130,7 +132,7 @@ export async function verifyStorageFailures({
       },
     );
 
-    const registry = join(dataRoot, "mcp", "registry.json");
+    const registry = join(dataRoot, "settings", "connectors.json");
     await restart(
       "MCP registry read denied",
       async () => {
@@ -148,25 +150,6 @@ export async function verifyStorageFailures({
           "environment",
           /^(AccessDenied|PermissionDenied)$/,
         ),
-    );
-
-    const account = join(dataRoot, "account");
-    await restart(
-      "Models bootstrap write denied",
-      async () => {
-        await unlink(models);
-        await chmod(account, 0o500);
-        await assert.rejects(writeFile(models, "", { flag: "wx" }), {
-          code: "EACCES",
-        });
-      },
-      (_, expectFailure) =>
-        expectFailure(
-          "models",
-          "environment",
-          /^(AccessDenied|PermissionDenied)$/,
-        ),
-      () => chmod(account, 0o700),
     );
   }
 

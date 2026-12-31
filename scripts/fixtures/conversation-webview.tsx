@@ -88,6 +88,9 @@ const base = {
   id: "9",
   conversationCoverage: "included",
   editAdmitted: false,
+  recovery: null,
+  forgotten: false,
+  contextCompacted: false,
   phase: "running",
   execution: {
     generation: "7",
@@ -135,10 +138,19 @@ const base = {
           id: "picture",
           title: "",
           displayPath: "original.png",
-          generatedImage: true,
-          presentationAnchor: { afterOutputCount: 1, presentationOrder: "1" },
         },
       ],
+    },
+  ],
+  // The saved image is an output of the Run, placed where it was made.
+  outputs: [
+    {
+      id: "0a".repeat(16),
+      displayPath: "original.png",
+      kind: "image",
+      anchor: { afterOutputCount: 1, presentationOrder: "1" },
+      sizeBytes: "1",
+      redacted: false,
     },
   ],
 };
@@ -147,8 +159,9 @@ const terminal = {
   cause: null,
   diagnosticDisposition: "absent",
   recordingIncomplete: false,
-  feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+  feedback: { guidance: "none", reason: null },
   modelError: null,
+  executionLoss: null,
 };
 const done = {
   ...base,
@@ -214,7 +227,7 @@ function render(stage: string) {
     archived: false,
     currentRunId: runs.at(-1)!.id,
     currentRunPhase: runs.at(-1)!.phase,
-    context: { pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null },
     inputSubmissions: [],
     runs,
     compacts: [],
@@ -238,14 +251,10 @@ function render(stage: string) {
           snapshotReceivedAt={null}
           synchronized={stage !== "invalidated"}
           requestingStop={false}
-          composerHasDraft={false}
-          retryAvailable={false}
           responseDisabled={false}
           fileChangesEnabled={false}
           outputsEnabled={false}
           webLink={{ open() {} } as never}
-          onPrepareRetry={() => {}}
-          onPreviewFile={() => {}}
           loadFilePreview={loadFilePreview as never}
           onReviewFileChanges={() => {}}
           onRespond={() => {}}

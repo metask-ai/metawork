@@ -5,6 +5,7 @@ const select_start = @import("metawork_select_start");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent");
 const workspace = @import("metawork_product_workspace");
+const output_file = @import("app_output_file");
 
 const Result = agent.ImageGenerationOutputResult;
 const Failure = agent.ImageGenerationOutputFailure;
@@ -94,7 +95,7 @@ pub const Output = struct {
 
     fn write(self: *Output, bytes: []const u8, format: Format, cancellation: *const Cancellation) Result {
         if (cancellation.isRequested()) return failed(.cancelled);
-        var root = openRoot(self.io, self.root) catch |err| return failed(code(err));
+        var root = output_file.openRoot(self.io, self.root) catch |err| return failed(code(err));
         defer root.close(self.io);
         const root_stat = root.stat(self.io) catch |err| return failed(code(err));
         root.createDir(self.io, directory_name, directoryPermissions()) catch |err| {
@@ -152,7 +153,7 @@ pub const Output = struct {
             named.kind != .file or named.inode != created.inode or named.size != bytes.len) return error.FileChanged;
         // An open handle can refer to a moved directory; verify the named chain
         // again before publishing a Workspace-relative receipt.
-        var current_root = try openRoot(self.io, self.root);
+        var current_root = try output_file.openRoot(self.io, self.root);
         defer current_root.close(self.io);
         const current_root_stat = try current_root.stat(self.io);
         const current_directory = try current_root.statFile(self.io, directory_name, .{ .follow_symlinks = false });
@@ -192,23 +193,6 @@ fn incomplete(path: []const u8) Result {
 
 fn code(err: anyerror) Failure.Code {
     return if (err == error.Canceled or err == error.Cancelled) .cancelled else .write_failed;
-}
-
-fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
-    var parts = std.fs.path.componentIterator(path);
-    const volume = parts.root() orelse return error.InvalidAuthority;
-    var current = try std.Io.Dir.openDirAbsolute(io, volume, .{ .access_sub_paths = true, .follow_symlinks = false });
-    errdefer current.close(io);
-    if ((try current.stat(io)).kind != .directory) return error.RestrictedPath;
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) return error.RestrictedPath;
-        var child = try current.openDir(io, part.name, .{ .access_sub_paths = true, .follow_symlinks = false });
-        errdefer child.close(io);
-        if ((try child.stat(io)).kind != .directory) return error.RestrictedPath;
-        current.close(io);
-        current = child;
-    }
-    return current;
 }
 
 fn directoryPermissions() std.Io.Dir.Permissions {
@@ -304,6 +288,30 @@ test "Workspace image output captures authority without effects and commits uniq
     try std.testing.expect(!std.mem.eql(u8, first.result.saved.pathView(), second.result.saved.pathView()));
     try std.testing.expectEqual(@as(u64, 1), output.workspace_id);
     try std.testing.expectEqual(@as(u64, 2), output.workspace_epoch);
+}
+
+test "Workspace image output saves without opening the folders above the Workspace" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "chosen/workspace");
+    const root = try tmp.dir.realPathFileAlloc(io, "chosen/workspace", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o111), .{});
+    defer tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o700), .{}) catch {};
+    var output = try Output.init(std.testing.allocator, io, std.Thread.getCurrentId(), .{
+        .id = 1,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = root,
+        .trust = .explicitly_trusted,
+    });
+    defer output.deinit();
+    var cancellation: Cancellation = .{};
+    var work: TestWork = .{ .output = &output, .cancellation = &cancellation };
+    try work.execute();
+    try std.testing.expect(work.result == .saved);
 }
 
 test "Workspace image output conflicts partial writes replacement and late cancellation retain exact facts" {
