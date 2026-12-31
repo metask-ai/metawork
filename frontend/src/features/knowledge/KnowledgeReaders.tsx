@@ -252,6 +252,14 @@ export function KnowledgeFilesPanel({
             ))}
           </select>
         </div>
+        {Boolean(space.omittedFiles) && (
+          <p className="knowledge-unavailable">
+            {t("knowledge.files_omitted", {
+              count: String(records.length),
+              total: String(records.length + (space.omittedFiles ?? 0)),
+            })}
+          </p>
+        )}
         {matches.length ? (
           <>
             {outline(visible)}

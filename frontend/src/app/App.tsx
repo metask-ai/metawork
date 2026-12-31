@@ -120,7 +120,7 @@ import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
 import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
 import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDirectory.tsx";
 import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
-import { KnowledgePage } from "../features/knowledge/KnowledgePage.tsx";
+import { Knowledge } from "../features/knowledge/Knowledge.tsx";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
@@ -1567,7 +1567,11 @@ function AppContent() {
           />
         </InboxHandoffProvider>
       ) : route === "knowledge" ? (
-        <KnowledgePage />
+        <Knowledge
+          key={snapshot.account.accountId}
+          account={snapshot.account}
+          onLogin={account.beginLogin}
+        />
       ) : route === "skills" ? (
         <SkillsManagement
           pluginNavigation={

@@ -37,6 +37,15 @@ export type KnowledgeSpace = {
   agentInstructions?: { name: string; instructions: string }[];
   shareEnabled?: boolean;
   chatEnabled?: boolean;
+  /**
+   * What the service says of a space whose contents are not all here; a
+   * figure it did not give is undefined. Without `counts` and `state`, the
+   * contents above are all there is.
+   */
+  counts?: { files: number; pages?: number; bytes?: number };
+  state?: "empty" | "pending" | "organizing" | "ready" | "unavailable";
+  /** Files the space has beyond `files`. */
+  omittedFiles?: number;
 };
 /** These are view inputs and user intents. Only a caller can supply data or enable an action. */
 export type KnowledgeMaterial =
@@ -63,6 +72,54 @@ export type KnowledgeActions = {
     member: NonNullable<KnowledgeSpace["members"]>[number],
   ) => void;
 };
+
+export function knowledgeCounts(
+  space: KnowledgeSpace,
+): NonNullable<KnowledgeSpace["counts"]> {
+  return (
+    space.counts ?? {
+      files: space.files.filter((file) => file.status !== "deleted").length,
+      pages: space.pages.length,
+      bytes: space.pages.reduce(
+        (bytes, page) => bytes + new TextEncoder().encode(page.body).byteLength,
+        0,
+      ),
+    }
+  );
+}
+
+/** The figure over all `spaces`, or undefined when one of them has none. */
+export function knowledgeTotal(
+  spaces: readonly KnowledgeSpace[],
+  figure: "files" | "pages" | "bytes",
+) {
+  let total = 0;
+  for (const space of spaces) {
+    const value = knowledgeCounts(space)[figure];
+    if (value === undefined) return undefined;
+    total += value;
+  }
+  return total;
+}
+
+export function knowledgeState(
+  space: KnowledgeSpace,
+): NonNullable<KnowledgeSpace["state"]> {
+  if (space.state) return space.state;
+  if (!space.files.length && !space.pages.length) return "empty";
+  return space.pages.length &&
+    !space.files.some((file) => file.status === "pending")
+    ? "ready"
+    : "pending";
+}
+
+export const knowledgeStateLabel = {
+  empty: "knowledge.empty_status",
+  pending: "knowledge.pending",
+  organizing: "knowledge.status_working",
+  ready: "knowledge.ready",
+  unavailable: "knowledge.space_unavailable",
+} as const;
 
 export function knowledgeFileKind(file: KnowledgeFile) {
   if (file.kind) return file.kind;

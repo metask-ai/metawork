@@ -1146,6 +1146,49 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
   );
 });
 
+test("knowledge spaces are asked for only through Application, and neither credential reaches Product's state, the log or the Renderer", () => {
+  assertNoImports(
+    ["src/product/knowledge.zig", "src/product/knowledge/service.zig"],
+    [
+      "native_sdk",
+      "metawork_app",
+      "metawork_agent",
+      "metawork_account_contract",
+      "metawork_product_control",
+      "metawork_http_transport",
+    ],
+  );
+  // Only the transport opens requests, and it puts the bearer in a header.
+  assert.doesNotMatch(
+    read("src/app/knowledge_coordinator.zig"),
+    /\.run\(\.\{|operation\.open\(/,
+  );
+  // The aggregate has no word for either: they stay with one worker.
+  assert.doesNotMatch(
+    read("src/product/knowledge.zig").split("const Harness")[0],
+    /token|bearer|session/iu,
+  );
+  // One event, without a name, an address or an account.
+  const events = [
+    ...read("src/product/knowledge.zig").matchAll(
+      /sink\.record\([^;]*?\.@"([a-z_.]+)",\s*\.\{([\s\S]*?)\}\);/gu,
+    ),
+  ];
+  assert.deepEqual(
+    events.map(([, event]) => event),
+    ["knowledge.request_failed"],
+  );
+  assert.deepEqual(
+    [...events[0][2].matchAll(/^ {12}\.(?:@")?(\w+)"? =/gmu)].map((m) => m[1]),
+    ["step", "error", "http_status", "http_request", "origin"],
+  );
+  for (const file of ["Knowledge.tsx", "KnowledgePage.tsx", "hooks.ts"])
+    assert.doesNotMatch(
+      read(`frontend/src/features/knowledge/${file}`),
+      /\bfetch\(|https:\/\/|window\.zero/,
+    );
+});
+
 test("artifact identities preserve development and isolate automation namespaces", () => {
   const identity = read("src/app/identity.zig");
   const app = read("src/app.zig");

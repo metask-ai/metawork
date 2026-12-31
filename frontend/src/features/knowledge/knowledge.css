@@ -114,6 +114,21 @@
   font-size: 13px;
   line-height: 1.6;
 }
+.knowledge-notice {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 0 0 18px;
+  color: var(--ui-content-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.knowledge-notice p {
+  margin: 0;
+}
+.knowledge-notice button {
+  flex: none;
+}
 .knowledge-overview {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

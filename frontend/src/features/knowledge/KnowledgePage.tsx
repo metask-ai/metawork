@@ -2,14 +2,18 @@ import {
   KnowledgeGraphPanel,
   KnowledgeSharingPanel,
 } from "./KnowledgeDetailPanels.tsx";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
 import "./knowledge.css";
 import {
+  knowledgeCounts,
   knowledgeDroppedFiles,
+  knowledgeState,
+  knowledgeStateLabel,
+  knowledgeTotal,
   type KnowledgeActions,
   type KnowledgeMaterial,
   type KnowledgeSpace,
@@ -26,9 +30,18 @@ type Category = "mine" | "shared";
 export function KnowledgePage({
   spaces,
   actions = {},
+  notice,
+  contents,
+  onOpen,
 }: {
   spaces?: readonly KnowledgeSpace[];
   actions?: KnowledgeActions;
+  /** Why there are no `spaces`, and what to do about it. */
+  notice?: ReactNode;
+  /** Stands in for the opened space's contents while they are not here. */
+  contents?: ReactNode;
+  /** The user opened a space, or left it. */
+  onOpen?: (id: string | null) => void;
 }) {
   const { t } = useI18n();
   const available = spaces !== undefined;
@@ -76,15 +89,7 @@ export function KnowledgePage({
       (category !== "mine" || !space.shared) &&
       (category !== "shared" || space.shared),
   );
-  const contentBytes = filtered.reduce(
-    (total, space) =>
-      total +
-      space.pages.reduce(
-        (bytes, page) => bytes + new TextEncoder().encode(page.body).byteLength,
-        0,
-      ),
-    0,
-  );
+  const contentBytes = knowledgeTotal(filtered, "bytes");
   const [guideOpen, setGuideOpen] = useState(false);
   function openCreate() {
     setGuideOpen(false);
@@ -93,19 +98,15 @@ export function KnowledgePage({
     setDescription("");
     setCreating(true);
   }
-  const countFiles = (space: KnowledgeSpace) =>
-    space.files.filter((file) => file.status !== "deleted").length;
-  const fileCount = filtered.reduce(
-    (total, space) => total + countFiles(space),
-    0,
-  );
-  const pageCount = filtered.reduce(
-    (total, space) => total + space.pages.length,
-    0,
-  );
+  const fileCount = knowledgeTotal(filtered, "files");
+  const pageCount = knowledgeTotal(filtered, "pages");
+  function open(id: string | null) {
+    setCurrentId(id);
+    onOpen?.(id);
+  }
   function selectCategory(next: Category) {
     setCategory(next);
-    setCurrentId(null);
+    open(null);
     setDropError(false);
     setPageTitle(null);
   }
@@ -216,7 +217,7 @@ export function KnowledgePage({
                     className="knowledge-back focus-ring"
                     onClick={() => {
                       setDropError(false);
-                      setCurrentId(null);
+                      open(null);
                       setPageTitle(null);
                     }}
                   >
@@ -237,16 +238,10 @@ export function KnowledgePage({
                   {current && (
                     <span
                       className="knowledge-state"
-                      data-ready={current.pages.length > 0}
+                      data-ready={knowledgeState(current) === "ready"}
                     >
                       <i />
-                      {t(
-                        current.files.some((file) => file.status === "pending")
-                          ? "knowledge.pending"
-                          : current.pages.length
-                            ? "knowledge.ready"
-                            : "knowledge.empty_status",
-                      )}
+                      {t(knowledgeStateLabel[knowledgeState(current)])}
                     </span>
                   )}
                 </h2>
@@ -359,7 +354,9 @@ export function KnowledgePage({
             {dropError && current && (
               <p role="alert">{t("knowledge.drop_error")}</p>
             )}
-            {current ? (
+            {current && contents ? (
+              contents
+            ) : current ? (
               current.files.length === 0 && current.pages.length === 0 ? (
                 <button
                   className="knowledge-empty-dropzone"
@@ -482,11 +479,12 @@ export function KnowledgePage({
               )
             ) : (
               <>
-                {!available && (
-                  <p className="knowledge-unavailable">
-                    {t("knowledge.unavailable")}
-                  </p>
-                )}
+                {!available &&
+                  (notice ?? (
+                    <p className="knowledge-unavailable">
+                      {t("knowledge.unavailable")}
+                    </p>
+                  ))}
                 <dl className="knowledge-overview">
                   <div>
                     <dt>
@@ -494,7 +492,7 @@ export function KnowledgePage({
                       {t("knowledge.capacity")}
                     </dt>
                     <dd>
-                      {available
+                      {available && contentBytes !== undefined
                         ? `${(contentBytes / 1024).toFixed(1)} KB`
                         : "—"}
                     </dd>
@@ -522,8 +520,10 @@ export function KnowledgePage({
                       {t("knowledge.organized")}
                     </dt>
                     <dd>
-                      {available ? pageCount : "—"}
-                      {available && <span>{t("knowledge.page_unit")}</span>}
+                      {(available ? pageCount : undefined) ?? "—"}
+                      {available && pageCount !== undefined && (
+                        <span>{t("knowledge.page_unit")}</span>
+                      )}
                     </dd>
                     <p>{t("knowledge.wiki_pages")}</p>
                   </div>
@@ -578,7 +578,7 @@ export function KnowledgePage({
                         className="knowledge-card-open focus-ring"
                         aria-label={t("knowledge.open", { name: space.name })}
                         onClick={() => {
-                          setCurrentId(space.id);
+                          open(space.id);
                           setPageTitle(null);
                           setFileJump(null);
                           setMaterialsSpaceId(null);
@@ -593,16 +593,10 @@ export function KnowledgePage({
                         <h3>{space.name}</h3>
                         <span
                           className="knowledge-state"
-                          data-ready={space.pages.length > 0}
+                          data-ready={knowledgeState(space) === "ready"}
                         >
                           <i />
-                          {t(
-                            space.pages.length
-                              ? "knowledge.ready"
-                              : space.files.length
-                                ? "knowledge.pending"
-                                : "knowledge.empty_status",
-                          )}
+                          {t(knowledgeStateLabel[knowledgeState(space)])}
                         </span>
                       </div>
                       <p>{space.description || t("knowledge.add_hint")}</p>
@@ -614,7 +608,7 @@ export function KnowledgePage({
                       <div className="knowledge-card-footer">
                         <span>
                           {t("knowledge.file_number", {
-                            count: String(countFiles(space)),
+                            count: String(knowledgeCounts(space).files),
                           })}
                         </span>
                         <span>

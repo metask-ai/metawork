@@ -803,6 +803,17 @@ export const enUS = {
   "task.new": "New task",
   "task.open": "Open a task",
   "knowledge.unavailable": "Knowledge spaces are currently unavailable.",
+  "knowledge.signed_out": "Sign in to Metask to use knowledge spaces.",
+  "knowledge.start": "Get started",
+  "knowledge.start_hint":
+    "See and manage the materials you keep on Metask here. Starting sets up knowledge spaces for your account at no charge.",
+  "knowledge.start_failed": "That wasn't saved. Try again.",
+  "knowledge.unreachable": "Can't reach your knowledge spaces right now.",
+  "knowledge.retry": "Try again",
+  "knowledge.space_unavailable": "Unavailable",
+  "knowledge.space_closed":
+    "This knowledge space was turned off or is no longer shared.",
+  "knowledge.files_omitted": "Showing the first {count} of {total}.",
   "knowledge.drop_error":
     "Could not read the selection. Choose the files again.",
   "knowledge.remove_item": "Remove {name}",
