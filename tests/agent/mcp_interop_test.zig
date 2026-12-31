@@ -8693,7 +8693,7 @@ const KnowledgeRig = struct {
     status: account_contract.Authorization = .{ .available = .{ .account_id = "7", .generation = 1 } },
     script: testing.Service = .{ .answers = &.{
         .{ .path = "/me/knowledge-bases", .body = testing.spaces_body },
-        .{ .path = "/search", .body = "{\"success\":true,\"data\":{\"results\":[{\"text\":\"保修两年\",\"source_file\":\"手册.pdf\",\"section_title\":\"保修\",\"page\":12}]}}" },
+        .{ .path = "/search", .when = "{\"query\":\"保修多久\"}", .body = "{\"success\":true,\"data\":{\"results\":[{\"text\":\"保修两年\",\"source_file\":\"手册.pdf\",\"section_title\":\"保修\",\"page\":12}]}}" },
         .{ .path = "/query-table?item=X%201", .body = "{\"success\":true,\"data\":{\"results\":[{\"name\":\"报价\",\"matched\":2,\"rows\":[{\"型号\":\"X 1\",\"价格\":\"199\"}]}]}}" },
     } },
     coordinator: Coordinator = undefined,
@@ -8708,7 +8708,7 @@ const KnowledgeRig = struct {
             .authorization = .{ .context = self, .status_fn = currentStatus },
             .unauthorized = .{ .context = self, .report_fn = report },
             .consent = .{ .context = self, .started_fn = started, .start_fn = started },
-            .host = .{ .context = self, .wake_fn = wake, .on_main_thread_fn = onMain },
+            .host = .{ .context = self, .wake_fn = wake, .on_main_thread_fn = onMain, .request_dialog_fn = noDialog, .cancel_dialog_fn = dropDialog },
             .searches = .{ .io = std.testing.io, .wake_context = self, .wake_fn = wake },
         };
         self.control.setKnowledgeSearch(self.coordinator.searches.port());
@@ -8734,6 +8734,10 @@ const KnowledgeRig = struct {
     fn onMain(_: ?*anyopaque) bool {
         return true;
     }
+    fn noDialog(_: ?*anyopaque, _: u64, _: u64, _: product_control.NativeDialog.Options, _: *const product_control.NativeDialog.Completion) anyerror!u64 {
+        return error.Unavailable;
+    }
+    fn dropDialog(_: ?*anyopaque, _: u64) void {}
 };
 
 test "ManageMemory across the execution link keeps scopes apart, follows the switch, deletions and restore, and leaves the other tools" {

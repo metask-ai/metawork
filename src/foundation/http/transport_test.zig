@@ -2562,3 +2562,55 @@ test "a suspend jump expires a blocked network read on the next boot clock check
     try std.testing.expectEqual(error.DeadlineExceeded, result.outcome.failed);
     try std.testing.expectEqual(contract.Phase.head, result.diagnostic.?.phase);
 }
+
+test "HTTP sends a body as it is read, whole and between its two ends" {
+    const Body = struct {
+        listener: *Io.net.Server,
+        bytes: []const u8,
+        received: bool = false,
+
+        fn serve(self: *@This()) void {
+            self.receive() catch {};
+        }
+        fn receive(self: *@This()) !void {
+            var connection = try self.listener.accept(std.testing.io);
+            defer connection.close(std.testing.io);
+            var reads: [4096]u8 = undefined;
+            var writes: [4096]u8 = undefined;
+            var reader = connection.reader(std.testing.io, &reads);
+            var writer = connection.writer(std.testing.io, &writes);
+            var server: std.http.Server = .init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            var buffer: [1024]u8 = undefined;
+            const whole = try request.readerExpectNone(&buffer).allocRemaining(std.testing.allocator, .unlimited);
+            defer std.testing.allocator.free(whole);
+            self.received = whole.len == self.bytes.len + 2 and whole[0] == '<' and std.mem.eql(u8, whole[1 .. whole.len - 1], self.bytes) and whole[whole.len - 1] == '>';
+            try request.respond("{}", .{ .keep_alive = false });
+        }
+        fn send(operation: *http.Operation, url: []const u8, bytes: []const u8) http.Error!u16 {
+            var request = try operation.open(.POST, std.Uri.parse(url) catch return error.InvalidRequest, .{});
+            defer request.deinit();
+            var source: Io.Reader = .fixed(bytes);
+            try request.sendFrom("<", &source, bytes.len, ">");
+            return @intFromEnum((try request.receiveHead()).head.status);
+        }
+    };
+    const io = std.testing.io;
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, io);
+    defer engine.deinit();
+    const bytes = try std.testing.allocator.alloc(u8, 200_000);
+    defer std.testing.allocator.free(bytes);
+    for (bytes, 0..) |*byte, index| byte.* = @truncate(index *% 31);
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var body: Body = .{ .listener = &listener, .bytes = bytes };
+    var serving = try io.concurrent(Body.serve, .{&body});
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/files", .{listener.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const result = engine.run(.{ .consumer = .knowledge, .isolation = .public, .budget = .{ .progress = .{ .connect = .fromSeconds(20), .idle = .fromSeconds(20) } } }, Body.send, .{ url, bytes });
+    serving.await(io);
+    try std.testing.expectEqual(200, try result.outcome.completed);
+    try std.testing.expect(body.received);
+}

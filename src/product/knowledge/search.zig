@@ -63,7 +63,7 @@ pub fn perform(worker: *service.Worker, query: Query) service.Error!Found {
     }, .search, .{
         .method = .post,
         .url = try worker.print(service.origin ++ "/api/v2/kb/{s}/search", .{&query.space}),
-        .body = .{ .json = try std.json.Stringify.valueAlloc(worker.arena, .{ .query = query.text }, .{}) },
+        .body = .{ .json = try worker.json(.{ .query = query.text }) },
         .max_bytes = max_service_bytes,
     });
     if (answer.results.len == 0 and std.mem.eql(u8, answer.notice orelse "", search_down)) return worker.fault(.search, error.Unavailable);
@@ -257,7 +257,7 @@ test "knowledge search: passages and whole rows come with where they are, and wh
     const arena = state.allocator();
     // scripts/knowledge-host.test.mjs shows the step from this file.
     try testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("search.fixture"), "\r\n"), try searched(arena, &.{
-        .{ .path = "/search", .body =
+        .{ .path = "/search", .when = "{\"query\":\"保修多久\"}", .body =
         \\{"success":true,"data":{"results":[{"text":"两年","source_file":"手册.pdf","section_title":"保修","page":12,"score":9.1},
         \\{"text":"见 \"手册\"","source_file":"b.md","section_title":"","page":null},{"text":"
         ++ known.key ++ "\",\"source_file\":\"c.md\"}],\"images\":[]}}" },

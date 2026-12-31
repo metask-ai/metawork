@@ -4773,16 +4773,19 @@ test("a knowledge space used in a chat begins the new task's draft and keeps wha
   const { navigationWriter } = await vite.ssrLoadModule(
     "/src/stores/navigation-writer.ts",
   );
-  act(() => navigationWriter.setRoute("knowledge"));
-  await user.click(
-    await screen.findByRole("button", { name: "Use in a chat" }),
-  );
-  await waitFor(() =>
-    assert.equal(
-      document.querySelector(".composer-bar textarea")?.value,
-      "Answer from the knowledge space “Research”: compare the two plans",
-    ),
-  );
+  // Used again, it is not begun twice.
+  for (const _ of [1, 2]) {
+    act(() => navigationWriter.setRoute("knowledge"));
+    await user.click(
+      await screen.findByRole("button", { name: "Use in a chat" }),
+    );
+    await waitFor(() =>
+      assert.equal(
+        document.querySelector(".composer-bar textarea")?.value,
+        "Answer from the knowledge space “Research”: compare the two plans",
+      ),
+    );
+  }
 });
 
 test("opening a project takes along a draft that only asks for its files again", async (ctx) => {

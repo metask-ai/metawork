@@ -1,8 +1,9 @@
 //! Knowledge spaces: what the signed-in account keeps in the company's
-//! knowledge service, as MetaWork shows it. The service has the spaces and
-//! their files; this aggregate decides what may be asked of it and keeps, for
-//! one account at a time, only the list the user is looking at, which is also
-//! what a Run may search.
+//! knowledge service, as MetaWork shows and changes it. The service has the
+//! spaces and their files; this aggregate decides what may be asked of it and
+//! keeps, for one account at a time, only the list the user is looking at,
+//! which is also what a Run may search, and the deletion they were asked to
+//! confirm.
 //!
 //! Nothing is asked before the user has started using knowledge spaces with
 //! the account: the first request makes an account there.
@@ -11,6 +12,8 @@ const std = @import("std");
 const log = @import("metawork_log_contract");
 pub const service = @import("knowledge/service.zig");
 pub const search = @import("knowledge/search.zig");
+pub const upload = @import("knowledge/upload.zig");
+pub const changes = service.changes;
 
 const Allocator = std.mem.Allocator;
 
@@ -23,14 +26,37 @@ pub const Request = union(enum) {
     file: service.FileRef,
     /// For a Run, of a space it was given.
     search: search.Query,
+    create: changes.Draft,
+    edit: struct { space: service.Id, draft: changes.Draft },
+    /// Deletes one of the user's own spaces, or takes a shared one off their
+    /// list. An own space goes only with the number of the confirmation they
+    /// were shown; without it, the answer is what they are to confirm.
+    remove: struct { space: service.Id, confirmation: ?u64 },
+    remove_material: struct { space: service.Id, path: []const u8, folder: bool },
+
+    /// Whether a newer request of its kind takes its place.
+    pub fn reads(self: Request) bool {
+        return switch (self) {
+            .spaces, .measures, .files, .file => true,
+            // Each is a Run's own.
+            .search, .create, .edit, .remove, .remove_material => false,
+        };
+    }
 
     /// The same request with nothing borrowed.
     pub fn clone(self: Request, arena: Allocator) Allocator.Error!Request {
         return switch (self) {
             .file => |ref| .{ .file = .{ .space = ref.space, .path = try arena.dupe(u8, ref.path) } },
             .search => |query| .{ .search = try query.clone(arena) },
-            .spaces, .measures, .files => self,
+            .create => |draft| .{ .create = try cloneDraft(draft, arena) },
+            .edit => |edit| .{ .edit = .{ .space = edit.space, .draft = try cloneDraft(edit.draft, arena) } },
+            .remove_material => |material| .{ .remove_material = .{ .space = material.space, .path = try arena.dupe(u8, material.path), .folder = material.folder } },
+            .spaces, .measures, .files, .remove => self,
         };
+    }
+
+    fn cloneDraft(draft: changes.Draft, arena: Allocator) Allocator.Error!changes.Draft {
+        return .{ .name = try arena.dupe(u8, draft.name), .description = try arena.dupe(u8, draft.description) };
     }
 };
 
@@ -48,8 +74,11 @@ pub const Refusal = enum {
     not_started,
     /// The service could not be reached, or did not answer usefully.
     unavailable,
-    /// A newer request or another account took its place.
+    /// A newer request or another account took its place, or what it was
+    /// about is no longer what the user was shown.
     superseded,
+    /// More materials than one batch takes.
+    too_many,
 };
 
 pub const Admission = union(enum) {
@@ -71,6 +100,9 @@ pub const Management = struct {
     answer_fn: *const fn (*anyopaque, *std.Io.Writer, u64, []const u8, service.Result, []const service.Fault) Allocator.Error!void,
     follow_fn: *const fn (*anyopaque, ?[]const u8) void,
     wants_list_fn: *const fn (*anyopaque, []const u8, i64) bool,
+    own_fn: *const fn (*anyopaque, account: []const u8, service.Id) ?changes.Own,
+    write_upload_fn: *const fn (*anyopaque, *std.Io.Writer, u64, ?upload.View) std.Io.Writer.Error!void,
+    record_upload_fn: *const fn (*anyopaque, []const upload.Item) void,
 
     /// Whether `request` may be sent now, and as what.
     pub fn admit(self: Management, caller: Caller, request: Request) Admission {
@@ -81,6 +113,21 @@ pub const Management = struct {
     /// writer grows; running out of memory is the only failure.
     pub fn answer(self: Management, writer: *std.Io.Writer, request_id: u64, account: []const u8, result: service.Result, faults: []const service.Fault) Allocator.Error!void {
         return self.answer_fn(self.context, writer, request_id, account, result, faults);
+    }
+
+    /// The space of `account` that materials may go into: one it was shown, and
+    /// its own. The name lasts until the next list.
+    pub fn own(self: Management, account: []const u8, space: service.Id) ?changes.Own {
+        return self.own_fn(self.context, account, space);
+    }
+
+    pub fn writeUpload(writer: *std.Io.Writer, request_id: u64, self: Management, view: ?upload.View) std.Io.Writer.Error!void {
+        return self.write_upload_fn(self.context, writer, request_id, view);
+    }
+
+    /// A batch has ended.
+    pub fn recordUpload(self: Management, items: []const upload.Item) void {
+        self.record_upload_fn(self.context, items);
     }
 
     /// The account signed in now. What another one had is forgotten.
@@ -114,6 +161,13 @@ pub const Runtime = struct {
     asked: ?struct { account: u64, at_ms: i64 } = null,
     /// A Run began since then.
     used: bool = false,
+    confirmation: ?Confirmation = null,
+    /// Of the last confirmation; none is given twice.
+    last_number: u64 = 0,
+
+    /// What the user was shown would be deleted, and the service's word for
+    /// having been told to. Another space's, or an older one's, is nobody's.
+    const Confirmation = struct { number: u64, space: service.Id, proof: []u8, used: bool = false };
 
     /// The last list of one account, for what names a space differently.
     const Listed = struct {
@@ -138,7 +192,7 @@ pub const Runtime = struct {
     /// `credentials` decides what of a file's text the interface may show.
     pub fn management(self: *Runtime, credentials: CredentialCheck) Management {
         self.credentials = credentials;
-        return .{ .context = self, .admit_fn = admit, .answer_fn = answer, .follow_fn = follow, .wants_list_fn = wantsList };
+        return .{ .context = self, .admit_fn = admit, .answer_fn = answer, .follow_fn = follow, .wants_list_fn = wantsList, .own_fn = own, .write_upload_fn = writeUpload, .record_upload_fn = recordUpload };
     }
 
     fn owner(context: *anyopaque) *Runtime {
@@ -148,6 +202,25 @@ pub const Runtime = struct {
     fn forget(self: *Runtime) void {
         if (self.listed) |*listed| listed.arena.deinit();
         self.listed = null;
+        self.dropConfirmation();
+    }
+
+    fn dropConfirmation(self: *Runtime) void {
+        if (self.confirmation) |confirmation| self.allocator.free(confirmation.proof);
+        self.confirmation = null;
+    }
+
+    /// The listed space of `account`, for a change to it.
+    fn entry(self: *Runtime, account: []const u8, id: service.Id) ?Entry {
+        follow(self, account);
+        const listed = self.listed orelse return null;
+        for (listed.spaces) |space| if (std.mem.eql(u8, &space.id, &id)) return space;
+        return null;
+    }
+
+    fn own(context: *anyopaque, account: []const u8, id: service.Id) ?changes.Own {
+        const space = owner(context).entry(account, id) orelse return null;
+        return if (space.shared) null else .{ .id = space.id, .name = space.name };
     }
 
     fn follow(context: *anyopaque, account: ?[]const u8) void {
@@ -192,7 +265,26 @@ pub const Runtime = struct {
             .not_started => return .{ .refused = .not_started },
             .account => |account| account,
         };
+        // Someone else's space, and one that is no longer listed, is not the
+        // user's to change.
+        const stale: Admission = .{ .refused = .superseded };
         switch (request) {
+            .create => |draft| return .{ .work = .{ .create = draft } },
+            .edit => |edit| return .{ .work = .{ .edit = .{ .space = own(self, account, edit.space) orelse return stale, .draft = edit.draft } } },
+            .remove_material => |material| return .{ .work = .{ .remove_material = .{
+                .space = own(self, account, material.space) orelse return stale,
+                .path = material.path,
+                .folder = material.folder,
+            } } },
+            .remove => |remove| {
+                const space = self.entry(account, remove.space) orelse return stale;
+                if (space.shared) return .{ .work = .{ .leave = space.id } };
+                const wanted = remove.confirmation orelse return .{ .work = .{ .remove = .{ .space = space.id, .proof = null } } };
+                const confirmed = if (self.confirmation) |*value| value else return stale;
+                if (confirmed.used or confirmed.number != wanted or !std.mem.eql(u8, &confirmed.space, &space.id)) return stale;
+                confirmed.used = true;
+                return .{ .work = .{ .remove = .{ .space = space.id, .proof = confirmed.proof } } };
+            },
             .spaces => |read| return .{ .work = .{ .spaces = .{ .fresh = read.fresh } } },
             .files => |id| return .{ .work = .{ .files = id } },
             .file => |ref| return .{ .work = .{ .file = ref } },
@@ -228,6 +320,14 @@ pub const Runtime = struct {
                 };
                 writeFiles(writer, request_id, files) catch return error.OutOfMemory;
             },
+            .change => |change| writeChange(writer, request_id, change, self.credentials.?) catch return error.OutOfMemory,
+            .removal => |removal| {
+                const proof = try self.allocator.dupe(u8, removal.proof);
+                self.dropConfirmation();
+                self.last_number += 1;
+                self.confirmation = .{ .number = self.last_number, .space = removal.space, .proof = proof };
+                writeRemoval(writer, request_id, self.confirmation.?.number, removal) catch return error.OutOfMemory;
+            },
             .file => |content| {
                 const hidden = content == .text and self.credentials.?.contains(content.text.body);
                 writeContent(writer, request_id, if (hidden) .none else content) catch return error.OutOfMemory;
@@ -253,7 +353,7 @@ pub const Runtime = struct {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         errdefer arena.deinit();
         const entries = try arena.allocator().alloc(Entry, shown.len);
-        for (shown, entries) |space, *entry| entry.* = .{
+        for (shown, entries) |space, *listed| listed.* = .{
             .id = space.id,
             .name = try arena.allocator().dupe(u8, space.name),
             .shared = space.shared,
@@ -262,7 +362,8 @@ pub const Runtime = struct {
             .searchable = space.searchable,
         };
         const of = try arena.allocator().dupe(u8, account);
-        self.forget();
+        follow(self, account);
+        if (self.listed) |*listed| listed.arena.deinit();
         self.listed = .{ .arena = arena, .account = of, .spaces = entries };
         return shown;
     }
@@ -296,6 +397,48 @@ pub const Runtime = struct {
         try json.endObject();
     }
 
+    fn writeUpload(context: *anyopaque, writer: *std.Io.Writer, request_id: u64, latest: ?upload.View) std.Io.Writer.Error!void {
+        var json = try open(writer, request_id, "upload");
+        if (latest) |view| {
+            try json.beginObject();
+            try json.objectField("id");
+            try json.print("\"{d}\"", .{view.id});
+            try json.objectField("spaceId");
+            try json.write(view.space);
+            try json.objectField("running");
+            try json.write(view.running);
+            try json.objectField("items");
+            try json.beginArray();
+            for (view.items) |item| try json.write(.{
+                .name = item.name,
+                .status = item.result.status,
+                .reason = item.result.reason,
+                .message = shownWords(item.result.message, owner(context).credentials.?),
+            });
+            try json.endArray();
+            try json.endObject();
+        } else try json.write(null);
+        try json.endObject();
+    }
+
+    fn recordUpload(context: *anyopaque, items: []const upload.Item) void {
+        const self = owner(context);
+        var counts: std.enums.EnumFieldStruct(upload.Status, usize, 0) = .{};
+        for (items) |item| {
+            if (item.fault) |fault| self.record(fault, false);
+            switch (item.result.status) {
+                inline else => |status| @field(counts, @tagName(status)) += 1,
+            }
+        }
+        const sink = self.log_sink orelse return;
+        sink.record(if (counts.failed == 0) .info else .warn, .@"knowledge.upload_finished", .{
+            .added = counts.added,
+            .skipped = counts.skipped,
+            .failed = counts.failed,
+            .stopped = counts.stopped,
+        });
+    }
+
     fn record(self: *const Runtime, fault: service.Fault, failed: bool) void {
         // Stopped with the request it belonged to.
         if (fault.err == error.Cancelled) return;
@@ -314,9 +457,7 @@ pub const Runtime = struct {
     }
 };
 
-fn trimmed(name: []const u8) []const u8 {
-    return std.mem.trim(u8, name, " \t\r\n");
-}
+const trimmed = service.trimmed;
 
 /// `{"requestId":…,"state":"ready",<field>:` of an answer.
 fn open(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writer.Error!std.json.Stringify {
@@ -334,6 +475,45 @@ fn begin(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writ
     var json = try open(writer, request_id, field);
     try json.beginArray();
     return json;
+}
+
+/// What the service said, unless it repeats a key the Host knows.
+fn shownWords(words: []const u8, credentials: CredentialCheck) ?[]const u8 {
+    return if (words.len == 0 or credentials.contains(words)) null else words;
+}
+
+fn writeChange(writer: *std.Io.Writer, request_id: u64, change: changes.Change, credentials: CredentialCheck) std.Io.Writer.Error!void {
+    var json = try open(writer, request_id, "change");
+    try json.write(.{ .outcome = std.meta.activeTag(change), .message = if (change == .refused) shownWords(change.refused, credentials) else null });
+    try json.endObject();
+}
+
+fn writeRemoval(writer: *std.Io.Writer, request_id: u64, number: u64, removal: changes.Removal) std.Io.Writer.Error!void {
+    var json = try open(writer, request_id, "removal");
+    try json.beginObject();
+    try json.objectField("confirmation");
+    try json.print("\"{d}\"", .{number});
+    try json.objectField("files");
+    try json.write(removal.files);
+    try json.objectField("subscribers");
+    try json.write(removal.subscribers);
+    try json.endObject();
+    try json.endObject();
+}
+
+/// Files the user picked, numbered from `first` on.
+pub fn writePicked(writer: *std.Io.Writer, request_id: u64, first: u64, files: anytype) std.Io.Writer.Error!void {
+    var json = try begin(writer, request_id, "picked");
+    for (files, first..) |file, number| {
+        try json.beginObject();
+        try json.objectField("id");
+        try json.print("\"{d}\"", .{number});
+        try json.objectField("name");
+        try json.write(file.name);
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
 }
 
 fn writeSpaces(writer: *std.Io.Writer, request_id: u64, spaces: []const service.Space) std.Io.Writer.Error!void {
@@ -446,6 +626,8 @@ const whole_service: []const service.testing.Answer = &.{
     \\{"success":true,"data":{"path":"p.png","kind":"image","exists":true}}
     },
     .{ .path = "scope-file?w=1200&path=p.png", .body = "GIF89a" },
+    .{ .path = "/me/subscriptions/" ++ service.testing.shared_id, .status = 409, .body = "{\"detail\":\"Name taken\"}" },
+    .{ .path = "/me/knowledge-bases/" ++ service.testing.own_id, .body = "{\"success\":true,\"data\":{\"confirmed\":false,\"file_count\":3,\"subscribers\":2,\"confirm_token\":\"9.ab\"}}" },
 };
 
 test "knowledge: the answers the Renderer decodes, from the service's own" {
@@ -465,6 +647,22 @@ test "knowledge: the answers the Renderer decodes, from the service's own" {
     var refusal: std.Io.Writer.Allocating = .init(harness.arena.allocator());
     try writeRefusal(&refusal.writer, 6, .signed_out);
     try std.testing.expectEqualStrings(lines.next().?, refusal.written());
+    script.count = 0;
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 7, .{ .remove = .{ .space = service.parseId(service.testing.shared_id).?, .confirmation = null } }));
+    // Reading the files and asking what a deletion takes have one address.
+    script.answers = whole_service[whole_service.len - 1 ..];
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 8, .{ .remove = .{ .space = space, .confirmation = null } }));
+    const items = [_]upload.Item{
+        .{ .name = "docs/a.pdf", .result = .{ .status = .added } },
+        .{ .name = "b.pdf", .result = .{ .status = .failed, .reason = .uncertain } },
+        .{ .name = "https://example.com/", .result = .{ .status = .failed, .message = "No such page" } },
+    };
+    var picked: std.Io.Writer.Allocating = .init(harness.arena.allocator());
+    try writePicked(&picked.writer, 9, 4, items[0..1]);
+    try std.testing.expectEqualStrings(lines.next().?, picked.written());
+    var batch: std.Io.Writer.Allocating = .init(harness.arena.allocator());
+    try Management.writeUpload(&batch.writer, 10, harness.runtime.management(testing.credentials), .{ .id = 2, .space = space, .running = false, .items = &items });
+    try std.testing.expectEqualStrings(lines.next().?, batch.written());
     try std.testing.expectEqual(null, lines.next());
     try std.testing.expectEqual(0, harness.records.count);
 }
@@ -539,6 +737,92 @@ test "knowledge: text with a key the Host knows is not shown" {
     const listed = try harness.ask(&script, 1, .{ .files = space });
     try std.testing.expect(std.mem.indexOf(u8, listed, "\"a.md\"") != null and std.mem.indexOf(u8, listed, testing.key) == null);
     try std.testing.expectEqualStrings("{\"requestId\":\"2\",\"state\":\"ready\",\"content\":null}", try harness.ask(&script, 2, .{ .file = .{ .space = space, .path = "a.md" } }));
+}
+
+/// The user's list, which every change is about.
+fn listFirst(harness: *Harness, script: *service.testing.Service) !void {
+    _ = try harness.ask(script, 1, .{ .spaces = .{ .fresh = false } });
+    script.count = 0;
+}
+const list_answer: service.testing.Answer = .{ .path = "/me/knowledge-bases", .body = service.testing.spaces_body };
+
+test "knowledge: a space is deleted only with the confirmation the user was shown, and once" {
+    var harness: Harness = .{};
+    defer harness.deinit();
+    var script: service.testing.Service = .{ .answers = &.{
+        list_answer,
+        .{ .path = service.testing.own_id, .body = "{\"success\":true,\"data\":{\"confirmed\":false,\"file_count\":3,\"subscribers\":2,\"confirm_token\":\"9.ab\"}}" },
+        .{ .path = "?confirm_token=9.ab", .body = "{\"success\":true,\"data\":{\"confirmed\":true,\"deleted\":true}}" },
+    } };
+    try listFirst(&harness, &script);
+    const own = service.parseId(service.testing.own_id).?;
+    const port = harness.runtime.management(testing.credentials);
+    // Nothing was shown yet, so nothing can be confirmed.
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 1 } }).refused);
+    try std.testing.expectEqualStrings("{\"requestId\":\"2\",\"state\":\"ready\",\"removal\":{\"confirmation\":\"1\",\"files\":3,\"subscribers\":2}}", try harness.ask(&script, 2, .{ .remove = .{ .space = own, .confirmation = null } }));
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 2 } }).refused);
+    try std.testing.expectEqual(1, script.count);
+    try std.testing.expectEqualStrings("{\"requestId\":\"3\",\"state\":\"ready\",\"change\":{\"outcome\":\"done\",\"message\":null}}", try harness.ask(&script, 3, .{ .remove = .{ .space = own, .confirmation = 1 } }));
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 1 } }).refused);
+    // Once it is on its way it is used, whatever comes of it.
+    _ = try harness.ask(&script, 4, .{ .remove = .{ .space = own, .confirmation = null } });
+    try std.testing.expect(port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 2 } }) == .work);
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 2 } }).refused);
+    // Another account confirms nothing of this one's.
+    _ = try harness.ask(&script, 4, .{ .remove = .{ .space = own, .confirmation = null } });
+    port.follow("8");
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "8" }, .{ .remove = .{ .space = own, .confirmation = 3 } }).refused);
+}
+
+test "knowledge: a change nobody answered for is said to be open, and is not sent again" {
+    const create: Request = .{ .create = .{ .name = "New", .description = "" } };
+    const outcome = "{\"requestId\":\"2\",\"state\":\"ready\",\"change\":{\"outcome\":";
+    for ([_]struct { service.testing.Answer, []const u8 }{
+        .{ .{ .path = "/me/knowledge-bases", .err = error.Timeout, .sent = true }, outcome ++ "\"uncertain\",\"message\":null}}" },
+        .{ .{ .path = "/me/knowledge-bases", .status = 502 }, outcome ++ "\"uncertain\",\"message\":null}}" },
+        // Nothing left this computer.
+        .{ .{ .path = "/me/knowledge-bases", .err = error.Network }, "{\"requestId\":\"2\",\"state\":\"unavailable\"}" },
+        .{ .{ .path = "/me/knowledge-bases", .status = 409, .body = "{\"detail\":\"Name taken\"}" }, outcome ++ "\"refused\",\"message\":\"Name taken\"}}" },
+        // Not when they repeat what let the request in.
+        .{ .{ .path = "/me/knowledge-bases", .status = 409, .body = "{\"detail\":\"Not with " ++ service.testing.Service.token ++ "\"}" }, outcome ++ "\"refused\",\"message\":null}}" },
+        .{ .{ .path = "/me/knowledge-bases", .status = 413, .body = "{\"detail\":{\"code\":\"x\",\"message\":\"No space\"}}" }, outcome ++ "\"refused\",\"message\":\"No space\"}}" },
+    }) |case| {
+        var harness: Harness = .{};
+        defer harness.deinit();
+        var script: service.testing.Service = .{ .answers = &.{case[0]} };
+        try std.testing.expectEqualStrings(case[1], try harness.ask(&script, 2, create));
+        try std.testing.expectEqual(1, script.count);
+    }
+}
+
+test "knowledge: a space is changed only where its id proves it is the one meant" {
+    const own = service.parseId(service.testing.own_id).?;
+    const edit: Request = .{ .edit = .{ .space = own, .draft = .{ .name = "Renamed", .description = "Why" } } };
+    for ([_][]const u8{ service.testing.package_body, "{\"success\":true,\"data\":{\"uuid\":\"" ++ service.testing.shared_id ++ "\"}}" }, 0..) |package, other| {
+        var harness: Harness = .{};
+        defer harness.deinit();
+        var script: service.testing.Service = .{ .answers = &.{
+            list_answer,
+            .{ .path = "/me/session", .body = service.testing.session_body },
+            .{ .path = "/api/scopes", .body = service.testing.named_scopes_body },
+            .{ .path = "/api/scopes/entity%3A1/resource-package", .body = package },
+            .{ .path = "/api/scopes/entity%3A1", .body = "{}" },
+        } };
+        try listFirst(&harness, &script);
+        const answered = try harness.ask(&script, 2, edit);
+        if (other == 0) {
+            try std.testing.expect(std.mem.indexOf(u8, answered, "\"done\"") != null);
+            try std.testing.expect(script.asked[3].method == .patch and script.asked[3].session);
+            try std.testing.expectEqualStrings("{\"name\":\"Renamed\",\"desc\":\"Why\"}", script.lastBody());
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, answered, "\"refused\"") != null);
+            try std.testing.expectEqual(3, script.count);
+        }
+        // Someone else's is not the user's to change.
+        const port = harness.runtime.management(testing.credentials);
+        const shared = service.parseId(service.testing.shared_id).?;
+        try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .edit = .{ .space = shared, .draft = .{ .name = "x", .description = "" } } }).refused);
+    }
 }
 
 test "knowledge: a space with more files than one answer holds says how many are left out" {

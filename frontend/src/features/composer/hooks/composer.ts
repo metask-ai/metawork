@@ -1117,8 +1117,9 @@ export function useComposer(input: ComposerInput) {
   async function startWithPrompt(prompt: string) {
     if (bridgeUnavailable) return;
     const draft = await newTaskDrafts.loadDraft(unscopedNewTaskDraftId);
-    // A Skill's draft has no message to begin: it only opens.
-    if (draft.kind !== "skill")
+    // A Skill's draft has no message to begin, and one that begins so
+    // already needs no more: it only opens.
+    if (draft.kind !== "skill" && !draft.text.startsWith(prompt))
       newTaskDrafts.setDraft(unscopedNewTaskDraftId, {
         ...draft,
         text: prompt + draft.text,

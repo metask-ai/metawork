@@ -256,7 +256,10 @@ test("Knowledge materials validate links and emit a selection without simulating
   const submissions = [];
   renderKnowledge({
     spaces: [readingSpace],
-    actions: { addMaterials: (...args) => submissions.push(args) },
+    actions: {
+      addMaterials: (...args) => submissions.push(args),
+      organize: true,
+    },
   });
   fireEvent.click(screen.getByRole("button", { name: "Open Reference" }));
   fireEvent.click(screen.getByRole("button", { name: "Add materials" }));
