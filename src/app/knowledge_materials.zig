@@ -62,11 +62,12 @@ const Walk = struct {
         try self.add(path, std.fs.path.basename(path));
     }
 
-    /// Every file under `root`, named from the folder on. What begins with a
-    /// dot is the system's or a tool's, and a link may lead anywhere: neither
-    /// is taken.
+    /// Every file under `root`, named from the folder on. A disk gives them in
+    /// any order; the user sees them by name. What begins with a dot is the
+    /// system's or a tool's, and a link may lead anywhere: neither is taken.
     fn addFolder(self: *Walk, root: []const u8) !void {
         const io = self.owner.io;
+        const first = self.files.items.len;
         var dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walkSelectively(self.arena);
@@ -80,6 +81,11 @@ const Walk = struct {
             if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
             try self.add(try std.fs.path.join(self.arena, &.{ root, entry.path }), name);
         }
+        std.mem.sort(Source, self.files.items[first..], {}, struct {
+            fn lessThan(_: void, a: Source, b: Source) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lessThan);
     }
 
     fn add(self: *Walk, path: []const u8, name: []const u8) !void {

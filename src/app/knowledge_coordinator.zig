@@ -537,12 +537,14 @@ const Uploads = struct {
     const added: service.testing.Answer = .{ .path = path, .body = "{\"success\":true,\"data\":{\"files\":[{\"status\":\"added\"}]}}" };
 
     /// The user has the list open and picked the folder `docs`, whose files
-    /// are the numbers 1 and 2.
+    /// are the numbers 1 and 2 by their names, though a disk may give the
+    /// folder `a` before `a.txt`.
     fn init(self: *Uploads) !void {
         self.harness.init();
         self.tmp = testing.tmpDir(.{});
         try self.tmp.dir.createDirPath(testing.io, "docs/.git");
-        for ([_][]const u8{ "docs/a.txt", "docs/.git/config", "docs/b.txt" }) |name|
+        try self.tmp.dir.createDirPath(testing.io, "docs/a");
+        for ([_][]const u8{ "docs/a.txt", "docs/.git/config", "docs/a/b.txt" }) |name|
             try self.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "text" });
         try self.harness.read(1, list);
         self.harness.finishOne();
@@ -552,7 +554,7 @@ const Uploads = struct {
         const len = try self.tmp.dir.realPathFile(testing.io, "docs", &buffer);
         dialog.completion.result_fn(dialog.completion.context, dialog.operation, .{ .files = .{ .paths = buffer[0..len], .count = 1 } });
         self.harness.finishOne();
-        try self.harness.expectAnswer("\"picked\":[{\"id\":\"1\",\"name\":\"docs/a.txt\"},{\"id\":\"2\",\"name\":\"docs/b.txt\"}]");
+        try self.harness.expectAnswer("\"picked\":[{\"id\":\"1\",\"name\":\"docs/a.txt\"},{\"id\":\"2\",\"name\":\"docs/a/b.txt\"}]");
     }
 
     fn deinit(self: *Uploads) void {
@@ -592,7 +594,7 @@ test "knowledge upload: a file that is refused keeps none of the others, and whe
     uploads.harness.aggregate.log_sink = records.sink();
     try uploads.begin();
     const answered = try uploads.outcome();
-    try testing.expect(std.mem.indexOf(u8, answered, "{\"name\":\"docs/a.txt\",\"status\":\"failed\",\"reason\":null,\"message\":\"No space\"},{\"name\":\"docs/b.txt\",\"status\":\"added\"") != null);
+    try testing.expect(std.mem.indexOf(u8, answered, "{\"name\":\"docs/a.txt\",\"status\":\"failed\",\"reason\":null,\"message\":\"No space\"},{\"name\":\"docs/a/b.txt\",\"status\":\"added\"") != null);
     try testing.expect(std.mem.indexOf(u8, answered, service.testing.upload_secret) == null);
     try testing.expectEqual(1, records.count);
     try records.expect(0, .@"knowledge.upload_finished", .warn, .{ .added = 1, .skipped = 0, .failed = 1, .stopped = 0 });
@@ -632,6 +634,6 @@ test "knowledge upload: once stopped, or with another account, the next file doe
         try testing.expect(uploads.harness.stopped_request);
         // Nothing went after the list, and the other account hears of nothing.
         try testing.expectEqual(1, uploads.harness.script.count);
-        try testing.expect(std.mem.indexOf(u8, answered, if (stopped) "\"docs/b.txt\",\"status\":\"stopped\"" else "\"upload\":null") != null);
+        try testing.expect(std.mem.indexOf(u8, answered, if (stopped) "\"docs/a/b.txt\",\"status\":\"stopped\"" else "\"upload\":null") != null);
     }
 }
