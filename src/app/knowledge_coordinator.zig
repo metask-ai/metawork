@@ -271,7 +271,7 @@ pub const Coordinator = struct {
         for (self.jobs) |entry| if (entry) |job| {
             if (job.request == .search) under_way += 1;
         };
-        while (under_way < max_searches) : (under_way += 1) {
+        while (under_way < max_searches and std.mem.indexOfScalar(?*Job, &self.jobs, null) != null) : (under_way += 1) {
             var scratch: std.heap.ArenaAllocator = .init(self.allocator);
             defer scratch.deinit();
             const call = self.searches.take(scratch.allocator()) catch return orelse return;
@@ -287,6 +287,9 @@ pub const Coordinator = struct {
             else => return,
         };
         if (!self.consent.started_fn(self.consent.context, account)) return;
+        // The page is reading it, perhaps after a change the service would
+        // not tell of yet if it was asked like this.
+        for (self.jobs) |entry| if (entry) |job| if (job.request == .spaces and job.asker == .page) return;
         if (!self.management.wantsList(account, std.Io.Clock.boot.now(self.io).toMilliseconds())) return;
         self.begin(.list, account, .{ .spaces = .{ .fresh = false } }, .fromNow(self.io, .{ .raw = work_time, .clock = .boot }));
     }
@@ -303,6 +306,8 @@ pub const Coordinator = struct {
         self.stopped = true;
         self.searches.close();
         for (&self.jobs) |*slot| self.abandon(slot, .superseded);
+        // Before any wait, so that no further file goes meanwhile.
+        self.materials.drop();
         for (&self.jobs) |*slot| if (slot.*) |job| {
             job.thread.?.join();
             job.thread = null;
@@ -845,6 +850,14 @@ test "knowledge requests: the list for the next Runs is read once after signing 
     try testing.expectEqualStrings("Research", ready.spaces[0].name);
     harness.coordinator.drain();
     try testing.expectEqual(1, harness.script.count);
+    // Wanted again, it leaves the page's own reading alone.
+    var gate: std.Io.Event = .unset;
+    harness.gate = &gate;
+    harness.aggregate.asked = null;
+    try harness.read(1, list);
+    harness.coordinator.drain();
+    try testing.expectEqual(null, harness.coordinator.jobs[1]);
+    gate.set(testing.io);
     harness.status = .signed_out;
     harness.coordinator.follow(harness.status);
     try testing.expectEqual(null, try harness.aggregate.forRun(arena.allocator()));

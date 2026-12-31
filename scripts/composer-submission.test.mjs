@@ -4740,6 +4740,7 @@ test("a knowledge space used in a chat begins the new task's draft and keeps wha
       shared: false,
       files: 3,
       state: "ready",
+      searchable: true,
     },
   ];
   for (const [name, answer] of Object.entries({

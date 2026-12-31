@@ -240,7 +240,7 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub const ForRun = struct { account: []const u8, spaces: []const search.Space };
+    pub const ForRun = struct { account: []const u8, spaces: []search.Space };
 
     /// Whose spaces a Run that begins now may search, and which, in `arena`;
     /// null for none. It reads what is there and waits for nothing.
@@ -526,6 +526,7 @@ fn writeSpaces(writer: *std.Io.Writer, request_id: u64, spaces: []const service.
         .shared = space.shared,
         .files = space.files,
         .state = space.state,
+        .searchable = space.searchable,
     });
     try json.endArray();
     try json.endObject();
@@ -577,9 +578,11 @@ pub const testing = struct {
     /// A check that knows one key.
     pub const credentials: CredentialCheck = .{ .context = undefined, .contains_fn = contains };
     pub const key = "sk-known-key";
+    /// It knows this one too, which JSON spells otherwise.
+    pub const quoted_json = "pass\\\"word";
 
     fn contains(_: *anyopaque, text: []const u8) bool {
-        return std.mem.indexOf(u8, text, key) != null;
+        return std.mem.indexOf(u8, text, key) != null or std.mem.indexOf(u8, text, "pass\"word") != null;
     }
 };
 

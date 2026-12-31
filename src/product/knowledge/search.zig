@@ -54,7 +54,7 @@ const search_down = "快速检索暂不可用";
 pub fn perform(worker: *service.Worker, query: Query) service.Error!Found {
     const answer = try worker.ask(struct {
         results: []const struct {
-            text: ?[]const u8 = null,
+            text: []const u8,
             source_file: ?[]const u8 = null,
             section_title: ?[]const u8 = null,
             page: ?std.json.Value = null,
@@ -72,7 +72,7 @@ pub fn perform(worker: *service.Worker, query: Query) service.Error!Found {
         .file = result.source_file orelse "",
         .section = if (result.section_title) |title| if (title.len != 0) title else null else null,
         .page = if (result.page) |page| if (page == .integer) page.integer else null else null,
-        .text = result.text orelse continue,
+        .text = result.text,
     });
     var found: Found = .{ .name = query.name, .passages = passages.items, .rows = null };
     const item = query.item orelse return found;
@@ -81,15 +81,18 @@ pub fn perform(worker: *service.Worker, query: Query) service.Error!Found {
     const tables = try worker.ask(struct { results: []const struct {
         name: ?[]const u8 = null,
         rows: []const std.json.Value,
-        matched: ?u64 = null,
+        matched: ?service.Count = null,
     } }, .table_rows, .{
         .url = try worker.print(service.origin ++ "/api/v2/kb/{s}/query-table?item={f}", .{ &query.space, service.Escaped{ .text = item } }),
         .max_bytes = max_service_bytes,
     });
     var rows: std.ArrayList(Row) = .empty;
     for (tables.results) |table| {
-        for (table.rows) |row| try rows.append(worker.arena, .{ .table = table.name orelse "", .row = row });
-        found.matched += @max(table.matched orelse 0, table.rows.len);
+        for (table.rows) |row| {
+            if (row != .object) return worker.fault(.table_rows, error.InvalidResponse);
+            try rows.append(worker.arena, .{ .table = table.name orelse "", .row = row });
+        }
+        found.matched +|= @max(table.matched orelse 0, table.rows.len);
     }
     found.rows = rows.items;
     return found;
@@ -106,7 +109,7 @@ pub fn write(writer: *std.Io.Writer, arena: Allocator, found: Found, credentials
         for (all) |row| {
             const text = try std.json.Stringify.valueAlloc(arena, row, .{});
             const size = characters(text);
-            if (size > room or credentials.contains(text)) continue;
+            if (size > room or try holdsKey(arena, credentials, text)) continue;
             room -= size;
             left -= size;
             try rows.append(arena, text);
@@ -115,7 +118,7 @@ pub fn write(writer: *std.Io.Writer, arena: Allocator, found: Found, credentials
     var passages: std.ArrayList([]const u8) = .empty;
     for (found.passages) |passage| {
         var text = try encode(arena, passage);
-        if (credentials.contains(text)) continue;
+        if (try holdsKey(arena, credentials, text)) continue;
         var size = characters(text);
         if (size > left) {
             // Only one that is longer than any answer is shown in part.
@@ -165,6 +168,21 @@ fn list(json: *std.json.Stringify, name: []const u8, more: []const u8, items: []
     try json.write(total - items.len);
 }
 
+/// Whether the JSON `text` holds a key the Host knows. JSON puts a backslash
+/// before a quote or a backslash, which would hide a key that has one.
+fn holdsKey(arena: Allocator, credentials: CredentialCheck, text: []const u8) Allocator.Error!bool {
+    const plain = try arena.alloc(u8, text.len);
+    defer arena.free(plain);
+    var len: usize = 0;
+    var at: usize = 0;
+    while (at < text.len) : (at += 1) {
+        if (text[at] == '\\') at += 1;
+        plain[len] = text[at];
+        len += 1;
+    }
+    return credentials.contains(plain[0..len]);
+}
+
 /// The service's text was decoded from JSON, so it is UTF-8.
 fn characters(text: []const u8) usize {
     return std.unicode.utf8CountCodepoints(text) catch text.len;
@@ -201,9 +219,10 @@ const max_subjects = 20;
 const max_subject_characters = 80;
 const max_list_bytes = 16 * 1024;
 
-/// One line for each space, as many as fit. False when there is none. A name
-/// with a key the Host knows is no line, and such a subject is left out.
-pub fn writeList(writer: *std.Io.Writer, arena: Allocator, spaces: []const Space, credentials: CredentialCheck) (std.Io.Writer.Error || Allocator.Error)!bool {
+/// One line for each space, as many as fit, and those spaces: no other may be
+/// searched. A name with a key the Host knows is no line, and such a subject is
+/// left out.
+pub fn writeList(writer: *std.Io.Writer, arena: Allocator, spaces: []Space, credentials: CredentialCheck) (std.Io.Writer.Error || Allocator.Error)![]const Space {
     var bytes: usize = 0;
     var written: usize = 0;
     for (spaces) |*space| {
@@ -215,12 +234,13 @@ pub fn writeList(writer: *std.Io.Writer, arena: Allocator, spaces: []const Space
             .subject = if (about and subject.len != 0 and !credentials.contains(space.subject)) subject else @as(?[]const u8, null),
             .shared_by = if (about and space.shared_by.len != 0) space.shared_by else @as(?[]const u8, null),
         }, .{ .emit_null_optional_fields = false });
-        if (bytes + line.len + 1 > max_list_bytes or credentials.contains(line)) continue;
+        if (bytes + line.len + 1 > max_list_bytes or try holdsKey(arena, credentials, line)) continue;
         try writer.print("{s}\n", .{line});
         bytes += line.len + 1;
+        spaces[written] = space.*;
         written += 1;
     }
-    return written != 0;
+    return spaces[0..written];
 }
 
 /// The one space of `spaces` that `kb` names.
@@ -249,7 +269,7 @@ fn searched(arena: Allocator, answers: []const service.testing.Answer, item: ?[]
 }
 
 const rows_path = "/query-table?item=X%201";
-const two_rows = "{\"success\":true,\"data\":{\"results\":[{\"name\":\"报价\",\"matched\":40,\"rows\":[{\"型号\":\"X 1\",\"价格\":\"199\"},{\"型号\":\"X 10\",\"备注\":\"" ++ known.key ++ "\"}]}]}}";
+const two_rows = "{\"success\":true,\"data\":{\"results\":[{\"name\":\"报价\",\"matched\":40,\"rows\":[{\"型号\":\"X 1\",\"价格\":\"199\"},{\"型号\":\"X 10\",\"备注\":\"" ++ known.quoted_json ++ "\"}]}]}}";
 
 test "knowledge search: passages and whole rows come with where they are, and what is left out is counted" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -268,7 +288,8 @@ test "knowledge search: passages and whole rows come with where they are, and wh
         \\{"knowledge_base":"产品资料","passages":[],"message":"No passages found in this knowledge base."}
     , try searched(arena, &.{.{ .path = "/search", .body = "{\"success\":true,\"data\":{\"results\":[]}}" }}, null));
     try testing.expectError(error.Unavailable, searched(arena, &.{.{ .path = "/search", .body = "{\"success\":true,\"data\":{\"results\":[],\"notice\":\"" ++ search_down ++ "\"}}" }}, null));
-    // Nor is one whose rows could not be read.
+    // Nor is an answer that is not one, or one whose rows could not be read.
+    try testing.expectError(error.InvalidResponse, searched(arena, &.{.{ .path = "/search", .body = "{\"success\":true,\"data\":{\"results\":[{}]}}" }}, null));
     try testing.expectError(error.Unavailable, searched(arena, &.{
         .{ .path = "/search", .body = "{\"success\":true,\"data\":{\"results\":[]}}" },
         .{ .path = rows_path, .status = 502 },
@@ -304,12 +325,13 @@ test "knowledge search: the list names spaces by a short id, tells of at most tw
     spaces[1].name = known.key;
     spaces[2].subject = known.key;
     var output: std.Io.Writer.Allocating = .init(arena);
-    try testing.expect(try writeList(&output.writer, arena, &spaces, known.credentials));
+    const listed = try writeList(&output.writer, arena, &spaces, known.credentials);
     const text = output.written();
     try testing.expect(std.mem.startsWith(u8, text, "{\"id\":\"00000000\",\"name\":\"资料\\n\",\"subject\":\"" ++ "说" ** 80 ++ "\",\"shared_by\":\"Bo\"}\n{\"id\":\"00000002\",\"name\":\"资料\\n\"}\n"));
     try testing.expect(std.mem.endsWith(u8, text, "{\"id\":\"00000021\",\"name\":\"资料\\n\"}\n"));
     try testing.expect(std.mem.indexOf(u8, text, known.key) == null);
-    try testing.expect(named(&spaces, "00000002").? == &spaces[2] and named(&spaces, "00000099") == null);
-    spaces[3].id = spaces[2].id;
-    try testing.expect(named(&spaces, "00000002") == null);
+    // Only what is listed may be searched.
+    try testing.expect(named(listed, "00000002").? == &listed[1] and named(listed, "00000001") == null);
+    spaces[2].id = spaces[1].id;
+    try testing.expect(named(listed, "00000002") == null);
 }

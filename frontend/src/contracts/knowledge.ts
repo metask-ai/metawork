@@ -45,6 +45,8 @@ export type ListedSpace = {
   /** Null when the service did not say. */
   files: number | null;
   state: KnowledgeSpaceState;
+  /** Whether a conversation can search it. */
+  searchable: boolean;
 };
 /** What one space's organized text comes to. */
 export type SpaceMeasure = { id: string; pages: number; bytes: number };
@@ -156,6 +158,7 @@ export function decodeKnowledgeSpaces(value: unknown): KnowledgeSpaces {
         "shared",
         "files",
         "state",
+        "searchable",
       ]);
       return {
         id: stringValue(item.id, `${path}.id`),
@@ -168,6 +171,7 @@ export function decodeKnowledgeSpaces(value: unknown): KnowledgeSpaces {
             ? null
             : nonNegativeNumber(item.files, `${path}.files`),
         state: enumValue(item.state, `${path}.state`, spaceStates),
+        searchable: booleanValue(item.searchable, `${path}.searchable`),
       };
     }),
   }));

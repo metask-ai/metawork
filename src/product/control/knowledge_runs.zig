@@ -60,9 +60,8 @@ pub fn prepare(self: *Runtime) std.mem.Allocator.Error!?OwnedKnowledge {
 fn write(self: *Runtime, run: *Spaces, arena: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
     const found = try self.knowledge.forRun(arena) orelse return null;
     run.account = found.account;
-    run.spaces = found.spaces;
     var section: std.Io.Writer.Allocating = .init(arena);
     section.writer.writeAll(tool.section) catch return error.OutOfMemory;
-    const listed = search.writeList(&section.writer, arena, found.spaces, self.credentialCheck()) catch return error.OutOfMemory;
-    return if (listed) section.written() else null;
+    run.spaces = search.writeList(&section.writer, arena, found.spaces, self.credentialCheck()) catch return error.OutOfMemory;
+    return if (run.spaces.len != 0) section.written() else null;
 }

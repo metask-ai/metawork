@@ -13,12 +13,12 @@ function decodeFound(json: string, path: string) {
   return {
     space: stringValue(found.knowledge_base, path),
     passages: arrayValue(found.passages, path, (entry) => {
-      const { file, section, page, text } = record(entry, path);
+      const { file, section, page, text, cut } = record(entry, path);
       return {
         file: stringValue(file, path),
         section: stringValue(section ?? "", path),
         page: numberValue(page ?? 0, path),
-        text: stringValue(text, path),
+        text: stringValue(text, path) + (cut === true ? "…" : ""),
       };
     }),
     rows: arrayValue(found.rows ?? [], path, (entry) => {

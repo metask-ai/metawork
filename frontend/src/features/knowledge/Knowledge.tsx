@@ -213,7 +213,7 @@ export function Knowledge({
       omittedFiles: opened?.id === space.id ? opened.omitted : 0,
       pages: [],
       unsupplied: ["wiki", "graph"],
-      chatEnabled: space.state !== "unavailable" && space.files !== 0,
+      chatEnabled: space.searchable,
       counts: {
         files: space.files ?? undefined,
         pages: measure?.pages,

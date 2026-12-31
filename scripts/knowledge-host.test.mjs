@@ -177,10 +177,24 @@ function page(answers, account = { state: "authenticated", accountId: "7" }) {
 }
 const refused = (state) => ({ requestId: "1", state });
 
-test("A space is used in a chat by its name", async () => {
-  const { onUse } = page(whole);
+test("A space is used in a chat by its name, once a conversation can search it", async () => {
+  const [own, ...others] = spaces.spaces;
+  const off = { ...own, id: `${own.id.slice(0, -1)}0`, name: "Switched off" };
+  const { onUse } = page({
+    ...whole,
+    "metawork.knowledge.listSpaces": {
+      ...spaces,
+      spaces: [own, { ...off, searchable: false }, ...others],
+    },
+  });
   const card = await screen.findByRole("article", { name: "Research" });
   fireEvent.click(within(card).getByRole("button", { name: "Use in a chat" }));
+  assert.ok(
+    within(screen.getByRole("article", { name: "Switched off" })).getByRole(
+      "button",
+      { name: "Use in a chat" },
+    ).disabled,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Open Research" }));
   fireEvent.click(await screen.findByRole("button", { name: "Add to chat" }));
   assert.deepEqual(
@@ -203,7 +217,9 @@ test("A search in a task reads as the space it searched, and opens to what the m
   const found = readFileSync(
     new URL("../src/product/knowledge/search.fixture", import.meta.url),
     "utf8",
-  ).trim();
+  )
+    .trim()
+    .replace('"text":"两年"', '"text":"两年","cut":true');
   const zh = (id, values) => translate("zh-CN", id, values);
   // While it runs, when it failed and when an older version wrote it.
   const results = [found, null, '{"status":"unavailable"}', "not JSON"];
@@ -255,7 +271,7 @@ test("A search in a task reads as the space it searched, and opens to what the m
   );
   for (const text of [
     "手册.pdf · 保修 · 第 12 页",
-    "两年",
+    "两年…",
     "b.md",
     '见 "手册"',
     "还有 40 条没有列出",
