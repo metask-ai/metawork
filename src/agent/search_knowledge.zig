@@ -60,8 +60,8 @@ pub fn failureJson(allocator: std.mem.Allocator, failure: Failure) std.mem.Alloc
 /// `found` belongs to the allocator the search was given.
 pub const Outcome = union(enum) { found: []const u8, failed: Failure };
 
-/// What one Run may search. The Host may stop a search too, so it is given
-/// the cancellation to request.
+/// What one Run may search. A search ends within the Host's limit, and at
+/// once when it is cancelled.
 pub const Input = struct {
     context: *anyopaque,
     search_fn: *const fn (*anyopaque, std.mem.Allocator, Arguments, *http.Cancellation) Outcome,

@@ -214,6 +214,8 @@ pub const Callback = enum(u16) {
     /// A picture a Run's GenerateImage call names, as `vision_read` answers
     /// one. Since revision 30.
     image_read = 19,
+    /// A Run's SearchKnowledge call. Since revision 38.
+    knowledge_search = 20,
 };
 
 pub const MediaTool = enum { image, video, audio, vision };
@@ -575,6 +577,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .scheduled_tasks => ScheduledTasksCall,
         .memory => MemoryCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
+        .knowledge_search => struct { run_id: u64, args: contract.search_knowledge.Arguments },
         .vision_read, .image_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
@@ -593,6 +596,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .scheduled_tasks => contract.scheduled_tasks.Submitted,
         .memory => contract.manage_memory.Submitted,
         .office_read => contract.read_office.Outcome,
+        .knowledge_search => contract.search_knowledge.Outcome,
         .vision_read, .image_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
@@ -642,6 +646,7 @@ fn MethodRequest(comptime method: Method) type {
             delivery: bool,
             vision: ?VisionRun = null,
             office: bool = false,
+            knowledge: bool = false,
         },
         .begin_run, .cancel_prepared_run, .fail_ui_request_identity_contract => struct { run_id: u64 },
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },

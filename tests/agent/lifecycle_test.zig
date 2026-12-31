@@ -1699,7 +1699,7 @@ test "GenerateImage fixture initializer uses the same fixed tool as product init
     }
     try std.testing.expect(fake_core.image_tool_seen);
     const session = try openSession(runtime);
-    try std.testing.expectEqual(@as(usize, 20), fake_core.last_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 21), fake_core.last_allowed_tool_count);
     try std.testing.expectEqualStrings("GenerateImage", std.mem.sliceTo(&fake_core.last_allowed_tool_names[10], 0));
     const run_id = try session.prepareRun(.{ .text = "ordinary text remains available" });
     var run = try session.beginRun(run_id);
@@ -2585,7 +2585,7 @@ const JobGateway = struct {
     fn prepare(self: *@This(), session: *lifecycle.Session, text: []const u8) !u64 {
         const job = self.input();
         const video = self.tool == .video;
-        return session.prepareRunWithSchedule(.{ .text = text }, null, null, null, if (video) job else null, if (video) null else job, null, null, null, null);
+        return session.prepareRunWithSchedule(.{ .text = text }, null, null, null, if (video) job else null, if (video) null else job, null, null, null, null, null);
     }
     fn coreTool(self: *const @This()) wire.HostToolV1 {
         return if (self.tool == .video) fake_core.video_tool.? else fake_core.audio_tool.?;
@@ -2698,7 +2698,7 @@ test "a video job whose outcome is unknown does not hold back an audio job" {
         runtime.deinit();
     }
     const session = try openSession(runtime);
-    const id = try session.prepareRunWithSchedule(.{ .text = "a clip and its narration" }, null, null, null, videos.input(), audio.input(), null, null, null, null);
+    const id = try session.prepareRunWithSchedule(.{ .text = "a clip and its narration" }, null, null, null, videos.input(), audio.input(), null, null, null, null, null);
     var work: ImageRunWork = .{ .session = session, .id = id };
     const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
     defer {
@@ -5099,7 +5099,7 @@ test "Agent Runtime applies the fixed MetaWork built-in and Host tool surface to
     defer closeSession(session, .session_close) catch {};
 
     const expected = [_][]const u8{
-        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks", "ManageMemory", "GenerateAudio",
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks", "ManageMemory", "GenerateAudio", "SearchKnowledge",
     };
     try std.testing.expectEqual(expected.len, fake_core.last_allowed_tool_count);
     for (expected, 0..) |name, index| {

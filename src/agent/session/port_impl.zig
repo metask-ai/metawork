@@ -261,8 +261,9 @@ const session_vtable: port.SessionPort.VTable = .{
             office: ?contract.read_office.Input,
             scheduled: ?contract.scheduled_tasks.Input,
             memory: ?contract.manage_memory.Input,
+            knowledge: ?contract.search_knowledge.Input,
         ) (surface.Error || std.mem.Allocator.Error)!u64 {
-            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory);
+            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory, knowledge);
         }
     }.call,
     .begin_run_outcome = struct {

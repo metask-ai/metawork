@@ -35,6 +35,7 @@
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
 //!   * `--load-python-runtime` -- the first Session's Run calls
 //!     LoadPythonRuntime, streams its answer as text and completes.
+//!   * `--search-knowledge` -- the same with SearchKnowledge, of one space.
 //!   * `--text-events` -- the first Session's Run streams a text event.
 //!   * `--slow-events` -- the execution half waits before sending each event,
 //!     so a terminal that did not wait for its events would overtake them.
@@ -145,6 +146,7 @@ const Flags = struct {
     starve_refusals: u64 = 0,
     repeated_approval: bool = false,
     load_python_runtime: bool = false,
+    search_knowledge: bool = false,
     complete_after_approval: bool = false,
     lose_mode_reply: bool = false,
     text_events: bool = false,
@@ -197,6 +199,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, "--load-python-runtime")) flags.load_python_runtime = true;
+        if (std.mem.eql(u8, argument, "--search-knowledge")) flags.search_knowledge = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
         if (std.mem.eql(u8, argument, slow_last_frame_flag)) flags.slow_last_frame = true;
@@ -307,6 +310,10 @@ const FakeRuntime = struct {
         }
         if (self.flags.load_python_runtime) {
             lifecycle_fixture.fake_core.setNextPlan(.python_then_complete);
+            lifecycle_fixture.fake_core.input_enabled = true;
+        }
+        if (self.flags.search_knowledge) {
+            lifecycle_fixture.fake_core.setNextPlan(.knowledge_then_complete);
             lifecycle_fixture.fake_core.input_enabled = true;
         }
         if (self.flags.text_events) {
@@ -435,6 +442,7 @@ const FakeRuntime = struct {
         office: ?agent.read_office.Input,
         scheduled: ?agent.ScheduledTasksInput,
         memory: ?agent.ManageMemoryInput,
+        knowledge: ?agent.search_knowledge.Input,
     ) (agent.Error || std.mem.Allocator.Error)!u64 {
         stashed_image = image;
         stashed_delivery = delivery;
@@ -446,7 +454,7 @@ const FakeRuntime = struct {
             // The link carries no waits, and four looks at a job take a minute.
             value.poll_interval_ms = 1;
         }
-        return original_prepare(context, input, image, delivery, mcp, observed_video, audio, vision, office, scheduled, memory);
+        return original_prepare(context, input, image, delivery, mcp, observed_video, audio, vision, office, scheduled, memory, knowledge);
     }
 
     fn observeVideoResponse(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {

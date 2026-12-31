@@ -30,6 +30,7 @@ const mcp_manage = @import("../mcp_manage.zig");
 const scheduled_tasks = @import("../scheduled_tasks.zig");
 const manage_memory = @import("../manage_memory.zig");
 const load_python_runtime = @import("../load_python_runtime.zig");
+const search_knowledge = @import("../search_knowledge.zig");
 const handoff = @import("handoff.zig");
 
 const Error = surface.Error;
@@ -315,6 +316,7 @@ pub const SessionPort = struct {
             ?@import("../read_office.zig").Input,
             ?scheduled_tasks.Input,
             ?manage_memory.Input,
+            ?search_knowledge.Input,
         ) Allocating!u64,
         begin_run_outcome: *const fn (?*anyopaque, u64) BeginRunOutcome,
         cancel_prepared_run: *const fn (?*anyopaque, u64) Error!void,
@@ -493,12 +495,12 @@ pub const SessionPort = struct {
     }
 
     pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?media_job.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
-        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, null, vision, office, null, null);
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, null, vision, office, null, null, null);
     }
 
     /// `memory` given, the Run may use memory; absent, ManageMemory is left
-    /// out of the Run's tools.
-    pub fn prepareRunWithSchedule(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?media_job.Input, audio_input: ?media_job.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input, scheduled: ?scheduled_tasks.Input, memory: ?manage_memory.Input) Allocating!u64 {
+    /// out of the Run's tools. So is SearchKnowledge without `knowledge`.
+    pub fn prepareRunWithSchedule(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?media_job.Input, audio_input: ?media_job.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input, scheduled: ?scheduled_tasks.Input, memory: ?manage_memory.Input, knowledge: ?search_knowledge.Input) Allocating!u64 {
         return self.vtable.prepare_run_with_tools(
             self.context,
             input,
@@ -511,6 +513,7 @@ pub const SessionPort = struct {
             office,
             scheduled,
             memory,
+            knowledge,
         );
     }
 

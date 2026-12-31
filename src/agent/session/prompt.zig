@@ -46,6 +46,9 @@ pub const project_instructions_order: i64 = 10100;
 /// instructions, which rank above it (docs/product-architecture.md, 记忆存储).
 pub const memory_id = "host:memory";
 pub const memory_order: i64 = 9700;
+/// What the Run may search follows its memory.
+pub const knowledge_id = "host:knowledge";
+pub const knowledge_order: i64 = 9800;
 
 const global_preamble =
     "The user wrote these standing instructions for all of their tasks. " ++
@@ -74,13 +77,15 @@ comptime {
         @compileError("an instruction section can exceed the ABI section limit");
     if (surface.max_memory_section_bytes > wire.MAX_PROMPT_SECTION_TEXT_BYTES_V1)
         @compileError("the memory section can exceed the ABI section limit");
+    if (surface.max_knowledge_section_bytes > wire.MAX_PROMPT_SECTION_TEXT_BYTES_V1)
+        @compileError("the knowledge section can exceed the ABI section limit");
     for ([_]std.Target.Os.Tag{ .windows, .macos, .linux }) |os| {
-        var total: usize = 2 * max_instruction_section_bytes + surface.max_memory_section_bytes + guidance.unattended_approval_text.len;
+        var total: usize = 2 * max_instruction_section_bytes + surface.max_memory_section_bytes + surface.max_knowledge_section_bytes + guidance.unattended_approval_text.len;
         const base = baseSectionsFor(os);
         for (base) |section| total += section.text.len;
         if (total > wire.MAX_PROMPT_PROFILE_TEXT_BYTES_V1)
             @compileError("a profile with both instruction sections can exceed the ABI profile limit");
-        if (base.len + 4 > wire.MAX_PROMPT_PROFILE_SECTIONS_V1)
+        if (base.len + 5 > wire.MAX_PROMPT_PROFILE_SECTIONS_V1)
             @compileError("a profile with both instruction sections exceeds the ABI section count");
     }
 }
@@ -90,6 +95,7 @@ pub const Keep = struct {
     global: bool = false,
     project: bool = false,
     memory: bool = false,
+    knowledge: bool = false,
 };
 
 /// The base sections, the unattended section when the Run is unattended,
@@ -103,7 +109,9 @@ pub const Assembly = struct {
     project: ?[]u8 = null,
     /// The memory section, as the caller rendered it.
     memory: ?[]u8 = null,
-    sections: [base_sections.len + 4]wire.PromptSectionV1 = undefined,
+    /// What the Run may search, as the caller rendered it.
+    knowledge: ?[]u8 = null,
+    sections: [base_sections.len + 5]wire.PromptSectionV1 = undefined,
 
     /// The documents must already be valid (`surface.validateInstructions`).
     pub fn init(allocator: std.mem.Allocator, instructions: surface.Instructions) std.mem.Allocator.Error!Assembly {
@@ -112,6 +120,7 @@ pub const Assembly = struct {
         if (instructions.global) |document| value.global = try render(allocator, .global, document);
         if (instructions.project) |document| value.project = try render(allocator, .project, document);
         if (instructions.memory) |text| value.memory = try allocator.dupe(u8, text);
+        if (instructions.knowledge) |text| value.knowledge = try allocator.dupe(u8, text);
         return value;
     }
 
@@ -119,12 +128,13 @@ pub const Assembly = struct {
         if (self.global) |text| self.allocator.free(text);
         if (self.project) |text| self.allocator.free(text);
         if (self.memory) |text| self.allocator.free(text);
+        if (self.knowledge) |text| self.allocator.free(text);
         self.* = undefined;
     }
 
     /// The documents this Assembly can carry.
     pub fn offered(self: *const Assembly) Keep {
-        return .{ .global = self.global != null, .project = self.project != null, .memory = self.memory != null };
+        return .{ .global = self.global != null, .project = self.project != null, .memory = self.memory != null, .knowledge = self.knowledge != null };
     }
 
     /// Valid until the next call or `deinit`. A selection names only
@@ -133,6 +143,7 @@ pub const Assembly = struct {
         std.debug.assert(!keep.global or self.global != null);
         std.debug.assert(!keep.project or self.project != null);
         std.debug.assert(!keep.memory or self.memory != null);
+        std.debug.assert(!keep.knowledge or self.knowledge != null);
         @memcpy(self.sections[0..base_sections.len], base_sections);
         var count: usize = base_sections.len;
         if (self.unattended) {
@@ -141,6 +152,10 @@ pub const Assembly = struct {
         }
         if (keep.memory) {
             self.sections[count] = addition(memory_id, memory_order, self.memory.?);
+            count += 1;
+        }
+        if (keep.knowledge) {
+            self.sections[count] = addition(knowledge_id, knowledge_order, self.knowledge.?);
             count += 1;
         }
         if (keep.global) {
