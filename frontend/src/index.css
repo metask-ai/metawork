@@ -854,7 +854,7 @@ summary::-webkit-details-marker {
   min-height: 0;
   overflow: hidden;
   color: var(--settings-ink);
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-panel-2);
 }
 
 .settings-header,
@@ -877,7 +877,7 @@ summary::-webkit-details-marker {
 
 .settings-header {
   display: grid;
-  grid-template-columns: var(--settings-navigation-track);
+  grid-template-columns: var(--settings-navigation-track) minmax(0, 1fr);
   min-height: 52px;
   padding: 0;
   align-items: center;
@@ -890,8 +890,6 @@ summary::-webkit-details-marker {
   min-width: 0;
   padding: 10px 14px;
   align-items: center;
-  border-right: 1px solid var(--settings-line);
-  background: var(--ui-surface-panel-2);
 }
 
 .settings-layout {
@@ -908,8 +906,6 @@ summary::-webkit-details-marker {
   align-content: start;
   gap: 1px;
   overflow: hidden auto;
-  border-right: 1px solid var(--settings-line);
-  background: var(--ui-surface-panel-2);
 }
 
 .settings-nav a {
@@ -941,6 +937,20 @@ summary::-webkit-details-marker {
   overflow: hidden auto;
   scroll-behavior: smooth;
   scrollbar-gutter: stable;
+}
+
+@media (width > 760px) {
+  /* The top of the content surface shares a row with the Back button. */
+  .settings-header::after {
+    content: "";
+    align-self: stretch;
+    border-top-left-radius: 12px;
+    background: var(--ui-surface-panel);
+  }
+
+  .settings-content {
+    border-bottom-left-radius: 12px;
+  }
 }
 
 .settings-section-heading h2 {
@@ -3700,7 +3710,6 @@ summary::-webkit-details-marker {
     min-height: auto;
     padding: 4px 14px 8px;
     gap: 4px;
-    border-right: 0;
     border-bottom: 1px solid var(--settings-line);
     background: var(--settings-frost);
   }
@@ -3970,7 +3979,6 @@ summary::-webkit-details-marker {
 
   .settings-back-slot {
     padding: 10px 14px 0;
-    border-right: 0;
     background: var(--settings-frost);
   }
 

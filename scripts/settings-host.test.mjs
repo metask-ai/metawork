@@ -552,8 +552,12 @@ test("an automatic workspace root command stays in flight while another section 
   );
 });
 
-test("the General section says in one row whether new Tasks are shared, where, or why not, and nothing when the Host does not", async (ctx) => {
+test("General groups session sharing separately and keeps the sharing state visible with details closed", async (ctx) => {
+  const group = text("settings.session_sharing");
   const title = text("settings.share_new_tasks.title");
+  const summary = text("settings.shared_folder.summary");
+  const help = text("settings.shared_folder.help");
+  const place = "/home/u/.metask/sessions";
   const elsewhere = text("settings.new_tasks_not_shared.title");
   const unusable = text("settings.shared_folder.unusable");
   /** The one row, and whether its switch is on. */
@@ -566,25 +570,46 @@ test("the General section says in one row whether new Tasks are shared, where, o
     [elsewhere, unusable].filter((words) => screen.queryByText(words) !== null);
   const app = await renderSettings(ctx);
   assert.equal(screen.queryByText(title), null);
+  assert.equal(screen.queryByText(group), null);
   app.rerender(toldByHost(({ newTasksShared }) => newTasksShared?.path));
+  assert.deepEqual(
+    screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent),
+    [
+      text("settings.general_basics"),
+      group,
+      text("settings.privacy_diagnostics"),
+    ],
+  );
+  const sharing = within(screen.getByRole("region", { name: group }));
+  sharing.getByRole("switch", { name: title, description: summary });
+  const disclosure = sharing.getByText(
+    text("settings.share_new_tasks.details"),
+  );
+  const details = disclosure.closest("details");
+  assert.equal(details.open, false);
+  assert.equal(sharing.queryByText(place), null);
+  assert.equal(sharing.queryByText(help), null);
+  for (const [locale, warning] of [
+    ["en-US", /keys.*plain text/],
+    ["zh-CN", /密钥.*原样/],
+  ])
+    assert.match(translate(locale, "settings.shared_folder.summary"), warning);
   assert.equal(row().on, true);
   assert.deepEqual(states(), []);
-  const told = within(row().element);
-  told.getByText("/home/u/.metask/sessions");
-  told.getByText(text("settings.shared_folder.summary"));
-  told.getByText(text("settings.shared_folder.keys"));
+  fireEvent.click(disclosure);
+  await within(details).findByText(place);
+  assert.equal(details.open, true);
   // What is started in MetaCodes is not in MetaWork yet, and it is said.
-  told.getByText(text("settings.shared_folder.help"));
-  assert.match(
-    text("settings.shared_folder.help"),
-    /start in MetaCodes do not show/,
-  );
+  within(details).getByText(help);
+  assert.match(help, /start in MetaCodes do not show/);
   // Without a path to show the rest is told all the same.
   app.rerender(
     toldByHost(({ newTasksShared }) => newTasksShared?.path === null),
   );
   assert.equal(row().element.querySelector("code"), null);
-  const place = "/home/u/.metask/sessions";
+  within(details).getByText(help);
+  fireEvent.click(disclosure);
+  await waitFor(() => assert.ok(!sharing.queryByText(help)));
   for (const reason of newTasksNotSharedReasons) {
     // As the Host writes it and the connection reads it.
     const told = toldByHost(
@@ -594,16 +619,24 @@ test("the General section says in one row whether new Tasks are shared, where, o
     app.rerender(told);
     const off = reason === "turned_off";
     assert.equal(row().on, !off);
-    assert.deepEqual(
-      states(),
-      off ? [] : [reason.startsWith("metacodes_") ? elsewhere : unusable],
+    const status = reason.startsWith("metacodes_") ? elsewhere : unusable;
+    assert.deepEqual(states(), off ? [] : [status]);
+    const why = text(`settings.new_tasks_not_shared.${reason}`);
+    sharing.getByRole("switch", {
+      name: title,
+      description: off ? why : status,
+    });
+    assert.equal(sharing.queryByText(summary), null);
+    assert.equal(sharing.queryByText(place), null);
+    fireEvent.click(disclosure);
+    await within(details).findByText(place);
+    if (!off) within(details).getByText(why);
+    within(details).getByText(
+      text(`settings.new_tasks_not_shared.${reason}_help`),
     );
-    const said = within(row().element);
-    said.getByText(text(`settings.new_tasks_not_shared.${reason}`));
-    said.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
-    assert.equal(shown(text("settings.shared_folder.keys")), false);
-    said.getByText(place);
-    assert.equal(said.queryByRole("button"), null);
+    assert.equal(sharing.queryByRole("button"), null);
+    fireEvent.click(disclosure);
+    await waitFor(() => assert.ok(!sharing.queryByText(place)));
   }
   // Nobody knows yet whether it can be used, and a folder on a share never is:
   // nothing is promised of the next Tasks.
@@ -624,13 +657,15 @@ test("the General section says in one row whether new Tasks are shared, where, o
   // With the folder out of use there is no place to name, and none is promised.
   app.rerender({ newTasksNotShared: { reason: "turned_off", path: null } });
   assert.equal(row().on, false);
-  const unplaced = within(row().element);
-  unplaced.getByText(text("settings.new_tasks_not_shared.turned_off_unplaced"));
-  unplaced.getByText(text("settings.new_tasks_not_shared.turned_off_help"));
-  assert.equal(shown(text("settings.new_tasks_not_shared.turned_off")), false);
+  sharing.getByText(text("settings.new_tasks_not_shared.turned_off"));
+  fireEvent.click(disclosure);
+  await within(details).findByText(
+    text("settings.new_tasks_not_shared.turned_off_help"),
+  );
+  assert.equal(details.querySelector("code"), null);
   for (const locale of ["en-US", "zh-CN"])
     assert.doesNotMatch(
-      translate(locale, "settings.new_tasks_not_shared.turned_off_unplaced"),
+      translate(locale, "settings.new_tasks_not_shared.turned_off"),
       /[:：]$/,
     );
   app.rerender({
@@ -639,6 +674,7 @@ test("the General section says in one row whether new Tasks are shared, where, o
   assert.equal(row().element.querySelector("code"), null);
   app.rerender({});
   assert.equal(screen.queryByText(title), null);
+  assert.equal(screen.queryByText(group), null);
 });
 
 test("whether new Tasks are shared is the Host's to record, and the row says so when it could not", async (ctx) => {
