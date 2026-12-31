@@ -579,7 +579,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
         .image_commit => struct { run_id: u64, bytes: []const u8, format: contract.image_generation.Format },
-        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64, left: bool = false },
+        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64, left: ?contract.MediaJobLeft = null },
     };
 }
 

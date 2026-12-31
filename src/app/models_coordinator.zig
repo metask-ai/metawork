@@ -544,7 +544,11 @@ pub const Coordinator = struct {
                 var submitted: ?agent.MediaJobId = null;
                 defer if (submits) self.jobs.?.noteSubmitted(submitted);
                 const response = try self.inner.perform(request, cancellation, buffer);
-                if (submits) submitted = agent.submittedMediaJob(self.jobs.?.kind, std.heap.c_allocator, response);
+                if (submits) {
+                    // Read without the heap: a number the gateway gave is kept.
+                    var memory = std.heap.stackFallback(8 * 1024, std.heap.c_allocator);
+                    submitted = agent.submittedMediaJob(self.jobs.?.kind, memory.get(), response);
+                }
                 if (response.status == 401 and carriesCredential(request)) if (self.unauthorized) |report| if (self.generation) |generation|
                     report.report(generation.current(), .other, .media);
                 return response;
@@ -575,9 +579,9 @@ pub const Coordinator = struct {
                 return .{ .context = self, .commit_fn = commitJob, .leave_fn = leaveJob };
             }
 
-            fn leaveJob(context: *anyopaque, id: *const agent.MediaJobId) void {
+            fn leaveJob(context: *anyopaque, id: *const agent.MediaJobId, left: agent.MediaJobLeft) void {
                 const self: *Owner = @ptrCast(@alignCast(context));
-                if (self.jobs) |*jobs| jobs.note(.{ .left = id.* });
+                if (self.jobs) |*jobs| jobs.note(.{ .left = .{ .id = id.*, .unanswered = left == .unanswered } });
             }
 
             /// Notes whatever decides about the job's file for good: where it
@@ -611,15 +615,16 @@ pub const Coordinator = struct {
         notifier: ?ProbeNotifier,
         mutex: std.Io.Mutex = .init,
         notes: std.ArrayList(product_task.MediaJobNote) = .empty,
-        /// Room `notes` keeps for the jobs being submitted.
+        /// Room `notes` keeps for what is still to be noted.
         reserved: usize = 0,
 
-        /// Takes the room for one job's number before it is submitted.
+        /// Takes the room for one job's number and for what became of it
+        /// before it is submitted.
         fn reserve(self: *JobNotes) std.mem.Allocator.Error!void {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            try self.notes.ensureUnusedCapacity(std.heap.c_allocator, self.reserved + 1);
-            self.reserved += 1;
+            try self.notes.ensureUnusedCapacity(std.heap.c_allocator, self.reserved + 2);
+            self.reserved += 2;
         }
 
         /// Null when the gateway took no job: its room is free again.
@@ -627,7 +632,7 @@ pub const Coordinator = struct {
             {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                self.reserved -= 1;
+                self.reserved -= if (id == null) 2 else 1;
                 self.notes.appendAssumeCapacity(.{ .submitted = .{ .kind = self.kind, .id = id orelse return, .submitted_at_unix_ms = self.nowUnixMs() } });
             }
             if (self.notifier) |notifier| notifier.notify();
@@ -637,7 +642,8 @@ pub const Coordinator = struct {
             {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                self.notes.ensureUnusedCapacity(std.heap.c_allocator, self.reserved + 1) catch return;
+                // Only a second word about one job may find no room kept.
+                if (self.reserved != 0) self.reserved -= 1 else self.notes.ensureUnusedCapacity(std.heap.c_allocator, 1) catch return;
                 self.notes.appendAssumeCapacity(value);
             }
             if (self.notifier) |notifier| notifier.notify();
@@ -1745,8 +1751,10 @@ test "a video Run's jobs are noted as the gateway takes and ends them, and one i
     try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
     _ = run.output.commit_fn(run.output.context, &submitted.id, null, null, &going);
     try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
-    run.output.leave_fn.?(run.output.context, &submitted.id);
-    try std.testing.expectEqualStrings("vid_1", run.takeNote().?.left.view());
+    run.output.leave_fn.?(run.output.context, &submitted.id, .unanswered);
+    const left = run.takeNote().?.left;
+    try std.testing.expect(left.unanswered);
+    try std.testing.expectEqualStrings("vid_1", left.id.view());
     try std.testing.expectEqual(@as(usize, 0), owner.jobs.?.reserved);
 
     // A fetch goes to the tool's own address with the credential of now.

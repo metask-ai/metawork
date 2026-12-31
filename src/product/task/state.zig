@@ -1806,7 +1806,7 @@ pub const MediaJobNote = union(enum) {
     /// There will be no file; the Run was told.
     ended: agent.MediaJobId,
     /// Its call ended first, and makes no more requests about it.
-    left: agent.MediaJobId,
+    left: struct { id: agent.MediaJobId, unanswered: bool },
 };
 
 /// Worker control and the automatic title's state exist only while a Run owns

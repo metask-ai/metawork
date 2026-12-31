@@ -30800,8 +30800,8 @@ const MediaFetchHarness = struct {
         try self.notes.append(std.testing.allocator, .{ .ended = try .init(id) });
     }
 
-    fn left(self: *MediaFetchHarness, id: []const u8) !void {
-        try self.notes.append(std.testing.allocator, .{ .left = try .init(id) });
+    fn left(self: *MediaFetchHarness, id: []const u8, unanswered: bool) !void {
+        try self.notes.append(std.testing.allocator, .{ .left = .{ .id = try .init(id), .unanswered = unanswered } });
     }
 
     fn finish(_: *MediaFetchHarness, control: *Runtime) !void {
@@ -31152,31 +31152,37 @@ test "media fetch: a video its call left is fetched while the Run goes on, joins
     try harness.submitted("video_two");
     try harness.settle(&control);
     try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
-    // Asked about at once, the other one not at all.
-    try harness.left("video_one");
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") != null);
+    // Asked about at once, the other one not at all. Its call had no answer
+    // about it, and asking again so soon brings none.
+    harness.answer = .refused_download;
+    try harness.left("video_one", true);
     try harness.settle(&control);
-    try std.testing.expectEqual([3]usize{ 0, 1, 0 }, harness.requests());
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
     try MediaFetchHarness.expectView(&control, unanswered_one_video);
     harness.answer = .pending;
     try harness.tick(&control, 30_000);
     try MediaFetchHarness.expectView(&control, making_one_video);
-    // Asked too often says nothing of the job.
     harness.answer = .refused_download;
     try harness.tick(&control, 30_000);
     try MediaFetchHarness.expectView(&control, making_one_video);
+    harness.answer = .unreachable_gateway;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, unanswered_one_video);
     harness.answer = .done;
     try harness.tick(&control, 30_000);
-    try std.testing.expectEqual([3]usize{ 0, 4, 2 }, harness.requests());
+    try std.testing.expectEqual([3]usize{ 0, 5, 3 }, harness.requests());
     try std.testing.expect(!run.event_stream_finalized);
     try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
     try std.testing.expectEqualStrings("generated-videos/video-1.mp4", run.outputs.items[0].locator);
     try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
     try MediaFetchHarness.expectView(&control, null);
     try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") != null);
     try harness.ended("video_two");
     try harness.finish(&control);
     for (0..2) |_| try harness.tick(&control, 30_000);
-    try std.testing.expectEqual([3]usize{ 0, 4, 2 }, harness.requests());
+    try std.testing.expectEqual([3]usize{ 0, 5, 3 }, harness.requests());
     try std.testing.expectEqual(@as(usize, 1), harness.saved_files.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
 }

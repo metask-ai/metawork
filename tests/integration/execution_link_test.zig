@@ -2977,9 +2977,9 @@ const RecordingEffects = struct {
         return .{ .saved = agent.MediaJobReceipt.init("videos/a.mp4", 1024) catch unreachable };
     }
 
-    fn leaveVideo(context: *anyopaque, id: *const agent.MediaJobId) void {
+    fn leaveVideo(context: *anyopaque, id: *const agent.MediaJobId, left: agent.MediaJobLeft) void {
         std.debug.assert(std.mem.eql(u8, id.view(), "vid_1"));
-        of(context).video_left = true;
+        of(context).video_left = left == .unanswered;
     }
 };
 

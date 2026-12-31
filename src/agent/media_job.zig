@@ -141,8 +141,11 @@ pub const Output = struct {
     commit_fn: *const fn (*anyopaque, *const Id, ?*std.Io.Reader, ?u64, *const http.Cancellation) Outcome,
     /// Leaves the job to the Host: its call ended without the file and makes
     /// no more requests about it.
-    leave_fn: ?*const fn (*anyopaque, *const Id) void = null,
+    leave_fn: ?*const fn (*anyopaque, *const Id, Left) void = null,
 };
+
+/// What the last look of a call that left its job came to.
+pub const Left = enum { making, unanswered };
 
 pub const Receipt = struct {
     path: [delivery.Receipt.max_path_bytes]u8 = @splat(0),
@@ -501,7 +504,6 @@ fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked
     // need not. What the output refused it knows already.
     if (outcome == .failed) switch (outcome.failed) {
         .provider_rejected, .invalid_response => _ = input.output.commit_fn(input.output.context, &job.id, null, null, &call.cancellation),
-        .submitted => if (input.output.leave_fn) |leave| leave(input.output.context, &job.id),
         else => {},
     };
     return outcome;
@@ -522,7 +524,9 @@ fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call:
             .unknown_job, .unanswered => unanswered += 1,
         }
     }
-    return .{ .failed = if (call.stopped()) .cancelled else .submitted };
+    if (call.stopped()) return .{ .failed = .cancelled };
+    if (input.output.leave_fn) |leave| leave(input.output.context, id, if (unanswered == 0) .making else .unanswered);
+    return .{ .failed = .submitted };
 }
 
 /// What one look at a job came to.
@@ -558,7 +562,7 @@ fn look(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: In
 }
 
 fn lookOnce(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, call: ?*images.Call) Look {
-    const buffer = allocator.alloc(u8, max_json_bytes) catch return .pending;
+    const buffer = allocator.alloc(u8, max_json_bytes) catch return .unanswered;
     defer {
         std.crypto.secureZero(u8, buffer);
         allocator.free(buffer);
@@ -577,7 +581,7 @@ fn lookOnce(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input
     var url_storage: [images.max_image_url_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &url_storage);
     const url = fileAddress(tool, allocator, input, id, job.body, &url_storage) catch |err|
-        return if (err == error.OutOfMemory) .pending else .{ .lost = .invalid_response };
+        return if (err == error.OutOfMemory) .unanswered else .{ .lost = .invalid_response };
     // The gateway refuses a second request about one job within 3 s, and a
     // file it serves itself is such a request. A look that asked for it at
     // once would be refused, and so would every look after it.

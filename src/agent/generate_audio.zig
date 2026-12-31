@@ -114,8 +114,9 @@ const Fixture = struct {
     commits: usize = 0,
     /// Whether the output was told that the job ended without a file.
     ended: bool = false,
-    /// What had been asked and downloaded as the job was left to the Host.
-    left: ?[2]usize = null,
+    /// What had been asked and downloaded as the job was left to the Host, and
+    /// what the call's last look came to.
+    left: ?struct { [2]usize, media_job.Left } = null,
     /// The call runs out of time as its file is saved.
     expires_as_it_is_saved: bool = false,
 
@@ -220,10 +221,10 @@ const Fixture = struct {
         return .{ .saved = media_job.Receipt.init("generated-audio/a.mp3", self.saved.items.len) catch unreachable };
     }
 
-    fn leave(context: *anyopaque, id: *const media_job.Id) void {
+    fn leave(context: *anyopaque, id: *const media_job.Id, last: media_job.Left) void {
         const self: *Fixture = @ptrCast(@alignCast(context));
         std.debug.assert(self.left == null and std.mem.eql(u8, id.view(), "aud_1"));
-        self.left = .{ self.queried, self.downloaded };
+        self.left = .{ .{ self.queried, self.downloaded }, last };
     }
 
     /// One look from outside the call.
@@ -360,7 +361,12 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         const taken = case.created == null;
         try std.testing.expectEqual(taken and (done.outcome.failed == .provider_rejected or done.outcome.failed == .invalid_response), fixture.ended);
         // One left to the Host is left once, after the call's last request.
-        try std.testing.expectEqual(if (done.outcome.failed == .submitted) [2]usize{ fixture.queried, fixture.downloaded } else null, fixture.left);
+        try std.testing.expectEqual(done.outcome.failed == .submitted, fixture.left != null);
+        if (fixture.left) |left| {
+            try std.testing.expectEqual([2]usize{ fixture.queried, fixture.downloaded }, left[0]);
+            // Four looks learned nothing, or the call ran out of time.
+            try std.testing.expectEqual(@as(media_job.Left, if (fixture.queried == 4) .unanswered else .making), left[1]);
+        }
     }
 }
 

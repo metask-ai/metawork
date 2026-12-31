@@ -168,6 +168,7 @@ pub const MediaJobKind = media_job.Kind;
 pub const MediaJobId = media_job.Id;
 pub const MediaJobFailure = media_job.Failure;
 pub const MediaJobLook = media_job.Look;
+pub const MediaJobLeft = media_job.Left;
 pub const MediaJobEvidence = media_job.Evidence;
 pub const submittedMediaJob = media_job.submitted;
 pub const fetchMediaJob = media_job.fetch;

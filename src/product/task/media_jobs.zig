@@ -80,7 +80,11 @@ pub fn takeNotes(self: *Runtime, run: *task_state.RunRecord) void {
                     continue;
                 },
                 .ended => |*id| _ = run.media_jobs.orderedRemove(indexOf(run, id) orelse continue),
-                .left => |*id| run.media_jobs.items[indexOf(run, id) orelse continue].left = true,
+                .left => |*left| {
+                    const job = &run.media_jobs.items[indexOf(run, &left.id) orelse continue];
+                    job.left = true;
+                    job.unanswered = left.unanswered;
+                },
             }
             changed(self, run);
         }

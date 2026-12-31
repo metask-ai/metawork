@@ -1965,7 +1965,7 @@ const RunEffects = struct {
                 return answer.value;
             }
 
-            fn leave(context: *anyopaque, id: *const contract.MediaJobId) void {
+            fn leave(context: *anyopaque, id: *const contract.MediaJobId, left: contract.MediaJobLeft) void {
                 const self = sideOf(context).effects;
                 var answer = callBack(self.server, .media_job_commit, self.handle, .{
                     .run_id = self.run_id,
@@ -1973,7 +1973,7 @@ const RunEffects = struct {
                     .job_id = id.view(),
                     .bytes = null,
                     .length = null,
-                    .left = true,
+                    .left = left,
                 }, null) orelse return;
                 answer.deinit();
             }
