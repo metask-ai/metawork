@@ -12,6 +12,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   agentCoreLocation,
+  agentCorePackage,
   resolveAgentCorePackage,
 } from "./agentcore-package.mjs";
 import {
@@ -30,10 +31,10 @@ async function fixture(t, targetId) {
   await writeFile(
     path.join(repository, "package.json"),
     JSON.stringify({
-      devDependencies: { "@zogien/agent-sdk": "1.0.0-fork.1" },
+      devDependencies: { [agentCorePackage]: "1.0.0" },
     }),
   );
-  const manifest = { version: "1.0.0-fork.1", target: { id, zig_target: id } };
+  const manifest = { version: "1.0.0", target: { id, zig_target: id } };
   await writeFile(path.join(root, "manifest.json"), JSON.stringify(manifest));
   return { repository, root, id, prefix, manifest, repair };
 }
@@ -41,17 +42,12 @@ async function fixture(t, targetId) {
 for (const targetId of [undefined, crossTarget]) {
   test(`reports the installed and required versions and npm repair command (${targetId ?? "host"})`, async (t) => {
     const { repository, root, manifest, repair } = await fixture(t, targetId);
-    manifest.version = "0.9.0-fork.2";
+    manifest.version = "0.9.0";
     await writeFile(path.join(root, "manifest.json"), JSON.stringify(manifest));
     await assert.rejects(
       resolveAgentCorePackage(repository, { targetId }),
       (error) => {
-        for (const text of [
-          "0.9.0-fork.2",
-          "1.0.0-fork.1",
-          manifest.target.id,
-          repair,
-        ])
+        for (const text of ["0.9.0", "1.0.0", manifest.target.id, repair])
           assert.ok(error.message.includes(text), error.message);
         return true;
       },
@@ -73,6 +69,95 @@ test("unsupported targets fail before selecting an installation directory", () =
   assert.throws(
     () => agentCoreLocation(".", "x86_64-windows-gnu"),
     /unsupported AgentCore target/,
+  );
+});
+
+test("aarch64-windows-msvc rejects missing, placeholder, and wrong-architecture packages without fallback", async (t) => {
+  const targetId = "aarch64-windows-msvc";
+  const { repository, root, prefix, manifest, repair } = await fixture(
+    t,
+    targetId,
+  );
+  // Place sibling fork and x64 packages alongside win32-arm64 to prove no fallback occurs.
+  for (const fallbackDir of [
+    path.join(prefix, "node_modules", "@zogien", "agent-sdk-win32-arm64"),
+    path.join(
+      prefix,
+      "node_modules",
+      `${agentCorePackage}-win32-x64`,
+      "bundle",
+    ),
+  ]) {
+    await mkdir(fallbackDir, { recursive: true });
+    await writeFile(
+      path.join(fallbackDir, "manifest.json"),
+      JSON.stringify(manifest),
+    );
+  }
+
+  // 0. Entire win32-arm64 package directory missing.
+  const packageDirectory = path.dirname(root);
+  await rm(packageDirectory, { recursive: true });
+  await assert.rejects(
+    resolveAgentCorePackage(repository, { targetId }),
+    (error) => {
+      for (const text of [targetId, "1.0.0", repair])
+        assert.ok(error.message.includes(text), error.message);
+      return true;
+    },
+  );
+
+  // 1. Placeholder package: package.json exists at 0.0.0-placeholder without bundle/manifest.json.
+  await mkdir(packageDirectory, { recursive: true });
+  await writeFile(
+    path.join(packageDirectory, "package.json"),
+    JSON.stringify({
+      name: `${agentCorePackage}-win32-arm64`,
+      version: "0.0.0-placeholder",
+    }),
+  );
+  await assert.rejects(
+    resolveAgentCorePackage(repository, { targetId }),
+    (error) => {
+      for (const text of [targetId, "1.0.0", repair])
+        assert.ok(error.message.includes(text), error.message);
+      return true;
+    },
+  );
+
+  // 2. Placeholder version inside bundle/manifest.json.
+  await mkdir(root, { recursive: true });
+  await writeFile(
+    path.join(root, "manifest.json"),
+    JSON.stringify({
+      version: "0.0.0-placeholder",
+      target: { id: targetId, zig_target: targetId },
+    }),
+  );
+  await assert.rejects(
+    resolveAgentCorePackage(repository, { targetId }),
+    (error) => {
+      for (const text of ["0.0.0-placeholder", "1.0.0", targetId, repair])
+        assert.ok(error.message.includes(text), error.message);
+      return true;
+    },
+  );
+
+  // 3. Wrong architecture (x86_64-windows-msvc) installed in win32-arm64.
+  await writeFile(
+    path.join(root, "manifest.json"),
+    JSON.stringify({
+      version: "1.0.0",
+      target: { id: "x86_64-windows-msvc", zig_target: "x86_64-windows-msvc" },
+    }),
+  );
+  await assert.rejects(
+    resolveAgentCorePackage(repository, { targetId }),
+    (error) => {
+      for (const text of [targetId, "x86_64-windows-msvc", "1.0.0", repair])
+        assert.ok(error.message.includes(text), error.message);
+      return true;
+    },
   );
 });
 

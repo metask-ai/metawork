@@ -453,8 +453,8 @@ Product 先停止接收、收完这一轮和检查点，才调用这里。还能
 
 **版本**
 
-- AgentCore 来自 npm 的 `@zogien/agent-sdk` 平台包，版本在 `package.json` 写死，`package-lock.json` 锁定完整性。支持 macOS 和 Windows（MSVC）的 arm64、x64。
-- 只接受 `X.Y.Z-fork.N` 这种版本。接受的 ABI 修订号在编译时断言，SDK 启动时再查一遍；不符就明确失败。
+- AgentCore 来自 npm 的 `@metask-labs/agentcore` 平台包（从包内 `bundle/` 目录消费），版本在 `package.json` 写死，`package-lock.json` 锁定完整性。支持 macOS 和 Windows（MSVC）的 arm64、x64。
+- 只接受正式版 `X.Y.Z` 这种版本。接受的 ABI 修订号在编译时断言，SDK 启动时再查一遍；不符就明确失败。
 - 缺包或过期时给出对应的 npm 命令，不能换别的来源，也不能跳过 AgentCore 的用例后说通过。没发布的版本在 AgentCore 仓库里验证。
 - 交叉构建前运行 `npm run deps:target -- <目标>`；之后再运行根目录的 `npm ci`，要重新准备一次。
 - 开发版和正式包都带上包里的 ripgrep 和许可证，验收时不能依赖电脑上装的。
