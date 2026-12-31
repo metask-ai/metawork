@@ -250,6 +250,7 @@ export class BridgeClient {
           ? 0
           : Math.max(atLeastMs, this.commandTimeoutMs),
       ),
+    (command, payload) => this.bridge().invoke(command, payload),
   );
   /**
    * The `metawork.tasks` requests that have moved out of client.ts. A Run

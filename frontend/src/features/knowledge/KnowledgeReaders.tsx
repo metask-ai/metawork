@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { Markdown } from "../../components/ai/Markdown.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import {
@@ -75,7 +76,7 @@ export function KnowledgeFilesPanel({
   onInspect,
 }: {
   space: KnowledgeSpace;
-  onRemove?: (id: string, names: string[]) => void;
+  onRemove?: (id: string, names: string[], folder?: string) => void;
   jump?: string | null;
   onReadWiki: (title: string) => void;
   /** Stands in for the contents of the file looked at. */
@@ -91,6 +92,11 @@ export function KnowledgeFilesPanel({
   const [selected, setSelected] = useState<string | null>(jump ?? null);
   const [collapsed, setCollapsed] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [folder, setFolder] = useState<string | null>(null);
+  const inFolder =
+    folder === null
+      ? []
+      : space.files.filter((file) => file.name.startsWith(`${folder}/`));
   const records = space.files;
   const current = records.find((file) => file.name === selected);
   const inspected = current?.name;
@@ -146,13 +152,7 @@ export function KnowledgeFilesPanel({
                     aria-label={t("knowledge.delete_folder", { name: folder })}
                     onClick={(event) => {
                       event.preventDefault();
-                      const path = prefix + folder + "/";
-                      onRemove(
-                        space.id,
-                        space.files
-                          .filter((file) => file.name.startsWith(path))
-                          .map((file) => file.name),
-                      );
+                      setFolder(prefix + folder);
                     }}
                   >
                     <Icon name="close" />
@@ -313,6 +313,44 @@ export function KnowledgeFilesPanel({
           </div>
         )}
       </section>
+      <Dialog.Root
+        open={folder !== null}
+        onOpenChange={(open) => {
+          if (!open) setFolder(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop />
+          <Dialog.Popup className="knowledge-create-dialog">
+            <Dialog.Title>
+              {t("knowledge.delete_folder", { name: folder ?? "" })}
+            </Dialog.Title>
+            <Dialog.Description>
+              {t("knowledge.delete_folder_confirm", {
+                // The folder goes whole, with what the list left out.
+                count: `${inFolder.length}${space.omittedFiles ? "+" : ""}`,
+              })}
+            </Dialog.Description>
+            <footer>
+              <Dialog.Close>{t("common.cancel")}</Dialog.Close>
+              <button
+                className="knowledge-primary"
+                onClick={() => {
+                  if (folder === null) return;
+                  onRemove?.(
+                    space.id,
+                    inFolder.map((file) => file.name),
+                    folder,
+                  );
+                  setFolder(null);
+                }}
+              >
+                {t("knowledge.confirm_delete")}
+              </button>
+            </footer>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
       {current && (
         <KnowledgeReadingPane
           title={current.name.split("/").pop() ?? current.name}

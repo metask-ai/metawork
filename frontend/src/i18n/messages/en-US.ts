@@ -814,6 +814,44 @@ export const enUS = {
   "knowledge.space_closed":
     "This knowledge space was turned off or is no longer shared.",
   "knowledge.files_omitted": "Showing the first {count} of {total}.",
+  "knowledge.change_refused":
+    "That wasn't changed. It may have changed meanwhile, so it was read again.",
+  "knowledge.change_uncertain":
+    "No reply came, so it may or may not have worked. It was read again: go by what is shown below.",
+  "knowledge.change_unavailable":
+    "Can't reach your knowledge spaces right now. Nothing was changed.",
+  "knowledge.change_deleting":
+    "“{name}” is large and is being deleted in the background. It leaves the list when done.",
+  "knowledge.removal_loading": "Checking what would be deleted…",
+  "knowledge.removal_unknown":
+    "Can't tell what would be deleted right now, so it can't be deleted yet. Try again later.",
+  "knowledge.removal_files":
+    "Permanently delete “{name}”? Its {count} materials, its Wiki and its graph go with it and can't be recovered.",
+  "knowledge.removal_subscribers":
+    "{count} people who added it will lose access.",
+  "knowledge.change_unconfirmed": "It just changed. Please confirm again.",
+  "knowledge.delete_folder_confirm":
+    "The {count} materials in it go with it. Organized ones are cleared the next time you organize.",
+  "knowledge.uploading": "Adding to “{name}”: {done}/{total}",
+  "knowledge.uploaded":
+    "Added to “{name}”: {added} new, {skipped} already there, {rest} other",
+  "knowledge.upload_stop": "Stop",
+  "knowledge.upload_not_begun":
+    "Nothing was added. Choose the materials again.",
+  "knowledge.upload_too_many":
+    "Up to 1000 materials can be added at once. Choose them in batches.",
+  "knowledge.upload_waiting": "Waiting",
+  "knowledge.upload_sending": "Sending",
+  "knowledge.upload_added": "Added",
+  "knowledge.upload_skipped": "Already there, skipped",
+  "knowledge.upload_failed": "Didn't work",
+  "knowledge.upload_unreadable": "Can't read this file",
+  "knowledge.upload_unreached": "Can't connect, not sent",
+  "knowledge.upload_uncertain":
+    "No reply came. Check whether it is in the list",
+  "knowledge.upload_stopped": "Stopped",
+  "knowledge.drop_unsupported":
+    "Files can't be dropped here on Windows yet. Use “Choose files” or “Choose folder”.",
   "knowledge.drop_error":
     "Could not read the selection. Choose the files again.",
   "knowledge.remove_item": "Remove {name}",

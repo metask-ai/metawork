@@ -24,6 +24,7 @@ pub const DispatcherAutomationAuthority = dispatcher_impl.AutomationAuthority;
 pub const McpManagementHost = dispatcher_impl.McpManagementHost;
 pub const FeedbackDescription = dispatcher_impl.FeedbackDescription;
 pub const KnowledgeStartOutcome = dispatcher_impl.KnowledgeStartOutcome;
+pub const KnowledgeAsk = dispatcher_impl.KnowledgeAsk;
 pub const SettingsView = dispatcher_impl.SettingsView;
 pub const SettingsChange = dispatcher_impl.SettingsChange;
 pub const LegacyCredentialsAction = dispatcher_impl.LegacyCredentialsAction;

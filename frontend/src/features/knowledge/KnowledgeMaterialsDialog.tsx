@@ -1,24 +1,24 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import {
-  knowledgeDroppedFiles,
+  type KnowledgeActions,
   type KnowledgeMaterial,
-  type MaterialSelection,
   type KnowledgeSpace,
 } from "./knowledge-types.ts";
 
 export function KnowledgeMaterialsDialog({
   space,
-  onSubmit,
-  initialItems,
+  actions,
+  dropped,
   onClose,
   organizeOnly = false,
 }: {
   space: KnowledgeSpace;
-  onSubmit: (id: string, selection: MaterialSelection) => void;
-  initialItems: KnowledgeMaterial[];
+  actions: KnowledgeActions;
+  /** Paths dropped just now; undefined where a drop cannot be taken. */
+  dropped?: string[];
   onClose: () => void;
   organizeOnly?: boolean;
 }) {
@@ -29,12 +29,10 @@ export function KnowledgeMaterialsDialog({
     space.agent === "research" ? "research" : "general",
   );
   const [custom, setCustom] = useState("");
-  const [rows, setRows] = useState<KnowledgeMaterial[]>(initialItems);
+  const [rows, setRows] = useState<KnowledgeMaterial[]>([]);
   const [error, setError] = useState("");
-  const [dragging, setDragging] = useState(false);
+  const [picking, setPicking] = useState(false);
   const fileTab = useRef<HTMLButtonElement>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const folderInput = useRef<HTMLInputElement>(null);
   function addItems(items: KnowledgeMaterial[]) {
     setRows((old) => {
       const byName = new Map(old.map((row) => [row.name, row]));
@@ -43,14 +41,21 @@ export function KnowledgeMaterialsDialog({
     });
     setError("");
   }
-  function addFiles(files: File[]) {
-    addItems(
-      files.map((file) => ({
-        name: file.webkitRelativePath || file.name,
-        file,
-      })),
-    );
+  async function pick(folder: boolean, paths: string[] = []) {
+    const more = rows.some((row) => "pick" in row);
+    setPicking(true);
+    const picked = await actions.pickMaterials?.(folder, paths, more);
+    setPicking(false);
+    if (!picked) return;
+    if ("error" in picked) setError(picked.error);
+    else if (picked.items.length) addItems(picked.items);
   }
+  const taken = useRef<string[] | undefined>(undefined);
+  useEffect(() => {
+    if (!dropped?.length || taken.current === dropped) return;
+    taken.current = dropped;
+    void pick(false, dropped);
+  }, [dropped]);
   function addWeb() {
     const urls = web.trim().split(/\s+/).filter(Boolean);
     if (!urls.length) return;
@@ -86,7 +91,7 @@ export function KnowledgeMaterialsDialog({
         ))
     )
       return;
-    onSubmit(space.id, {
+    actions.addMaterials?.(space.id, {
       items: rows,
       organizer: agent === "custom" ? custom.trim() : agent,
       organize,
@@ -133,7 +138,11 @@ export function KnowledgeMaterialsDialog({
             </Dialog.Description>
             <label className="knowledge-form-label">
               {t("knowledge.organizer")}
-              <select value={agent} onChange={(e) => setAgent(e.target.value)}>
+              <select
+                value={agent}
+                disabled={!actions.organize}
+                onChange={(e) => setAgent(e.target.value)}
+              >
                 <option value="general">
                   {t("knowledge.general_organizer")}
                 </option>
@@ -194,41 +203,36 @@ export function KnowledgeMaterialsDialog({
                 </div>
                 <div
                   className="knowledge-import-area"
-                  data-dragging={dragging}
-                  onDragOver={(e) => {
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    setDragging(true);
-                  }}
-                  onDragLeave={() => setDragging(false)}
-                  onDrop={async (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setDragging(false);
-                    try {
-                      addItems(await knowledgeDroppedFiles(e.dataTransfer));
-                    } catch {
-                      setError(t("knowledge.drop_error"));
-                    }
+                    setError(t("knowledge.drop_unsupported"));
                   }}
                 >
                   {kind === "file" ? (
                     <>
                       <Icon name="upload" />
-                      <h3>{t("knowledge.drop_materials")}</h3>
+                      <h3>
+                        {t(
+                          dropped
+                            ? "knowledge.drop_materials"
+                            : "knowledge.add_materials",
+                        )}
+                      </h3>
                       <p>{t("knowledge.supported_materials")}</p>
                       <div>
                         <button
                           type="button"
                           className="knowledge-secondary"
-                          onClick={() => fileInput.current?.click()}
+                          onClick={() => void pick(false)}
                         >
                           {t("knowledge.select_files")}
                         </button>
                         <button
                           type="button"
                           className="knowledge-secondary"
-                          onClick={() => folderInput.current?.click()}
+                          onClick={() => void pick(true)}
                         >
                           {t("knowledge.select_folder")}
                         </button>
@@ -254,29 +258,6 @@ export function KnowledgeMaterialsDialog({
                     </>
                   )}
                 </div>
-                <input
-                  hidden
-                  type="file"
-                  multiple
-                  ref={fileInput}
-                  aria-label={t("knowledge.select_files")}
-                  onChange={(e) => {
-                    addFiles(Array.from(e.target.files ?? []));
-                    e.target.value = "";
-                  }}
-                />
-                <input
-                  hidden
-                  type="file"
-                  multiple
-                  ref={folderInput}
-                  aria-label={t("knowledge.select_folder")}
-                  {...{ webkitdirectory: "" }}
-                  onChange={(e) => {
-                    addFiles(Array.from(e.target.files ?? []));
-                    e.target.value = "";
-                  }}
-                />
               </>
             )}
             {rows.length > 0 && (
@@ -302,14 +283,16 @@ export function KnowledgeMaterialsDialog({
             )}
             {error && <p role="alert">{error}</p>}
             <footer>
-              <span>{t("knowledge.organize_hint")}</span>
+              <span>{actions.organize && t("knowledge.organize_hint")}</span>
               <div>
                 <button
                   type="button"
                   className="knowledge-secondary"
                   disabled={
                     rows.length > 0 &&
-                    (!!web.trim() || (agent === "custom" && !custom.trim()))
+                    (picking ||
+                      !!web.trim() ||
+                      (agent === "custom" && !custom.trim()))
                   }
                   onClick={() => (rows.length ? commit(false) : onClose())}
                 >
@@ -319,6 +302,8 @@ export function KnowledgeMaterialsDialog({
                   type="submit"
                   className="knowledge-primary"
                   disabled={
+                    !actions.organize ||
+                    picking ||
                     (agent === "custom" && !custom.trim()) ||
                     !!web.trim() ||
                     (!rows.length &&

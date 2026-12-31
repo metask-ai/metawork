@@ -967,9 +967,9 @@ const App = struct {
             .authorization = account.authorizationQuery(),
             .unauthorized = account.unauthorizedReport(),
             .consent = .{ .context = self, .started_fn = knowledgeStarted, .start_fn = recordKnowledgeStart },
-            .host = .{ .context = host.context, .wake_fn = host.wake_fn, .on_main_thread_fn = host.on_main_thread_fn },
+            .host = .{ .context = host.context, .wake_fn = host.wake_fn, .on_main_thread_fn = host.on_main_thread_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn },
         };
-        self.dispatcher.?.setKnowledgeHost(.{ .context = self, .start_fn = beginKnowledge, .read_fn = readKnowledge, .cancel_fn = cancelKnowledgeReads });
+        self.dispatcher.?.setKnowledgeHost(.{ .context = self, .start_fn = beginKnowledge, .ask_fn = askKnowledge, .cancel_fn = cancelKnowledge });
     }
     fn knowledgeStarted(context: *anyopaque, account: []const u8) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -990,11 +990,11 @@ const App = struct {
             inline else => |outcome| @field(bridge_api.KnowledgeStartOutcome, @tagName(outcome)),
         } else .unavailable;
     }
-    fn readKnowledge(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, account: []const u8, request: product_knowledge.Request) bool {
+    fn askKnowledge(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, account: []const u8, asked: bridge_api.KnowledgeAsk) bool {
         const self: *App = @ptrCast(@alignCast(context));
-        return if (self.knowledge) |*coordinator| coordinator.read(responder, bridge_id, request_id, account, request) else false;
+        return if (self.knowledge) |*coordinator| coordinator.ask(responder, bridge_id, request_id, account, asked) else false;
     }
-    fn cancelKnowledgeReads(context: *anyopaque) void {
+    fn cancelKnowledge(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
         if (self.knowledge) |*coordinator| coordinator.cancelReads();
     }
@@ -1214,6 +1214,8 @@ const App = struct {
             control.revokeTurnStartWake();
             control.beginShutdown();
         }
+        // Before anything that waits: no further file may go meanwhile.
+        if (self.knowledge) |*coordinator| coordinator.shutdown();
         if (self.office_component) |*component| {
             if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
@@ -1222,7 +1224,6 @@ const App = struct {
         if (app_identity.sdk_updates) update_log.detach();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
-        if (self.knowledge) |*coordinator| coordinator.shutdown();
         // Queued draft writes get a bounded wait; every request is answered
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);

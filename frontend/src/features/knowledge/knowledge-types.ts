@@ -51,21 +51,40 @@ export type KnowledgeSpace = {
 };
 /** These are view inputs and user intents. Only a caller can supply data or enable an action. */
 export type KnowledgeMaterial =
-  { name: string; file: File } | { name: string; url: string };
+  | { name: string; url: string }
+  /** A file, by the Host's own id. */
+  | { name: string; pick: string };
 export type MaterialSelection = {
   items: KnowledgeMaterial[];
   organizer: string;
   organize: boolean;
 };
 export type KnowledgeActions = {
-  create?: (name: string, description: string) => void;
-  edit?: (id: string, name: string, description: string) => void;
+  /** Both answer why nothing was changed, for the open form to say. */
+  create?: (name: string, description: string) => Promise<string | null> | void;
+  edit?: (
+    id: string,
+    name: string,
+    description: string,
+  ) => Promise<string | null> | void;
   remove?: (id: string) => void;
   receive?: (sharingText: string) => void;
   refreshShared?: () => void;
   useInChat?: (id: string) => void;
   addMaterials?: (id: string, selection: MaterialSelection) => void;
-  removeMaterials?: (id: string, names: string[]) => void;
+  /**
+   * Has the user choose files or a folder, unless they `dropped` some. `more`
+   * keeps what was picked before.
+   */
+  pickMaterials?: (
+    folder: boolean,
+    dropped: string[],
+    more: boolean,
+  ) => Promise<{ items: KnowledgeMaterial[] } | { error: string }>;
+  /** Without it, whatever organizes materials is off. */
+  organize?: boolean;
+  /** `folder` when `names` are all a folder holds, and it goes as a whole. */
+  removeMaterials?: (id: string, names: string[], folder?: string) => void;
   setSharing?: (id: string, enabled: boolean) => void;
   setChat?: (id: string, enabled: boolean) => void;
   resetSharing?: (id: string) => void;
@@ -136,38 +155,4 @@ export function knowledgeFileKind(file: KnowledgeFile) {
   if (/\.(pptx?|key|odp)$/i.test(file.name)) return "presentation";
   if (/\.(zip|rar|7z|tar|gz)$/i.test(file.name)) return "archive";
   return "file";
-}
-
-/** Keep user-selected files in the dialog until explicit submission. */
-export async function knowledgeDroppedFiles(
-  data: DataTransfer,
-): Promise<KnowledgeMaterial[]> {
-  const output: KnowledgeMaterial[] = [];
-  const record = (file: File, name: string) => output.push({ file, name });
-  async function visit(entry: FileSystemEntry, prefix: string): Promise<void> {
-    if (entry.isFile) {
-      const file = await new Promise<File>((resolve, reject) =>
-        (entry as FileSystemFileEntry).file(resolve, reject),
-      );
-      record(file, prefix + file.name);
-    } else if (entry.isDirectory) {
-      const reader = (entry as FileSystemDirectoryEntry).createReader();
-      for (;;) {
-        const batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject),
-        );
-        if (!batch.length) break;
-        for (const child of batch)
-          await visit(child, `${prefix}${entry.name}/`);
-      }
-    }
-  }
-  const entries = Array.from(data.items ?? [])
-    .map((item) => item.webkitGetAsEntry?.())
-    .filter((entry): entry is FileSystemEntry => Boolean(entry));
-  if (entries.length) for (const entry of entries) await visit(entry, "");
-  else
-    for (const file of Array.from(data.files))
-      record(file, file.webkitRelativePath || file.name);
-  return output;
 }

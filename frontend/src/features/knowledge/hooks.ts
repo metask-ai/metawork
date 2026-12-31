@@ -1,13 +1,17 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { AccountView } from "../../contracts/contracts.ts";
 import type {
   FileContent,
+  KnowledgeChange,
   KnowledgeRefusal,
   ListedFile,
   ListedSpace,
+  SpaceChange,
   SpaceMeasure,
+  SpaceRemoval,
 } from "../../contracts/knowledge.ts";
+import type { SpaceDraft } from "../../services/requests/knowledge.ts";
 import type { BridgeClient } from "../../services/client.ts";
 import { useHostCommand } from "../../services/react/host-command.ts";
 import {
@@ -17,7 +21,10 @@ import {
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
 
 /** The Host requests of knowledge spaces: the narrow port this feature uses. */
-type KnowledgeHost = Pick<BridgeClient, "knowledge">;
+type KnowledgeHost = Pick<
+  BridgeClient,
+  "knowledge" | "attachments" | "onFileDrop"
+>;
 
 export type KnowledgeStatus =
   "loading" | "signed_out" | "not_started" | "unavailable" | "ready";
@@ -28,7 +35,7 @@ function readStatus(
 ): KnowledgeStatus {
   if (read.pending) return "loading";
   const state = read.data?.state ?? "unavailable";
-  return state === "superseded" ? "unavailable" : state;
+  return state === "superseded" || state === "too_many" ? "unavailable" : state;
 }
 
 export type Knowledge = {
@@ -172,5 +179,99 @@ export function useKnowledge(
     },
     starting: command.pending,
     startFailed,
+  };
+}
+
+/**
+ * How a change ended. `unavailable` left everything as it was; `unconfirmed`
+ * is a deletion the user must first confirm as `removal` says; `uncertain` is
+ * one nobody answered for, which is never sent again; `stale` belongs to a
+ * connection that is gone.
+ */
+export type ChangeOutcome = {
+  kind: SpaceChange["outcome"] | "unavailable" | "unconfirmed" | "stale";
+  message?: string | null;
+  removal?: SpaceRemoval;
+};
+
+/**
+ * What the user changes in their knowledge spaces, and the materials on
+ * their way. The caller reads the service again after a change, whatever
+ * came of it: only that shows what is so now. Nothing is asked before the
+ * spaces are there, which is `ready`. The upload is read about once a
+ * second while it runs and the page is open; it goes on without the page.
+ */
+export function useKnowledgeChanges(accountId: string, ready: boolean) {
+  const client: KnowledgeHost = useHostClient();
+  const { knowledge } = client;
+  const { generation } = useHostSession();
+  const page = { generation, accountId };
+  const command = useHostCommand<unknown>({ fence: "securityEpoch" });
+  async function change(
+    call: () => Promise<KnowledgeChange>,
+  ): Promise<ChangeOutcome> {
+    const result = await command.run(call);
+    // An answer that did not come says nothing of what was done.
+    if (result.kind === "failed") return { kind: "uncertain" };
+    if (result.kind !== "settled") return { kind: "stale" };
+    const answer = result.value;
+    // `superseded`: what the page showed is no longer so.
+    if (answer.state !== "ready")
+      return {
+        kind: answer.state === "superseded" ? "refused" : "unavailable",
+      };
+    if ("removal" in answer)
+      return { kind: "unconfirmed", removal: answer.removal };
+    return { kind: answer.change.outcome, message: answer.change.message };
+  }
+  /** Null when no answer came. */
+  async function ask<T>(call: () => Promise<T>) {
+    const result = await command.run(call);
+    return result.kind === "settled" ? result.value : null;
+  }
+
+  const [tick, setTick] = useState(0);
+  const upload = useHostRead({
+    key: ready ? accountId : null,
+    version: String(tick),
+    read: (fence) =>
+      knowledge.readUpload({ generation: fence.generation, accountId }),
+  });
+  const latest = upload.data?.state === "ready" ? upload.data.upload : null;
+  const { data, failure } = upload;
+  useEffect(() => {
+    if (!latest?.running) return;
+    const timer = setTimeout(() => setTick((count) => count + 1), 1000);
+    return () => clearTimeout(timer);
+  }, [data, failure, latest?.running]);
+  const readUpload = () => setTick((count) => count + 1);
+
+  // Windows gives a page no paths of what is dropped on it.
+  const byPath = client.attachments.inputMode === "native_paths";
+  const [dropped, setDropped] = useState<string[]>([]);
+  useEffect(() => client.onFileDrop(setDropped), [client, generation]);
+
+  return {
+    create: (draft: SpaceDraft) => change(() => knowledge.create(page, draft)),
+    edit: (id: string, draft: SpaceDraft) =>
+      change(() => knowledge.edit(page, id, draft)),
+    remove: (id: string, confirmation: string | null) =>
+      change(() => knowledge.remove(page, id, confirmation)),
+    removeMaterial: (id: string, path: string, folder: boolean) =>
+      change(() => knowledge.removeMaterial(page, id, path, folder)),
+    pick: (folder: boolean, paths: string[], more: boolean) =>
+      ask(() => knowledge.pickMaterials(page, folder, paths, more)),
+    dropped: byPath ? dropped : undefined,
+    /** Whether the Host took the materials. */
+    beginUpload: async (id: string, picks: string[], links: string[]) => {
+      const answer = await ask(() =>
+        knowledge.beginUpload(page, id, picks, links),
+      );
+      readUpload();
+      return answer?.state === "ready";
+    },
+    stopUpload: () =>
+      void ask(() => knowledge.stopUpload(page)).then(readUpload),
+    upload: latest,
   };
 }

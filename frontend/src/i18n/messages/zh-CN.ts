@@ -728,6 +728,37 @@ export const zhCN: Record<MessageId, string> = {
   "knowledge.space_unavailable": "不可用",
   "knowledge.space_closed": "这个知识空间已停用或不再分享。",
   "knowledge.files_omitted": "只列出前 {count} 份，共 {total} 份。",
+  "knowledge.change_refused": "没有改成，内容可能已经变了。已重新读取。",
+  "knowledge.change_uncertain":
+    "没收到回复，不确定有没有成功。已重新读取，请以下面显示的为准。",
+  "knowledge.change_unavailable": "暂时连不上知识空间，没有做任何改动。",
+  "knowledge.change_deleting":
+    "「{name}」比较大，正在后台删除，删完会从列表消失。",
+  "knowledge.removal_loading": "正在查看会删掉什么…",
+  "knowledge.removal_unknown": "暂时查不到会删掉什么，先不能删除。请稍后再试。",
+  "knowledge.removal_files":
+    "将彻底删除「{name}」：{count} 份资料和它的 Wiki、图谱都会删掉，不能恢复。",
+  "knowledge.removal_subscribers": "已添加它的 {count} 人也会用不了。",
+  "knowledge.change_unconfirmed": "内容刚刚变了，请重新确认。",
+  "knowledge.delete_folder_confirm":
+    "里面的 {count} 份资料会一起删除。已整理的资料会在下次整理后清除。",
+  "knowledge.uploading": "正在添加到「{name}」：{done}/{total}",
+  "knowledge.uploaded":
+    "已添加到「{name}」：新增 {added}，已有 {skipped}，其他 {rest}",
+  "knowledge.upload_stop": "停止",
+  "knowledge.upload_not_begun": "没有开始添加，请重新选择资料再试。",
+  "knowledge.upload_too_many": "一次最多添加 1000 份资料，请分批选择。",
+  "knowledge.upload_waiting": "等待中",
+  "knowledge.upload_sending": "正在发送",
+  "knowledge.upload_added": "已添加",
+  "knowledge.upload_skipped": "已经在里面，跳过",
+  "knowledge.upload_failed": "没成功",
+  "knowledge.upload_unreadable": "读不了这个文件",
+  "knowledge.upload_unreached": "连不上，没有发送",
+  "knowledge.upload_uncertain": "没收到回答，请看列表里有没有",
+  "knowledge.upload_stopped": "已停止",
+  "knowledge.drop_unsupported":
+    "Windows 上还不能拖放添加，请用「选择文件」或「选择文件夹」。",
   "knowledge.drop_error": "无法读取所选文件，请重新选择。",
   "knowledge.remove_item": "移除 {name}",
   "knowledge.required": "必填",

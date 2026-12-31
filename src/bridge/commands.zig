@@ -33,6 +33,14 @@ pub const knowledge_list_spaces = "metawork.knowledge.listSpaces";
 pub const knowledge_read_measures = "metawork.knowledge.readMeasures";
 pub const knowledge_list_files = "metawork.knowledge.listFiles";
 pub const knowledge_read_file = "metawork.knowledge.readFile";
+pub const knowledge_create = "metawork.knowledge.create";
+pub const knowledge_edit = "metawork.knowledge.edit";
+pub const knowledge_remove = "metawork.knowledge.remove";
+pub const knowledge_remove_material = "metawork.knowledge.removeMaterial";
+pub const knowledge_pick_materials = "metawork.knowledge.pickMaterials";
+pub const knowledge_begin_upload = "metawork.knowledge.beginUpload";
+pub const knowledge_read_upload = "metawork.knowledge.readUpload";
+pub const knowledge_stop_upload = "metawork.knowledge.stopUpload";
 pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
@@ -232,6 +240,14 @@ pub const product = [_][]const u8{
     knowledge_read_measures,
     knowledge_list_files,
     knowledge_read_file,
+    knowledge_create,
+    knowledge_edit,
+    knowledge_remove,
+    knowledge_remove_material,
+    knowledge_pick_materials,
+    knowledge_begin_upload,
+    knowledge_read_upload,
+    knowledge_stop_upload,
     choose_workspace,
     add_project,
     open_workspace,
