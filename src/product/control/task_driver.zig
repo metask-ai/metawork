@@ -55,7 +55,7 @@ pub const RunSlot = struct {
     /// The memory the Run is to carry, owned until the Run is prepared.
     memory: ?control.memory_requests.OwnedPreparation = null,
     /// What the Run may search, until a Run that carries it is recorded.
-    knowledge: ?product_task.OwnedKnowledge = null,
+    knowledge: ?*product_task.OwnedKnowledge = null,
     /// The Workspace root a Run's file readers read under. The driver
     /// attaches Control's reader to it when it lends Task its leaves: the
     /// table's state holds no Control.

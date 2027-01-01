@@ -443,7 +443,7 @@ pub const RunResources = struct {
     /// The memory the Run is to carry; null for none.
     memory: ?*const task_state.MemoryPreparation = null,
     /// What the Run may search; null for nothing.
-    knowledge: ?*?task_state.OwnedKnowledge = null,
+    knowledge: ?*?*task_state.OwnedKnowledge = null,
     reasoning_effort: ?models_contract.ReasoningEffort,
     /// The command's input, when the need asked for it.
     command_input: ?task_state.RunInput = null,

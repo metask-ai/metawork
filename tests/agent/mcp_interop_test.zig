@@ -8937,6 +8937,8 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
     {
         const restored = try link.request(arena, "A after restore.");
         try std.testing.expect(!restored.carries("fiscal-year"));
+        // The Session may have the tool; a Run with nothing to search does not.
+        try std.testing.expect(!restored.offers("SearchKnowledge"));
         try std.testing.expect(restored.carries("## Project notes: reports\n(none yet)"));
     }
 

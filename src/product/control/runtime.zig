@@ -4073,9 +4073,9 @@ pub const Runtime = struct {
         if (!wait.sections_key_set) {
             var prepared_memory = self.prepareRunMemory(task_id) catch return .{ .refused = error.OutOfMemory };
             defer prepared_memory.deinit();
-            var prepared_knowledge = self.prepareRunKnowledge() catch return .{ .refused = error.OutOfMemory };
-            defer if (prepared_knowledge) |*value| value.deinit();
-            wait.sections_key = sectionsKey(&prepared_memory, &prepared_knowledge);
+            const prepared_knowledge = self.prepareRunKnowledge() catch return .{ .refused = error.OutOfMemory };
+            defer if (prepared_knowledge) |value| value.deinit();
+            wait.sections_key = sectionsKey(&prepared_memory, prepared_knowledge);
             wait.sections_key_set = true;
         }
 
@@ -4531,7 +4531,7 @@ pub const Runtime = struct {
     }
 
     /// What the next Run may search (knowledge_runs.zig).
-    fn prepareRunKnowledge(self: *Runtime) std.mem.Allocator.Error!?product_task.OwnedKnowledge {
+    fn prepareRunKnowledge(self: *Runtime) std.mem.Allocator.Error!?*product_task.OwnedKnowledge {
         return knowledge_runs.prepare(self);
     }
 
@@ -9518,7 +9518,7 @@ pub const Runtime = struct {
         // 记忆存储).
         slot.memory = try self.prepareRunMemory(task_id);
         slot.knowledge = try self.prepareRunKnowledge();
-        const sections_key = sectionsKey(&slot.memory.?, &slot.knowledge);
+        const sections_key = sectionsKey(&slot.memory.?, slot.knowledge);
         if (self.turn_start_reads.currentWait(task_id)) |turn| {
             if (self.turn_start_reads.find(task_id, turn.identity)) |reader| {
                 const finished = reader.takeSources();
@@ -9605,11 +9605,11 @@ pub const Runtime = struct {
     }
 
     /// What the next Run's profile carries besides the user's files.
-    fn sectionsKey(prepared_memory: *const memory_requests.OwnedPreparation, prepared_knowledge: *const ?product_task.OwnedKnowledge) ?[32]u8 {
+    fn sectionsKey(prepared_memory: *const memory_requests.OwnedPreparation, prepared_knowledge: ?*const product_task.OwnedKnowledge) ?[32]u8 {
         return product_task.sectionsKey(switch (prepared_memory.value) {
             .ready => |ready| ready.key,
             .off, .unavailable => null,
-        }, if (prepared_knowledge.*) |value| value.section else null);
+        }, if (prepared_knowledge) |value| value.section else null);
     }
 
     fn gatherMediaJob(self: *Runtime, source: ?control_ports.MediaJobPreparation, workspace: product_workspace.TaskAuthority, slot: *task_driver.RunSlot) ?product_task.OwnedMediaJobExecution {
@@ -9645,7 +9645,7 @@ pub const Runtime = struct {
         slot.instructions = null;
         if (slot.memory) |*value| value.deinit();
         slot.memory = null;
-        if (slot.knowledge) |*value| value.deinit();
+        if (slot.knowledge) |value| value.deinit();
         slot.knowledge = null;
         if (slot.staged.borrow) |*borrow| borrow.rollback();
         slot.staged.borrow = null;

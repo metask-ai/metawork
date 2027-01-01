@@ -534,7 +534,7 @@ pub const OperationEffects = struct {
     memory_tool: ?agent.ManageMemoryInput = null,
     /// What this turn may search. Caller owns until a Run that carries it is
     /// recorded.
-    knowledge: ?*?task_state.OwnedKnowledge = null,
+    knowledge: ?*?*task_state.OwnedKnowledge = null,
     text: TextProjection,
     release: ReleaseEffects,
     executor: ExecutorPort,
@@ -8061,7 +8061,7 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         delivery.deinit();
         run.file_delivery = null;
     }
-    if (run.knowledge) |*knowledge| {
+    if (run.knowledge) |knowledge| {
         knowledge.deinit();
         run.knowledge = null;
     }

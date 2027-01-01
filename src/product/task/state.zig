@@ -331,7 +331,8 @@ pub const MemoryPreparation = union(enum) {
 
 /// What a Run may search, as Control prepared it at the turn's start: the
 /// whole `host:knowledge` section, and the search for what it lists. The Run
-/// that carries the section owns this to its end.
+/// that carries the section owns this to its end. It lives in memory of its
+/// own, since every Run has room for what one may own, those of history too.
 pub const OwnedKnowledge = struct {
     section: []const u8,
     input: agent.search_knowledge.Input,
@@ -1920,7 +1921,7 @@ pub const RunRecord = struct {
     audio_execution: ?OwnedMediaJobExecution = null,
     file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
-    knowledge: ?OwnedKnowledge = null,
+    knowledge: ?*OwnedKnowledge = null,
     updated_outputs: []const UpdatedOutput = &.{},
     media_jobs: std.ArrayList(MediaJob) = .empty,
 

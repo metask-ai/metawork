@@ -1204,7 +1204,7 @@ pub fn applyInstructions(
         .ready => |ready| ready.key,
         .off, .unavailable => null,
     };
-    const found: ?task_state.OwnedKnowledge = if (interaction == .interactive) (if (effects.knowledge) |value| value.* else null) else null;
+    const found: ?*const task_state.OwnedKnowledge = if (interaction == .interactive) (if (effects.knowledge) |value| value.* else null) else null;
     const knowledge: ?[]const u8 = if (found) |value| value.section else null;
     const wanted = task_state.sectionsKey(memory_key, knowledge);
     const attached = task.runtime.attached() orelse return .{ .instructions = null, .memory = memoryLeftOut(memory) };
