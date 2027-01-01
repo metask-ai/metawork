@@ -195,6 +195,15 @@ export default function App() {
   );
 }
 
+/**
+ * Pages still being tried out: only `npm run dev` shows them. No build does,
+ * nor do the tests, which load the interface as a server would.
+ */
+const developmentPages =
+  import.meta.env.DEV && !import.meta.env.SSR
+    ? ([["knowledge", "knowledge.title", "book"]] as const)
+    : [];
+
 function AppContent() {
   const { locale, t } = useI18n();
   const [appState, dispatchApp] = useReducer(appReducer, initialAppState);
@@ -1254,6 +1263,7 @@ function AppContent() {
             )}
             {(
               [
+                ...developmentPages,
                 ["skills", "plugins.title", "skills"],
                 ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
               ] as const

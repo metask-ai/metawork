@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { build } from "vite";
 
 import { releaseCsp } from "../frontend/csp.mjs";
 import { verifyFrontendBuild } from "./verify-frontend-build.mjs";
@@ -46,6 +47,22 @@ test("a new production chunk needs a Host-recognized error location", async (t) 
     verifyFrontendBuild(root),
     /Unregistered Renderer chunk: new-main/,
   );
+});
+
+test("no build shows the pages that only development does", async () => {
+  const app = path.resolve("frontend/src/app/App.tsx");
+  const [{ output }] = await build({
+    configFile: false,
+    logLevel: "silent",
+    build: {
+      write: false,
+      minify: false,
+      lib: { entry: app, formats: ["es"] },
+      rolldownOptions: { external: (id) => path.resolve(id) !== app },
+    },
+  });
+  assert.match(output[0].code, /"scheduled-tasks",\s*"scheduled\.title"/u);
+  assert.doesNotMatch(output[0].code, /"knowledge\.title",\s*"book"/u);
 });
 
 test("the component for Office documents is never fetched with the interface", async (t) => {

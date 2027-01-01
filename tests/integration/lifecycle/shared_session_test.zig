@@ -2086,7 +2086,7 @@ var stuck: Stuck = .{};
 
 const Rig = struct {
     /// What `Stopped.not_begun` keeps the app's one worker with.
-    busy: [2]Busy = .{ .{}, .{} },
+    busy: Busy = .{},
     dir: std.Io.Dir,
     root: [:0]u8,
     home: [:0]u8,
@@ -2436,7 +2436,7 @@ const Rig = struct {
 
     fn close(self: *Rig) void {
         self.close_goes.set(io);
-        for (&self.busy) |*one| one.goes.set(io);
+        self.busy.goes.set(io);
         if (self.host_open) self.host.close();
         self.host_open = false;
     }
@@ -7077,17 +7077,10 @@ const Stopped = enum {
                 defer allocator.free(path);
                 try rig.provider.write(path);
             },
-            .not_begun => try rig.busy[0].begin(rig),
+            .not_begun => try rig.busy.begin(rig),
         }
         try std.testing.expectEqual(.accepted, (try control.sendInput("under-way", task_id, .{ .text = "Turn 02" })).outcome);
         const sent = std.Io.Timestamp.now(io, .awake);
-        if (self == .not_begun) {
-            // The Workspace's Skills are read for each turn before it begins,
-            // and by the same worker. Something else has it right after that.
-            while (rig.task(task_id).skill_preparation == null) try rig.passSince(sent, task_id, "the Skills to be asked for");
-            try rig.busy[1].begin(rig);
-            rig.busy[0].goes.set(io);
-        }
         while (rig.task(task_id).runtime.active_operation != .run) try rig.passSince(sent, task_id, "the turn to begin");
         const run_id = Rig.latestRun(rig.task(task_id));
         try std.testing.expect(run_id != before);
@@ -7102,7 +7095,7 @@ const Stopped = enum {
 
     /// Nothing keeps the next turn waiting any more.
     fn over(rig: *Rig) !void {
-        for (&rig.busy) |*one| one.goes.set(io);
+        rig.busy.goes.set(io);
         try rig.provider.release();
     }
 
