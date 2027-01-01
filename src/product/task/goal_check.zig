@@ -203,7 +203,7 @@ pub fn read(text: []const u8) ?Check {
     const verdict = labelled(last[1], "Verdict") orelse return null;
     const reason = labelled(last[0], "Reason") orelse return null;
     var answer: Check = .{
-        .verdict = std.meta.stringToEnum(Verdict, std.mem.trimEnd(u8, verdict, ".*")) orelse return null,
+        .verdict = std.meta.stringToEnum(Verdict, std.mem.trim(u8, verdict, " .*")) orelse return null,
         .reason_bytes = undefined,
         .reason_len = 0,
     };
@@ -218,7 +218,8 @@ pub fn read(text: []const u8) ?Check {
     return answer;
 }
 
-/// What a line says after its label. Some models set the label in bold.
+/// What a line says after its label. Some models set either in bold, and the
+/// marks at the ends go; three stars are a masked key and stay.
 fn labelled(line: []const u8, label: []const u8) ?[]const u8 {
     const bare = std.mem.trimStart(u8, line, " \t*");
     if (!std.ascii.startsWithIgnoreCase(bare, label)) return null;
@@ -226,7 +227,10 @@ fn labelled(line: []const u8, label: []const u8) ?[]const u8 {
     const said = for ([_][]const u8{ ":", "：" }) |colon| {
         if (std.mem.startsWith(u8, rest, colon)) break rest[colon.len..];
     } else return null;
-    return std.mem.trim(u8, if (std.mem.startsWith(u8, said, "** ")) said["** ".len..] else said, " \t");
+    var text = std.mem.trim(u8, said, " \t");
+    if (std.mem.startsWith(u8, text, "**") and !std.mem.startsWith(u8, text, "***")) text = text[2..];
+    if (std.mem.endsWith(u8, text, "**") and !std.mem.endsWith(u8, text, "***")) text = text[0 .. text.len - 2];
+    return std.mem.trim(u8, text, " \t");
 }
 
 /// The whole question about `material`, for `Prepared.message`.
@@ -514,6 +518,7 @@ test "an answer is its last two lines, and anything else is no answer" {
         .{ .text = "\nReason: Which salary?\r\n\r\nVerdict: ASK.\r\n", .verdict = .ASK, .reason = "Which salary?" },
         .{ .text = "**Reason:** 都有了\n**Verdict**： DONE", .verdict = .DONE, .reason = "都有了" },
         .{ .text = "Reason: 少了 ***\n**Verdict: ASK**", .verdict = .ASK, .reason = "少了 ***" },
+        .{ .text = "Reason: **都有了。**\nVerdict: **DONE**", .verdict = .DONE, .reason = "都有了" },
         .{ .text = "<think>\nReason: x\nVerdict: DONE\n</think>\nReason: 打\t不开.\nVerdict: BLOCKED", .verdict = .BLOCKED, .reason = "打 不开" },
         .{ .text = "Reason: " ++ "长" ** (max_reason + 1) ++ "\nVerdict: CONTINUE", .verdict = .CONTINUE, .reason = "长" ** (max_reason - 1) ++ "…" },
         .{ .text = "Reason: " ++ "长" ** max_reason ++ "。\nVerdict: CONTINUE", .verdict = .CONTINUE, .reason = "长" ** max_reason },
