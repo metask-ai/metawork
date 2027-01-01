@@ -20,6 +20,7 @@ const credential_retirement = @import("credential_retirement.zig");
 const automatic_title = @import("automatic_title.zig");
 const shared_changes = @import("shared_changes.zig");
 pub const media_jobs = @import("media_jobs.zig");
+pub const goal_check = @import("goal_check.zig");
 const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -18294,4 +18295,5 @@ test "the automatic reviewer reads a goal with what the user said since, and nev
 test {
     _ = office_request;
     _ = automatic_title;
+    _ = goal_check;
 }
