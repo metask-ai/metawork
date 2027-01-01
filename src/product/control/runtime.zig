@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const office_component = @import("metawork_product_office_component");
 const office_requests = @import("office_requests.zig");
 const scheduled_task_requests = @import("scheduled_task_requests.zig");
+const knowledge_runs = @import("knowledge_runs.zig");
 pub const memory_requests = @import("memory_requests.zig");
 const inbox = @import("metawork_product_inbox");
 const knowledge = @import("metawork_product_knowledge");
@@ -2233,6 +2234,7 @@ pub const Runtime = struct {
     account_avatar: ?account_contract.AvatarSource = null,
     account_unauthorized: ?account_contract.UnauthorizedReport = null,
     file_delivery_preparation: ?control_ports.FileDeliveryPreparation = null,
+    knowledge_search: ?control_ports.KnowledgeSearch = null,
     file_actions: file_action.Lane = .{},
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
@@ -4068,14 +4070,13 @@ pub const Runtime = struct {
         defer self.rearmTurnStartTimerNoFail();
         if (wait.send_anyway) return .ready;
         if (wait.question) return .pending;
-        if (!wait.memory_key_set) {
+        if (!wait.sections_key_set) {
             var prepared_memory = self.prepareRunMemory(task_id) catch return .{ .refused = error.OutOfMemory };
             defer prepared_memory.deinit();
-            wait.memory_key = switch (prepared_memory.value) {
-                .ready => |ready| ready.key,
-                .off, .unavailable => null,
-            };
-            wait.memory_key_set = true;
+            const prepared_knowledge = self.prepareRunKnowledge() catch return .{ .refused = error.OutOfMemory };
+            defer if (prepared_knowledge) |value| value.deinit();
+            wait.sections_key = sectionsKey(&prepared_memory, prepared_knowledge);
+            wait.sections_key_set = true;
         }
 
         const project_expected = workspace.kind == .manual and workspace.trust == .explicitly_trusted;
@@ -4115,7 +4116,7 @@ pub const Runtime = struct {
                 .builtin_lifetime = source.builtin_lifetime,
                 .discover_fn = source.discover_fn,
                 .discover_context = source.discover_context,
-                .installed = if (std.meta.eql(wait.memory_key, self.task_runtime.installedMemoryKey(task_id)))
+                .installed = if (std.meta.eql(wait.sections_key, self.task_runtime.installedSectionsKey(task_id)))
                     if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null
                 else
                     null,
@@ -4374,8 +4375,8 @@ pub const Runtime = struct {
                     wait.global_unreadable = false;
                     wait.unresolved_references = false;
                     wait.skill_skipped = false;
-                    wait.memory_key_set = false;
-                    wait.memory_key = null;
+                    wait.sections_key_set = false;
+                    wait.sections_key = null;
                     if (wait.global_result) |*value| value.deinit(std.heap.c_allocator);
                     if (wait.project_result) |*value| value.deinit(std.heap.c_allocator);
                     wait.global_result = null;
@@ -4527,6 +4528,11 @@ pub const Runtime = struct {
     /// What memory a Task's next Run is to carry (memory_requests.zig).
     pub fn prepareRunMemory(self: *Runtime, task_id: u64) std.mem.Allocator.Error!memory_requests.OwnedPreparation {
         return memory_requests.prepare(self, task_id);
+    }
+
+    /// What the next Run may search (knowledge_runs.zig).
+    fn prepareRunKnowledge(self: *Runtime) std.mem.Allocator.Error!?*product_task.OwnedKnowledge {
+        return knowledge_runs.prepare(self);
     }
 
     pub fn viewMemory(self: *Runtime, arena: std.mem.Allocator, scope: memory.Scope, file: []const u8) std.mem.Allocator.Error!memory.store.View {
@@ -9449,17 +9455,18 @@ pub const Runtime = struct {
     }
 
     /// Keep the queued message pending while a fresh worker reads the full
-    /// instruction profile for a memory identity that changed mid-turn.
-    fn restartTurnSourceRead(self: *Runtime, task_id: u64, turn: *turn_start.Manager.Wait, memory_key: ?[32]u8) void {
+    /// instruction profile for memory or knowledge spaces that changed
+    /// mid-turn.
+    fn restartTurnSourceRead(self: *Runtime, task_id: u64, turn: *turn_start.Manager.Wait, sections_key: ?[32]u8) void {
         if (self.turn_start_reads.find(task_id, turn.identity)) |reader| self.turn_start_reads.retire(reader);
         if (turn.global_result) |*value| value.deinit(std.heap.c_allocator);
         if (turn.project_result) |*value| value.deinit(std.heap.c_allocator);
         turn.global_result = null;
         turn.project_result = null;
         // The queue head keeps its original ten-second budget. A changed
-        // memory identity asks for fresh bytes, not a new turn deadline.
-        turn.memory_key = memory_key;
-        turn.memory_key_set = true;
+        // key asks for fresh bytes, not a new turn deadline.
+        turn.sections_key = sections_key;
+        turn.sections_key_set = true;
         turn.previous_unreturned = false;
         turn.skill_skipped = false;
         turn.unreadable_project = false;
@@ -9505,14 +9512,13 @@ pub const Runtime = struct {
         slot.audio = self.gatherMediaJob(self.audio_run_preparation, workspace, slot);
         slot.delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(workspace) else null;
         slot.file_readers_root = workspace.canonical_root;
-        // Memory first: a section other than the one the Session carries
-        // has the instruction files read again, so the profile is
-        // installed whole (docs/product-architecture.md, 记忆存储).
+        // Memory and what the Run may search first: a section other than
+        // the one the Session carries has the instruction files read again,
+        // so the profile is installed whole (docs/product-architecture.md,
+        // 记忆存储).
         slot.memory = try self.prepareRunMemory(task_id);
-        const memory_key: ?[32]u8 = switch (slot.memory.?.value) {
-            .ready => |ready| ready.key,
-            .off, .unavailable => null,
-        };
+        slot.knowledge = try self.prepareRunKnowledge();
+        const sections_key = sectionsKey(&slot.memory.?, slot.knowledge);
         if (self.turn_start_reads.currentWait(task_id)) |turn| {
             if (self.turn_start_reads.find(task_id, turn.identity)) |reader| {
                 const finished = reader.takeSources();
@@ -9526,12 +9532,13 @@ pub const Runtime = struct {
                     turn.project_result = value;
                 }
             }
-            if (turn.project_result != null and turn.project_result.?.body_skipped and !std.meta.eql(memory_key, turn.memory_key)) {
-                // Memory changed after the source fingerprint was checked.
+            if (turn.project_result != null and turn.project_result.?.body_skipped and !std.meta.eql(sections_key, turn.sections_key)) {
+                // One of them changed after the source fingerprint was
+                // checked.
                 // The project body was deliberately not read, so retry on a
                 // fresh background reader rather than rebuilding a partial
                 // system profile on the main thread.
-                self.restartTurnSourceRead(task_id, turn, memory_key);
+                self.restartTurnSourceRead(task_id, turn, sections_key);
                 return error.TaskBusy;
             }
             var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
@@ -9542,7 +9549,7 @@ pub const Runtime = struct {
             defer paths.deinit(self.allocator);
             var missing_global = product_instructions.SourceResult.unavailable();
             var missing_project = product_instructions.SourceResult.unavailable();
-            const installed = if (!std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id))) null else if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
+            const installed = if (!std.meta.eql(sections_key, self.task_runtime.installedSectionsKey(task_id))) null else if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
             slot.instructions = product_instructions.prepareFromSources(
                 self.allocator,
                 if (paths.project) |entry| entry.path else null,
@@ -9553,7 +9560,7 @@ pub const Runtime = struct {
                 false,
             ) catch |err| switch (err) {
                 error.IncompleteSource => {
-                    self.restartTurnSourceRead(task_id, turn, memory_key);
+                    self.restartTurnSourceRead(task_id, turn, sections_key);
                     return error.TaskBusy;
                 },
                 error.OutOfMemory => return error.OutOfMemory,
@@ -9564,7 +9571,7 @@ pub const Runtime = struct {
             if (self.canonical_user_home != null and turn.global_result == null) turn.global_unreadable = true;
             if (self.turn_start_reads.find(task_id, turn.identity)) |reader| self.turn_start_reads.retire(reader);
         } else {
-            slot.instructions = try self.prepareRunInstructionsFor(task_id, workspace, false, !std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id)));
+            slot.instructions = try self.prepareRunInstructionsFor(task_id, workspace, false, !std.meta.eql(sections_key, self.task_runtime.installedSectionsKey(task_id)));
         }
         if (slot.staged.borrow != null) {
             slot.acceptance = .{
@@ -9591,9 +9598,18 @@ pub const Runtime = struct {
             .delivery = &slot.delivery,
             .instructions = &slot.instructions.?,
             .memory = &slot.memory.?.value,
+            .knowledge = &slot.knowledge,
             .reasoning_effort = self.taskReasoningEffort(task_id),
             .command_input = command,
         };
+    }
+
+    /// What the next Run's profile carries besides the user's files.
+    fn sectionsKey(prepared_memory: *const memory_requests.OwnedPreparation, prepared_knowledge: ?*const product_task.OwnedKnowledge) ?[32]u8 {
+        return product_task.sectionsKey(switch (prepared_memory.value) {
+            .ready => |ready| ready.key,
+            .off, .unavailable => null,
+        }, if (prepared_knowledge) |value| value.section else null);
     }
 
     fn gatherMediaJob(self: *Runtime, source: ?control_ports.MediaJobPreparation, workspace: product_workspace.TaskAuthority, slot: *task_driver.RunSlot) ?product_task.OwnedMediaJobExecution {
@@ -9629,6 +9645,8 @@ pub const Runtime = struct {
         slot.instructions = null;
         if (slot.memory) |*value| value.deinit();
         slot.memory = null;
+        if (slot.knowledge) |value| value.deinit();
+        slot.knowledge = null;
         if (slot.staged.borrow) |*borrow| borrow.rollback();
         slot.staged.borrow = null;
         slot.file_readers_root = null;
@@ -11034,6 +11052,10 @@ pub const Runtime = struct {
         self.media_workspace_probe_preparation = preparation;
     }
 
+    pub fn setKnowledgeSearch(self: *Runtime, port: ?control_ports.KnowledgeSearch) void {
+        self.knowledge_search = port;
+    }
+
     pub fn setFileDeliveryPreparation(self: *Runtime, preparation: ?control_ports.FileDeliveryPreparation) void {
         self.file_delivery_preparation = preparation;
     }
@@ -11176,7 +11198,11 @@ pub const Runtime = struct {
     }
 
     pub fn knowledgeManagement(self: *Runtime) knowledge.Management {
-        return self.knowledge.management(.{ .context = self, .contains_fn = containsKnownCredentialText });
+        return self.knowledge.management(self.credentialCheck());
+    }
+
+    pub fn credentialCheck(self: *Runtime) knowledge.CredentialCheck {
+        return .{ .context = self, .contains_fn = containsKnownCredentialText };
     }
 
     pub fn inboxManagement(self: *Runtime) inbox.Management {
@@ -33880,6 +33906,7 @@ const McpCooldownControlHarness = struct {
             _: ?lifecycle.read_office.Input,
             _: ?lifecycle.ScheduledTasksInput,
             _: ?lifecycle.ManageMemoryInput,
+            _: ?lifecycle.search_knowledge.Input,
         ) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (self.fail_next_prepare_run) {

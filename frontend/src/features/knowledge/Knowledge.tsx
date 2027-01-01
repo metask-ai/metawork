@@ -89,9 +89,12 @@ function KnowledgeContent({
 export function Knowledge({
   account,
   onLogin,
+  onUse,
 }: {
   account: Pick<AccountView, "state" | "accountId">;
   onLogin: () => void;
+  /** Opens a new task that asks the space of this name. */
+  onUse: (name: string) => void;
 }) {
   const { t, locale } = useI18n();
   const knowledge = useKnowledge(account);
@@ -153,6 +156,7 @@ export function Knowledge({
   }
   const actions: KnowledgeActions = {
     refreshShared: reload,
+    useInChat: (id) => onUse(nameOf(id)),
     create: (name, description) => apply(changes.create({ name, description })),
     edit: (id, name, description) =>
       apply(changes.edit(id, { name, description })),
@@ -209,6 +213,7 @@ export function Knowledge({
       omittedFiles: opened?.id === space.id ? opened.omitted : 0,
       pages: [],
       unsupplied: ["wiki", "graph"],
+      chatEnabled: space.searchable,
       counts: {
         files: space.files ?? undefined,
         pages: measure?.pages,

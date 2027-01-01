@@ -58,6 +58,7 @@ const stepIcons: Record<ProcessToolKind, Parameters<typeof Icon>[0]["name"]> = {
   bash: "terminal",
   bash_output: "terminal",
   kill_shell: "terminal",
+  knowledge: "book",
   web_search: "globe",
   web_fetch: "globe",
   view_image: "image",
@@ -109,6 +110,7 @@ function toolDetailAvailable(tool: ToolView): boolean {
         tool.redacted,
       );
     case "scheduled_tasks":
+    case "knowledge":
       return tool.presentation.result !== null;
     case "memory":
       // Only a write opens: the note's text as the store wrote it.

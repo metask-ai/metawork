@@ -68,6 +68,8 @@ function words(
 ): StepWords {
   const verb = t(`process.${kind}.step`);
   if (!target) return { verb, object: null, full: null };
+  if (kind === "knowledge")
+    return said(verb, t("knowledge.quoted", { name: target }));
   switch (kind) {
     // A command reads as the model described it, or as it is: another verb
     // before it would say the same thing twice.
@@ -114,6 +116,7 @@ export function kindOf(tool: ToolView): ProcessToolKind {
   if (tool.name === "PresentFiles") return "deliver_file";
   if (tool.name === "ManageScheduledTasks") return "scheduled_tasks";
   if (tool.name === "ManageMemory") return "memory";
+  if (tool.name === "SearchKnowledge") return "knowledge";
   const normalized = tool.name
     .replace(/([a-z])([A-Z])/g, "$1_$2")
     .toLowerCase();
@@ -143,6 +146,8 @@ function presentationTarget(tool: ToolView): string | null {
       return presentation.query;
     case "web_fetch":
       return presentation.url;
+    case "knowledge":
+      return presentation.result?.space ?? null;
     default:
       return null;
   }
@@ -202,6 +207,7 @@ const summaryOrder = [
   "bash",
   "mcp",
   "skill",
+  "knowledge",
   "web_search",
   "web_fetch",
   "read",

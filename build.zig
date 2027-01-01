@@ -250,8 +250,16 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
     const knowledge_tests = b.addTest(.{ .name = "metawork-knowledge", .root_module = test_modules.product_knowledge });
     const run_knowledge_tests = b.addRunArtifact(knowledge_tests);
-    b.step("test-knowledge", "Run Product knowledge space tests").dependOn(&run_knowledge_tests.step);
-    artifacts.tests.step.dependOn(&run_knowledge_tests.step);
+    const knowledge_step = b.step("test-knowledge", "Run Product knowledge space tests and those of the tool that searches one");
+    knowledge_step.dependOn(&run_knowledge_tests.step);
+    const search_knowledge_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/search_knowledge.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    search_knowledge_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
+    knowledge_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-search-knowledge-unit", .root_module = search_knowledge_unit })).step);
+    artifacts.tests.step.dependOn(knowledge_step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
@@ -1412,6 +1420,16 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
     execution_link_module.addImport("metawork_product_office_component", existingImport(test_modules.app, "metawork_product_office_component"));
+    const knowledge_search = b.createModule(.{
+        .root_source_file = b.path("src/app/knowledge_search.zig"),
+        .target = test_modules.app_execution_host.resolved_target,
+        .optimize = test_modules.app_execution_host.optimize,
+    });
+    for ([_][]const u8{ "metawork_agent", "metawork_product_control_ports", "metawork_product_knowledge" }) |name| {
+        knowledge_search.addImport(name, existingImport(test_modules.app, name));
+        execution_link_module.addImport(name, existingImport(test_modules.app, name));
+    }
+    execution_link_module.addImport("app_knowledge_search", knowledge_search);
     execution_link_module.addImport("starvation", starvation);
     execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
@@ -2356,6 +2374,10 @@ fn addMcpInteropTests(
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
     // The memory cases open the store over the engine Application composes.
     cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
+    cases.addImport("metawork_product_knowledge", modules.product_knowledge);
+    const knowledge_coordinator = b.createModule(.{ .root_source_file = b.path("src/app/knowledge_coordinator.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
+    for (modules.app.import_table.keys(), modules.app.import_table.values()) |name, dependency| knowledge_coordinator.addImport(name, dependency);
+    cases.addImport("knowledge_coordinator", knowledge_coordinator);
     const auto_install_step = b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls");
     auto_install_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
     auto_install_step.dependOn(&hang_report_tests.step);
@@ -3901,6 +3923,7 @@ fn wireAgentCore(
     product_control_ports.addImport("metawork_product_models_contract", models_contract);
     product_control_ports.addImport("product_models_ports", models_ports);
     product_control_ports.addImport("metawork_product_mcp", product_mcp);
+    product_control_ports.addImport("metawork_product_knowledge", product_knowledge);
     product_control_ports.addImport("metawork_product_schedule", product_schedule);
     product_control_ports.addImport("metawork_product_task", product_task);
     const product_workspace_runtime = b.createModule(.{

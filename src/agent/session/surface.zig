@@ -147,6 +147,8 @@ pub const max_instruction_text_bytes: usize = 32 * 1024;
 pub const max_instruction_path_bytes: usize = 4096;
 /// The longest memory section a caller may supply (`Instructions.memory`).
 pub const max_memory_section_bytes: usize = 24 * 1024;
+/// The longest section on what the Run may search (`Instructions.knowledge`).
+pub const max_knowledge_section_bytes: usize = 20 * 1024;
 
 /// A file of the user's own instructions, as the caller read it. The Agent
 /// decides how it becomes a prompt section; the caller never names one.
@@ -176,6 +178,9 @@ pub const Instructions = struct {
     /// rendered it: non-empty UTF-8 with no NUL, at most
     /// `max_memory_section_bytes`. Null carries none.
     memory: ?[]const u8 = null,
+    /// The `host:knowledge` section, under the same rules, at most
+    /// `max_knowledge_section_bytes`.
+    knowledge: ?[]const u8 = null,
 };
 
 /// Which supplied documents Core accepted. Core refuses a profile as a whole;
@@ -184,6 +189,7 @@ pub const InstructionsApplied = struct {
     global: bool = false,
     project: bool = false,
     memory: bool = false,
+    knowledge: bool = false,
 };
 
 /// Whether `path` can be a document's source line: non-empty UTF-8 with no
@@ -198,8 +204,9 @@ pub fn validInstructionPath(path: []const u8) bool {
 }
 
 pub fn validateInstructions(value: Instructions) error{InvalidInstructions}!void {
-    if (value.memory) |text| {
-        if (text.len == 0 or text.len > max_memory_section_bytes or
+    for ([_]struct { ?[]const u8, usize }{ .{ value.memory, max_memory_section_bytes }, .{ value.knowledge, max_knowledge_section_bytes } }) |section| {
+        const text = section[0] orelse continue;
+        if (text.len == 0 or text.len > section[1] or
             !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null)
             return error.InvalidInstructions;
     }

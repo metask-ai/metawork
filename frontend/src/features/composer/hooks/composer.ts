@@ -1110,6 +1110,22 @@ export function useComposer(input: ComposerInput) {
     input.openNewTaskDraft();
     return "opened";
   }
+  /**
+   * Knowledge's "Use in a chat": `prompt` goes before what the unscoped new
+   * task's draft says, and the draft opens for the person to go on.
+   */
+  async function startWithPrompt(prompt: string) {
+    if (bridgeUnavailable) return;
+    const draft = await newTaskDrafts.loadDraft(unscopedNewTaskDraftId);
+    // A Skill's draft has no message to begin, and one that begins so
+    // already needs no more: it only opens.
+    if (draft.kind !== "skill" && !draft.text.startsWith(prompt))
+      newTaskDrafts.setDraft(unscopedNewTaskDraftId, {
+        ...draft,
+        text: prompt + draft.text,
+      });
+    input.openNewTaskDraft();
+  }
   /** Goes on with the shown Task's goal, or ends it. */
   async function controlGoal(action: "resume" | "end"): Promise<boolean> {
     if (!activeTask || newTaskDraftActive || bridgeUnavailable) return false;
@@ -1454,6 +1470,7 @@ export function useComposer(input: ComposerInput) {
     controlGoal,
     applyStarterPrompt,
     startWithSkill,
+    startWithPrompt,
     fileReferenceAllowed,
     quotesAvailable,
     addQuotes: quotes.add,

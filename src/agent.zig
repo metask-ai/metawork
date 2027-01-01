@@ -28,6 +28,7 @@ pub const parseMcpManage = session_impl.parseMcpManage;
 pub const view_image = session_impl.view_image;
 pub const read_office = session_impl.read_office;
 pub const load_python_runtime = session_impl.load_python_runtime;
+pub const search_knowledge = session_impl.search_knowledge;
 pub const FileDeliveryInput = session_impl.FileDeliveryInput;
 pub const FileDeliveryInspection = session_impl.FileDeliveryInspection;
 pub const max_outputs_per_run = session_impl.max_outputs_per_run;

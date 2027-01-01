@@ -1982,6 +1982,7 @@ const Stuck = struct {
         office: Parameter(SessionPort, Prepared, 8),
         scheduled: Parameter(SessionPort, Prepared, 9),
         memory: Parameter(SessionPort, Prepared, 10),
+        knowledge: Parameter(SessionPort, Prepared, 11),
     ) Return(SessionPort, Prepared) {
         if (stuck.fault) |fault| if (fault.at == .prepare) {
             stuck.fault = null;
@@ -1989,7 +1990,7 @@ const Stuck = struct {
         };
         const call = calls.begin(.prepare_run);
         defer calls.end(call, 0);
-        return stuck.session.?.prepare_run_with_tools(context, input, image, delivery, mcp, video, audio, vision, office, scheduled, memory);
+        return stuck.session.?.prepare_run_with_tools(context, input, image, delivery, mcp, video, audio, vision, office, scheduled, memory, knowledge);
     }
     fn exportCheckpoint(
         context: ?*anyopaque,

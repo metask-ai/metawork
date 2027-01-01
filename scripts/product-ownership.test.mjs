@@ -158,6 +158,7 @@ const TASK_CAPABILITIES = [
   "task/state.zig:OwnedImageExecution",
   "task/state.zig:OwnedMediaJobExecution",
   "task/state.zig:OwnedFileDelivery",
+  "task/state.zig:OwnedKnowledge",
   "task/state.zig:OwnedFileReaders",
   "task/view.zig:TextProjection",
   "task/view.zig:CatalogProjection",
@@ -238,6 +239,9 @@ const TASK_EXPORTS = [
   "OwnedFileReaders",
   "FileReaderPreparation",
   "OwnedFileDelivery",
+  "OwnedKnowledge",
+  // Control asks it whether a Session's profile is the next Run's.
+  "sectionsKey",
   "MemoryPreparation",
   "MemoryProject",
   "MemoryUse",

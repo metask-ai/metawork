@@ -1154,9 +1154,9 @@ fn answerSession(
                 entry.memory.input(value.task_id)
             else
                 null;
-            if (request.image == null and request.video == null and request.audio == null and !request.delivery and request.vision == null and !request.office) {
+            if (request.image == null and request.video == null and request.audio == null and !request.delivery and request.vision == null and !request.office and !request.knowledge) {
                 break :prepared reply(self, method, if (mcp_manage != null or scheduled_tasks != null or memory != null)
-                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, null, scheduled_tasks, memory)
+                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, null, scheduled_tasks, memory, null)
                 else
                     session.prepareRun(request.input));
             }
@@ -1172,6 +1172,7 @@ fn answerSession(
                 if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice } else null,
                 scheduled_tasks,
                 memory,
+                if (request.knowledge) .{ .context = effects, .search_fn = RunEffects.searchKnowledge } else null,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -1812,6 +1813,18 @@ const RunEffects = struct {
             .failed => answer.value,
             .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .out_of_memory } } else .{ .failed = .size_limit },
         };
+    }
+
+    fn searchKnowledge(ctx: *anyopaque, allocator: std.mem.Allocator, args: contract.search_knowledge.Arguments, cancellation: *contract.CompletionCancellation) contract.search_knowledge.Outcome {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        var answer = callBack(self.server, .knowledge_search, self.handle, .{ .run_id = self.run_id, .args = args }, .http(cancellation)) orelse return .{ .failed = .unavailable };
+        defer answer.deinit();
+        const found = switch (answer.value) {
+            .failed => return answer.value,
+            .found => |bytes| bytes,
+        };
+        if (found.len > contract.search_knowledge.max_answer_bytes) return .{ .failed = .unavailable };
+        return .{ .found = allocator.dupe(u8, found) catch return .{ .failed = .unavailable } };
     }
 
     fn visionInput(self: *RunEffects) contract.view_image.Input {

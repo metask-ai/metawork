@@ -45,6 +45,7 @@ const kinds = {
   LoadPythonRuntime: "other",
   ManageScheduledTasks: "scheduled_tasks",
   ManageMemory: "memory",
+  SearchKnowledge: "knowledge",
   Bash: "bash",
   mcp__notes__search: "mcp",
 };

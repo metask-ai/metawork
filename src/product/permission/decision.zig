@@ -337,8 +337,9 @@ pub const Outcome = union(enum) {
 /// same-named MCP or built-in tool is not (as in `hostToolPermissionContext`).
 /// ManageMemory writes only MetaWork's own memory notes, which the
 /// conversation's card shows and Settings undoes; a Run without memory never
-/// reaches it.
-pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage", "GenerateAudio", "ManageMemory" };
+/// reaches it. SearchKnowledge only reads the user's own knowledge spaces, once
+/// they started using them.
+pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage", "GenerateAudio", "ManageMemory", "SearchKnowledge" };
 
 fn routineHostTool(request: Request) bool {
     if (request.tool_namespace != .host) return false;

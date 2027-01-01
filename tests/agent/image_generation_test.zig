@@ -20,7 +20,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 10;
+const current_host_tools = 11;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -141,8 +141,9 @@ const CoreProbe = struct {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
                 // The releases before ManageScheduledTasks, before
-                // ManageMemory and before GenerateAudio: the same rules.
-                7, 8, 9 => host.permission_rules,
+                // ManageMemory, before GenerateAudio and before
+                // SearchKnowledge: the same rules.
+                7, 8, 9, 10 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
@@ -4170,7 +4171,7 @@ fn expectAudioRun(h: *Harness, session: anytype, case: AudioCase) !void {
     var gateway: AudioGateway = .{ .harness = h };
     var output = try mediaJobOutput(std.Thread.getCurrentId(), h.root, media_job_output.audio);
     defer output.deinit();
-    const id = try session.prepareRunWithSchedule(.{ .text = audio_prompt }, null, null, null, null, gateway.input(output.port()), null, null, null, null);
+    const id = try session.prepareRunWithSchedule(.{ .text = audio_prompt }, null, null, null, null, gateway.input(output.port()), null, null, null, null, null);
     {
         var run = switch (session.beginRunOutcome(id)) {
             .run => |run| run,

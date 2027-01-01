@@ -1,8 +1,9 @@
 //! Knowledge spaces: what the signed-in account keeps in the company's
 //! knowledge service, as MetaWork shows and changes it. The service has the
 //! spaces and their files; this aggregate decides what may be asked of it and
-//! keeps, for one account at a time, only the list the user is looking at and
-//! the deletion they were asked to confirm.
+//! keeps, for one account at a time, only the list the user is looking at,
+//! which is also what a Run may search, and the deletion they were asked to
+//! confirm.
 //!
 //! Nothing is asked before the user has started using knowledge spaces with
 //! the account: the first request makes an account there.
@@ -10,6 +11,7 @@
 const std = @import("std");
 const log = @import("metawork_log_contract");
 pub const service = @import("knowledge/service.zig");
+pub const search = @import("knowledge/search.zig");
 pub const upload = @import("knowledge/upload.zig");
 pub const changes = service.changes;
 
@@ -22,6 +24,8 @@ pub const Request = union(enum) {
     files: service.Id,
     /// What can be read of one file.
     file: service.FileRef,
+    /// For a Run, of a space it was given.
+    search: search.Query,
     create: changes.Draft,
     edit: struct { space: service.Id, draft: changes.Draft },
     /// Deletes one of the user's own spaces, or takes a shared one off their
@@ -34,7 +38,8 @@ pub const Request = union(enum) {
     pub fn reads(self: Request) bool {
         return switch (self) {
             .spaces, .measures, .files, .file => true,
-            .create, .edit, .remove, .remove_material => false,
+            // Each is a Run's own.
+            .search, .create, .edit, .remove, .remove_material => false,
         };
     }
 
@@ -42,6 +47,7 @@ pub const Request = union(enum) {
     pub fn clone(self: Request, arena: Allocator) Allocator.Error!Request {
         return switch (self) {
             .file => |ref| .{ .file = .{ .space = ref.space, .path = try arena.dupe(u8, ref.path) } },
+            .search => |query| .{ .search = try query.clone(arena) },
             .create => |draft| .{ .create = try cloneDraft(draft, arena) },
             .edit => |edit| .{ .edit = .{ .space = edit.space, .draft = try cloneDraft(edit.draft, arena) } },
             .remove_material => |material| .{ .remove_material = .{ .space = material.space, .path = try arena.dupe(u8, material.path), .folder = material.folder } },
@@ -93,6 +99,7 @@ pub const Management = struct {
     admit_fn: *const fn (*anyopaque, Caller, Request) Admission,
     answer_fn: *const fn (*anyopaque, *std.Io.Writer, u64, []const u8, service.Result, []const service.Fault) Allocator.Error!void,
     follow_fn: *const fn (*anyopaque, ?[]const u8) void,
+    wants_list_fn: *const fn (*anyopaque, []const u8, i64) bool,
     own_fn: *const fn (*anyopaque, account: []const u8, service.Id) ?changes.Own,
     write_upload_fn: *const fn (*anyopaque, *std.Io.Writer, u64, ?upload.View) std.Io.Writer.Error!void,
     record_upload_fn: *const fn (*anyopaque, []const upload.Item) void,
@@ -127,6 +134,12 @@ pub const Management = struct {
     pub fn follow(self: Management, account: ?[]const u8) void {
         self.follow_fn(self.context, account);
     }
+
+    /// Whether the list of `account` is to be read now for the next Runs. True
+    /// counts as having asked. Milliseconds of any one clock.
+    pub fn wantsList(self: Management, account: []const u8, now_ms: i64) bool {
+        return self.wants_list_fn(self.context, account, now_ms);
+    }
 };
 
 /// The one known-credential match of the Host, which Control lends.
@@ -134,7 +147,7 @@ pub const CredentialCheck = struct {
     context: *anyopaque,
     contains_fn: *const fn (*anyopaque, []const u8) bool,
 
-    fn contains(self: CredentialCheck, text: []const u8) bool {
+    pub fn contains(self: CredentialCheck, text: []const u8) bool {
         return self.contains_fn(self.context, text);
     }
 };
@@ -144,6 +157,10 @@ pub const Runtime = struct {
     log_sink: ?log.Sink,
     credentials: ?CredentialCheck = null,
     listed: ?Listed = null,
+    /// Whose list was last asked for in the background, and when.
+    asked: ?struct { account: u64, at_ms: i64 } = null,
+    /// A Run began since then.
+    used: bool = false,
     confirmation: ?Confirmation = null,
     /// Of the last confirmation; none is given twice.
     last_number: u64 = 0,
@@ -158,7 +175,10 @@ pub const Runtime = struct {
         account: []const u8,
         spaces: []const Entry,
     };
-    const Entry = struct { id: service.Id, name: []const u8, shared: bool };
+    const Entry = struct { id: service.Id, name: []const u8, shared: bool, subject: []const u8, owner: []const u8, searchable: bool };
+    /// A Run that begins finds a list no older than this, or the last one
+    /// there is.
+    const list_age_ms = 5 * std.time.ms_per_min;
 
     pub fn init(allocator: Allocator, log_sink: ?log.Sink) Runtime {
         return .{ .allocator = allocator, .log_sink = log_sink };
@@ -172,7 +192,7 @@ pub const Runtime = struct {
     /// `credentials` decides what of a file's text the interface may show.
     pub fn management(self: *Runtime, credentials: CredentialCheck) Management {
         self.credentials = credentials;
-        return .{ .context = self, .admit_fn = admit, .answer_fn = answer, .follow_fn = follow, .own_fn = own, .write_upload_fn = writeUpload, .record_upload_fn = recordUpload };
+        return .{ .context = self, .admit_fn = admit, .answer_fn = answer, .follow_fn = follow, .wants_list_fn = wantsList, .own_fn = own, .write_upload_fn = writeUpload, .record_upload_fn = recordUpload };
     }
 
     fn owner(context: *anyopaque) *Runtime {
@@ -205,9 +225,37 @@ pub const Runtime = struct {
 
     fn follow(context: *anyopaque, account: ?[]const u8) void {
         const self = owner(context);
+        if (account == null) self.asked = null;
         const listed = self.listed orelse return;
         if (account) |current| if (std.mem.eql(u8, listed.account, current)) return;
         self.forget();
+    }
+
+    fn wantsList(context: *anyopaque, account: []const u8, now_ms: i64) bool {
+        const self = owner(context);
+        const whose = std.hash.Wyhash.hash(0, account);
+        if (self.asked) |asked| if (asked.account == whose and !(self.used and now_ms - asked.at_ms >= list_age_ms)) return false;
+        self.asked = .{ .account = whose, .at_ms = now_ms };
+        self.used = false;
+        return true;
+    }
+
+    pub const ForRun = struct { account: []const u8, spaces: []search.Space };
+
+    /// Whose spaces a Run that begins now may search, and which, in `arena`;
+    /// null for none. It reads what is there and waits for nothing.
+    pub fn forRun(self: *Runtime, arena: Allocator) Allocator.Error!?ForRun {
+        self.used = true;
+        const listed = if (self.listed) |*listed| listed else return null;
+        var spaces: std.ArrayList(search.Space) = .empty;
+        for (listed.spaces) |space| if (space.searchable) try spaces.append(arena, .{
+            .id = space.id,
+            .name = try arena.dupe(u8, space.name),
+            .subject = try arena.dupe(u8, space.subject),
+            .shared_by = if (space.shared) try arena.dupe(u8, space.owner) else "",
+        });
+        if (spaces.items.len == 0) return null;
+        return .{ .account = try arena.dupe(u8, listed.account), .spaces = spaces.items };
     }
 
     fn admit(context: *anyopaque, caller: Caller, request: Request) Admission {
@@ -240,6 +288,7 @@ pub const Runtime = struct {
             .spaces => |read| return .{ .work = .{ .spaces = .{ .fresh = read.fresh } } },
             .files => |id| return .{ .work = .{ .files = id } },
             .file => |ref| return .{ .work = .{ .file = ref } },
+            .search => |query| return .{ .work = .{ .search = query } },
             .measures => {
                 follow(context, account);
                 const listed = self.listed orelse return .{ .refused = .superseded };
@@ -283,6 +332,11 @@ pub const Runtime = struct {
                 const hidden = content == .text and self.credentials.?.contains(content.text.body);
                 writeContent(writer, request_id, if (hidden) .none else content) catch return error.OutOfMemory;
             },
+            .found => |found| {
+                var scratch: std.heap.ArenaAllocator = .init(self.allocator);
+                defer scratch.deinit();
+                search.write(writer, scratch.allocator(), found, self.credentials.?) catch return error.OutOfMemory;
+            },
         }
     }
 
@@ -299,7 +353,14 @@ pub const Runtime = struct {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         errdefer arena.deinit();
         const entries = try arena.allocator().alloc(Entry, shown.len);
-        for (shown, entries) |space, *kept| kept.* = .{ .id = space.id, .name = try arena.allocator().dupe(u8, space.name), .shared = space.shared };
+        for (shown, entries) |space, *listed| listed.* = .{
+            .id = space.id,
+            .name = try arena.allocator().dupe(u8, space.name),
+            .shared = space.shared,
+            .subject = try arena.allocator().dupe(u8, if (space.subject.len != 0) space.subject else space.description),
+            .owner = try arena.allocator().dupe(u8, space.owner),
+            .searchable = space.searchable,
+        };
         const of = try arena.allocator().dupe(u8, account);
         follow(self, account);
         if (self.listed) |*listed| listed.arena.deinit();
@@ -465,6 +526,7 @@ fn writeSpaces(writer: *std.Io.Writer, request_id: u64, spaces: []const service.
         .shared = space.shared,
         .files = space.files,
         .state = space.state,
+        .searchable = space.searchable,
     });
     try json.endArray();
     try json.endObject();
@@ -515,10 +577,12 @@ fn writeContent(writer: *std.Io.Writer, request_id: u64, content: service.Conten
 pub const testing = struct {
     /// A check that knows one key.
     pub const credentials: CredentialCheck = .{ .context = undefined, .contains_fn = contains };
-    const key = "sk-known-key";
+    pub const key = "sk-known-key";
+    /// It knows this one too, which JSON spells otherwise.
+    pub const quoted_json = "pass\\\"word";
 
     fn contains(_: *anyopaque, text: []const u8) bool {
-        return std.mem.indexOf(u8, text, key) != null;
+        return std.mem.indexOf(u8, text, key) != null or std.mem.indexOf(u8, text, "pass\"word") != null;
     }
 };
 
@@ -618,6 +682,27 @@ test "knowledge: nothing is asked before the account is there and has started, a
     try std.testing.expect(port.admit(.{ .account = "7" }, .measures) == .work);
     port.follow("8");
     try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "8" }, .measures).refused);
+}
+
+test "knowledge: the list for Runs is read once for an account, then only when a Run used one five minutes old" {
+    var harness: Harness = .{};
+    defer harness.deinit();
+    const port = harness.runtime.management(testing.credentials);
+    const arena = harness.arena.allocator();
+    try std.testing.expect(port.wantsList("7", 0) and !port.wantsList("7", 10 * Runtime.list_age_ms));
+    try std.testing.expectEqual(null, try harness.runtime.forRun(arena));
+    try std.testing.expect(!port.wantsList("7", Runtime.list_age_ms - 1) and port.wantsList("7", Runtime.list_age_ms));
+    try std.testing.expect(!port.wantsList("7", 9 * Runtime.list_age_ms));
+    // Another account at once, and the same one after signing out.
+    try std.testing.expect(port.wantsList("8", 0));
+    port.follow(null);
+    try std.testing.expect(port.wantsList("8", 0));
+    // Only what may be searched now: neither a closed space nor an empty one.
+    var script: service.testing.Service = .{ .answers = whole_service };
+    _ = try harness.ask(&script, 1, .{ .spaces = .{ .fresh = false } });
+    const run = (try harness.runtime.forRun(arena)).?;
+    try std.testing.expectEqual(1, run.spaces.len);
+    try std.testing.expectEqualStrings("Papers", run.spaces[0].subject);
 }
 
 test "knowledge: figures that cannot be read leave the list alone, and the log says which half failed" {
@@ -759,4 +844,5 @@ test "knowledge: a space with more files than one answer holds says how many are
 
 test {
     std.testing.refAllDecls(service);
+    std.testing.refAllDecls(search);
 }

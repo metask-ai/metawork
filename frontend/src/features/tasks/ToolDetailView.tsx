@@ -1,4 +1,5 @@
 import type { ToolView } from "../../contracts/contracts.ts";
+import type { KnowledgeToolPresentation } from "../../contracts/knowledge-tool.ts";
 import { CodeBlock } from "../../components/ai/index.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
@@ -259,12 +260,49 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
       return <ScheduledToolDetails presentation={presentation} />;
     case "memory":
       return <MemoryToolDetails presentation={presentation} />;
+    case "knowledge":
+      return <KnowledgeToolDetails presentation={presentation} />;
     case "write":
     case "edit":
     case "kill_shell":
     case "web_search":
       return null;
   }
+}
+
+/** The passages and rows the model read, each under where it is from. */
+function KnowledgeToolDetails({
+  presentation: { result },
+}: {
+  presentation: KnowledgeToolPresentation;
+}) {
+  const { t } = useI18n();
+  if (!result) return null;
+  const parts = [
+    ...result.passages.map(({ file, section, page, text }) => ({
+      from: [file, section, page && t("knowledge.tool.page", { n: page })],
+      text,
+    })),
+    ...result.rows.map(({ table, text }) => ({ from: [table], text })),
+  ];
+  return (
+    <>
+      {parts.map(({ from, text }, index) => (
+        <ToolField
+          key={index}
+          label={from.filter(Boolean).join(" · ")}
+          value={text}
+        />
+      ))}
+      {(result.omitted > 0 || !parts.length) && (
+        <p className="projection-note">
+          {t(`knowledge.tool.${result.omitted > 0 ? "omitted" : "nothing"}`, {
+            n: result.omitted,
+          })}
+        </p>
+      )}
+    </>
+  );
 }
 
 function ScheduledToolDetails({

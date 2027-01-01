@@ -615,6 +615,7 @@ function AppContent() {
     composerLocked,
     applyStarterPrompt,
     startWithSkill,
+    startWithPrompt,
   } = composerState;
   const modelSetup = useModelSetup({
     snapshot,
@@ -1573,6 +1574,7 @@ function AppContent() {
           key={snapshot.account.accountId}
           account={snapshot.account}
           onLogin={account.beginLogin}
+          onUse={(name) => void startWithPrompt(t("knowledge.ask", { name }))}
         />
       ) : route === "skills" ? (
         <SkillsManagement

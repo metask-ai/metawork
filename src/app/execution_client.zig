@@ -1846,6 +1846,19 @@ fn performCallback(
             defer if (result == .page) allocator.free(result.page);
             return encodeAnswer(generation, method, result);
         },
+        .knowledge_search => {
+            const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
+                return encodeAnswer(generation, method, .{ .failed = .unavailable });
+            defer loan.giveBack();
+            const input = loan.effects.knowledge orelse return encodeAnswer(generation, method, .{ .failed = .unavailable });
+            if (!request.args.valid()) return encodeAnswer(generation, method, .{ .failed = .invalid_arguments });
+            var cancel: contract.CompletionCancellation = .{};
+            callback.watchHttp(&cancel);
+            defer callback.unwatchHttp();
+            const result = input.search_fn(input.context, allocator, request.args, &cancel);
+            defer if (result == .found) allocator.free(result.found);
+            return encodeAnswer(generation, method, result);
+        },
         .vision_read, .image_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
@@ -3220,6 +3233,7 @@ fn sessionPrepareRun(context: ?*anyopaque, input: surface.RunInput) Allocating!u
 /// A Run's effects that stay with the Host, by what Product prepared.
 const RunEffects = struct {
     office: ?contract.read_office.Input = null,
+    knowledge: ?contract.search_knowledge.Input = null,
     vision: ?contract.view_image.Input = null,
     image: ?surface.ImageGenerationRunInput,
     video: ?contract.MediaJobInput,
@@ -3247,6 +3261,7 @@ fn sessionPrepareRunWithTools(
     office: ?contract.read_office.Input,
     scheduled: ?contract.ScheduledTasksInput,
     memory: ?contract.ManageMemoryInput,
+    knowledge: ?contract.search_knowledge.Input,
 ) Allocating!u64 {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
@@ -3257,7 +3272,7 @@ fn sessionPrepareRunWithTools(
         if (scheduled) |capability| remote.scheduled_tasks = capability;
         if (memory) |capability| remote.memory = capability;
     }
-    const has_effects = image != null or video != null or audio != null or delivery != null or vision != null or office != null;
+    const has_effects = image != null or video != null or audio != null or delivery != null or vision != null or office != null or knowledge != null;
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
@@ -3279,12 +3294,13 @@ fn sessionPrepareRunWithTools(
         .audio = if (audio) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model, .lengths = value.lengths } else null,
         .delivery = delivery != null,
         .office = office != null,
+        .knowledge = knowledge != null,
         .vision = if (vision) |v| .{ .target = v.target, .can_disable_reasoning = v.can_disable_reasoning } else null,
     });
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
-        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .office = office, .video = video, .audio = audio, .delivery = delivery } });
+        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .office = office, .knowledge = knowledge, .video = video, .audio = audio, .delivery = delivery } });
     }
     return run_id;
 }

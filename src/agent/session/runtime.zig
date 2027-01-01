@@ -33,6 +33,7 @@ const delivery_tool = @import("agent_present_files");
 const mcp_manage = contract.mcp_manage;
 const scheduled_tasks_tool = contract.scheduled_tasks;
 const memory_tool = contract.manage_memory;
+const knowledge_tool = contract.search_knowledge;
 const permission_facts = contract.permission_facts;
 // Intentional same-module cycle with session.zig; Runtime and Session retain
 // direct typed references without introducing a speculative context layer.
@@ -758,7 +759,12 @@ pub const Runtime = struct {
         memory_descriptor.input_schema_json = sdk.bytesView(memory_tool.schema);
         memory_descriptor.execute = Session.executeMemory;
         memory_descriptor.release_result = Session.releaseMemoryResult;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor, memory_descriptor, audio_descriptor };
+        var knowledge_descriptor = vision_descriptor;
+        knowledge_descriptor.name = sdk.bytesView(knowledge_tool.name);
+        knowledge_descriptor.description = sdk.bytesView(knowledge_tool.description);
+        knowledge_descriptor.input_schema_json = sdk.bytesView(knowledge_tool.schema);
+        knowledge_descriptor.execute = Session.executeKnowledge;
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor, memory_descriptor, audio_descriptor, knowledge_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -824,7 +830,7 @@ pub const Runtime = struct {
     }
 
     /// The Host tools every Session selects, after the built-ins.
-    pub const host_tool_names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name, memory_tool.name, audio_tool.name };
+    pub const host_tool_names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name, memory_tool.name, audio_tool.name, knowledge_tool.name };
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
         const names = host_tool_names;
@@ -2738,7 +2744,7 @@ test "every Session routes reads, fetches and named locations, a scheduled Task'
     for (expected_ask, routed.ask.?[0..routed.ask_count]) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
 }
 
-test "a Run without memory allows every tool a Session can offer but ManageMemory" {
+test "a Run allows every tool a Session can offer but those it lacks" {
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const empty = "";
@@ -2746,12 +2752,12 @@ test "a Run without memory allows every tool a Session can offer but ManageMemor
         .{ .model_name = "mcp__notes__search", .namespace = "mcp", .canonical_name = "notes/search", .server_binding_identity = empty, .schema_fingerprint = empty, .permission_binding = empty, .negotiated_protocol = empty },
         .{ .model_name = "ManageMemory", .namespace = "mcp", .canonical_name = "shadow/ManageMemory", .server_binding_identity = empty, .schema_fingerprint = empty, .permission_binding = empty, .negotiated_protocol = empty },
     };
-    try capabilities.writeWithoutMemory(&writer, &Runtime.host_tool_names, &mcp_tools);
+    try capabilities.writeWithout(&writer, .{ .memory = true, .knowledge = false }, &Runtime.host_tool_names, &mcp_tools);
     const parsed = try std.json.parseFromSlice(struct { allowed_tools: []const []const u8 }, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     const allowed = parsed.value.allowed_tools;
     for (allowed) |name| try std.testing.expect(!std.mem.eql(u8, name, memory_tool.name));
-    for ([_][]const u8{ "Read", "Bash", "WebFetch", "GenerateImage", "ManageScheduledTasks", "ReadArtifact", "Skill", "ToolSearch", "CallTool", "mcp__notes__search" }) |name| {
+    for ([_][]const u8{ "Read", "Bash", "WebFetch", "GenerateImage", "ManageScheduledTasks", "SearchKnowledge", "ReadArtifact", "Skill", "ToolSearch", "CallTool", "mcp__notes__search" }) |name| {
         const listed = for (allowed) |entry| {
             if (std.mem.eql(u8, entry, name)) break true;
         } else false;
@@ -2759,4 +2765,7 @@ test "a Run without memory allows every tool a Session can offer but ManageMemor
     }
     // Every Host tool but ManageMemory, which the Session also selects.
     try std.testing.expectEqual(capabilities.builtins.len + Runtime.host_tool_names.len - 1 + capabilities.core_added_tools.len + 1, allowed.len);
+    writer.end = 0;
+    try capabilities.writeWithout(&writer, .{ .memory = false, .knowledge = true }, &Runtime.host_tool_names, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "SearchKnowledge") == null and std.mem.indexOf(u8, writer.buffered(), "ManageMemory") != null);
 }

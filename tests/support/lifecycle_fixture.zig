@@ -201,6 +201,8 @@ pub const Plan = enum {
     ui_wait_repeated,
     /// Calls LoadPythonRuntime, says what it returned and completes.
     python_then_complete,
+    /// The same with a SearchKnowledge call.
+    knowledge_then_complete,
     ask_question,
     callback_failed,
     controlled_callback_failed,
@@ -654,6 +656,7 @@ pub const FakeCore = struct {
     audio_tool: ?wire.HostToolV1 = null,
     vision_tool: ?wire.HostToolV1 = null,
     python_tool: ?wire.HostToolV1 = null,
+    knowledge_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
     last_allowed_tool_names: [max_recorded_allowed_tools][32]u8 = [_][32]u8{.{0} ** 32} ** max_recorded_allowed_tools,
@@ -1449,14 +1452,15 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[1] else null;
-    fake_core.video_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[3] else null;
-    fake_core.audio_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[9] else null;
-    fake_core.vision_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[4] else null;
-    fake_core.python_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[6] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[1] else null;
+    fake_core.video_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[3] else null;
+    fake_core.audio_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[9] else null;
+    fake_core.vision_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[4] else null;
+    fake_core.python_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[6] else null;
+    fake_core.knowledge_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[10] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 10 and
+        config.?.host_tool_count == 11 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1646,7 +1650,8 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 20 and
+                host.allowed_tool_count == 21 and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[20]) catch "", "SearchKnowledge") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadPythonRuntime") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[18]) catch "", "ManageMemory") and
@@ -2793,10 +2798,9 @@ pub fn sessionAbortCompact(
     return wire.STATUS_INVALID_ARGUMENT;
 }
 
-/// One LoadPythonRuntime call, as Core makes it. A call that ends with the
-/// Run says nothing.
-fn callPythonRuntime(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64) bool {
-    const tool = fake_core.python_tool.?;
+/// One call of a Host tool that waits, as Core makes it. A call that ends
+/// with the Run says nothing.
+fn callWaitingTool(tool: wire.HostToolV1, arguments: []const u8, session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64) bool {
     var result: wire.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
     defer tool.release_result.?(tool.ctx, &result);
     const status = tool.execute.?(tool.ctx, &.{
@@ -2806,7 +2810,7 @@ fn callPythonRuntime(session: *FakeSession, handle: ?*wire.SessionHandle, run_id
         .run_id = run_id,
         .session_id = sdk.bytesView(session.session_id[0..session.session_id_len]),
         .job_id = sdk.bytesView(""),
-    }, sdk.bytesView("{}"), &result);
+    }, sdk.bytesView(arguments), &result);
     if (status == wire.HOST_FAILED) {
         // Only the end of its Run fails this call, and the wait is woken
         // before the abort reaches Core.
@@ -3318,7 +3322,8 @@ pub fn sessionRunInput(
             }
         }
     }
-    if (plan == .python_then_complete and !callPythonRuntime(session, handle, run_id)) return wire.STATUS_CALLBACK_FAILED;
+    if (plan == .python_then_complete and !callWaitingTool(fake_core.python_tool.?, "{}", session, handle, run_id)) return wire.STATUS_CALLBACK_FAILED;
+    if (plan == .knowledge_then_complete and !callWaitingTool(fake_core.knowledge_tool.?, "{\"kb\":\"01234567\",\"query\":\"when\"}", session, handle, run_id)) return wire.STATUS_CALLBACK_FAILED;
     if (plan == .controlled_executing_tools) {
         var tool_buffer: [256]u8 = undefined;
         const tool_json = std.fmt.bufPrint(

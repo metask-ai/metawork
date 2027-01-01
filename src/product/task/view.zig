@@ -1930,6 +1930,7 @@ pub fn toolKind(name: []const u8) ToolKind {
         .{ "ManageMcp", .manage_mcp },
         .{ "ManageScheduledTasks", .scheduled_tasks },
         .{ "ManageMemory", .memory },
+        .{ "SearchKnowledge", .knowledge },
     });
     if (builtins.get(name)) |kind| return kind;
     return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
@@ -1970,6 +1971,8 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
         // The note a call names; a list names none.
         .memory => parse(struct { id: ?[]const u8 = null }, "id", allocator, tool),
+        // The call names the space by an id; what it found, by its name.
+        .knowledge => if (tool.content_truncated or tool.content.len > 64 * 1024) null else if (std.json.parseFromSliceLeaky(struct { knowledge_base: []const u8 }, allocator, tool.content, .{ .ignore_unknown_fields = true })) |found| found.knowledge_base else |_| null,
         .other => tool.name,
         // `writeProcessTarget` names a connector's tool.
         .mcp, .generate_image, .generate_video, .generate_audio => null,
@@ -2609,7 +2612,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, Skill, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, Skill, ManageScheduledTasks, ManageMemory, SearchKnowledge }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2778,6 +2781,11 @@ fn writeToolPresentation(
         pending_result.* = true;
         return false;
     }
+    if (kind == .SearchKnowledge) {
+        writer.writeAll("{\"kind\":\"knowledge\",\"result\":") catch return error.SnapshotTooLarge;
+        pending_result.* = true;
+        return false;
+    }
     if (kind == .WebFetch) {
         const parsed = std.json.parseFromSliceLeaky(WebFetchInput, allocator.allocator(), tool.input, options) catch {
             writer.writeAll("null") catch return error.SnapshotTooLarge;
@@ -2829,7 +2837,7 @@ fn writeToolPresentationResult(writer: *std.Io.Writer, text: TextProjection, too
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
-    if (std.mem.eql(u8, tool.name, agent.scheduled_tasks.name) or std.mem.eql(u8, tool.name, agent.manage_memory.name)) {
+    if (std.mem.eql(u8, tool.name, agent.scheduled_tasks.name) or std.mem.eql(u8, tool.name, agent.manage_memory.name) or std.mem.eql(u8, tool.name, agent.search_knowledge.name)) {
         // The Host's result text, as the model read it: inside AgentCore's
         // error envelope when the call failed.
         const usable = tool.state != .running and !tool.content_truncated and tool.content.len != 0 and tool.content.len <= scratch.len;

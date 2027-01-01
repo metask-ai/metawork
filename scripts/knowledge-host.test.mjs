@@ -125,6 +125,7 @@ const whole = {
 function page(answers, account = { state: "authenticated", accountId: "7" }) {
   const asked = [];
   const onLogin = mock.fn();
+  const onUse = mock.fn();
   const client = new BridgeClient({
     bridge: {
       invoke: async (command, payload) => {
@@ -149,7 +150,7 @@ function page(answers, account = { state: "authenticated", accountId: "7" }) {
       createElement(
         HostProvider,
         { client },
-        createElement(Knowledge, { account, onLogin }),
+        createElement(Knowledge, { account, onLogin, onUse }),
       ),
     ),
   );
@@ -162,6 +163,7 @@ function page(answers, account = { state: "authenticated", accountId: "7" }) {
   return {
     asked,
     onLogin,
+    onUse,
     names: () =>
       asked.map(([name]) => name).filter((name) => name !== "readUpload"),
     /** What the command `name` was last sent, without what every one has. */
@@ -174,6 +176,111 @@ function page(answers, account = { state: "authenticated", accountId: "7" }) {
   };
 }
 const refused = (state) => ({ requestId: "1", state });
+
+test("A space is used in a chat by its name, once a conversation can search it", async () => {
+  const [own, ...others] = spaces.spaces;
+  const off = { ...own, id: `${own.id.slice(0, -1)}0`, name: "Switched off" };
+  const { onUse } = page({
+    ...whole,
+    "metawork.knowledge.listSpaces": {
+      ...spaces,
+      spaces: [own, { ...off, searchable: false }, ...others],
+    },
+  });
+  const card = await screen.findByRole("article", { name: "Research" });
+  fireEvent.click(within(card).getByRole("button", { name: "Use in a chat" }));
+  assert.ok(
+    within(screen.getByRole("article", { name: "Switched off" })).getByRole(
+      "button",
+      { name: "Use in a chat" },
+    ).disabled,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open Research" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add to chat" }));
+  assert.deepEqual(
+    onUse.mock.calls.map((call) => call.arguments),
+    [["Research"], ["Research"]],
+  );
+});
+
+test("A search in a task reads as the space it searched, and opens to what the model read", async () => {
+  const { decodeRunProcessPage } = await vite.ssrLoadModule(
+    "/src/contracts/decode-contracts.ts",
+  );
+  const { ToolDetailView } = await vite.ssrLoadModule(
+    "/src/features/tasks/ToolDetailView.tsx",
+  );
+  const { recordWords, stepText } = await vite.ssrLoadModule(
+    "/src/features/tasks/process-words.ts",
+  );
+  // What src/product/knowledge/search.zig writes, by its own test.
+  const found = readFileSync(
+    new URL("../src/product/knowledge/search.fixture", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .replace('"text":"两年"', '"text":"两年","cut":true');
+  const zh = (id, values) => translate("zh-CN", id, values);
+  // While it runs, when it failed and when an older version wrote it.
+  const results = [found, null, '{"status":"unavailable"}', "not JSON"];
+  const [shown, ...others] = decodeRunProcessPage(
+    {
+      generation: "1",
+      requestId: "1",
+      state: "ready",
+      securityEpoch: "1",
+      revision: "1",
+      total: String(results.length),
+      nextAfterOrder: null,
+      entries: results.map((result, index) => ({
+        afterOutputCount: 0,
+        bash: null,
+        presentation: { kind: "knowledge", result },
+        errorDetail: null,
+        mcpToolName: null,
+        connectorNamespace: null,
+        approvalRequestId: null,
+        id: `call-${index}`,
+        order: String(index + 1),
+        name: "SearchKnowledge",
+        input: '{"kb":"01234567","query":"when"}',
+        progress: "",
+        content: "",
+        state: result === null ? "running" : "completed",
+        isError: false,
+        elapsedMs: "1",
+        inputTruncated: false,
+        progressTruncated: false,
+        contentTruncated: false,
+        redacted: false,
+        fileRefs: [],
+      })),
+    },
+    "0",
+  ).entries;
+  assert.equal(
+    stepText(recordWords(shown, new Map(), zh)),
+    "查知识空间 「产品资料」",
+  );
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "zh-CN", setLocale() {}, t: zh } },
+      createElement(ToolDetailView, { tool: shown, name: "step" }),
+    ),
+  );
+  for (const text of [
+    "手册.pdf · 保修 · 第 12 页",
+    "两年…",
+    "b.md",
+    '见 "手册"',
+    "还有 40 条没有列出",
+  ])
+    assert.ok(screen.getByText(text), text);
+  assert.match(document.body.textContent, /型号: X 1\s*价格: 199/);
+  for (const tool of others)
+    assert.equal(stepText(recordWords(tool, new Map(), zh)), "查知识空间");
+});
 
 test("The page shows the Host's spaces, their figures and the opened space's files", async () => {
   const { last } = page(whole);

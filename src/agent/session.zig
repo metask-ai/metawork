@@ -122,6 +122,7 @@ pub const scheduled_tasks = contract.scheduled_tasks;
 pub const ScheduledTasksInput = scheduled_tasks.Input;
 pub const manage_memory = contract.manage_memory;
 pub const ManageMemoryInput = manage_memory.Input;
+pub const search_knowledge = contract.search_knowledge;
 pub const read_office = contract.read_office;
 pub const load_python_runtime = contract.load_python_runtime;
 pub const view_image = @import("agent_contract").view_image;
@@ -626,8 +627,9 @@ pub const CoreSessionIdentity = union(enum) {
     failed,
 };
 
-/// A ViewImage call in progress, as the Session keeps it to stop it.
-const VisionCall = struct {
+/// A ViewImage or SearchKnowledge call in progress, as the Session keeps it
+/// to stop it.
+const HttpCall = struct {
     node: std.DoublyLinkedList.Node = .{},
     cancellation: *contract.CompletionCancellation,
 };
@@ -673,8 +675,12 @@ pub const Session = struct {
     office_calls: [2]?*std.atomic.Value(bool) = @splat(null),
     run_vision: ?view_image.Input = null,
     vision_usage: view_image.Usage = .{},
-    /// ViewImage calls in progress, `VisionCall`s.
+    /// ViewImage calls in progress, `HttpCall`s.
     vision_calls: std.DoublyLinkedList = .{},
+    /// Only Runs with a space to search have it.
+    run_knowledge: ?search_knowledge.Input = null,
+    /// SearchKnowledge calls in progress, `HttpCall`s.
+    knowledge_calls: std.DoublyLinkedList = .{},
     run_delivery: ?FileDeliveryInput = null,
     run_mcp_manage: ?McpManageInput = null,
     /// Only Runs someone is there to answer have it.
@@ -692,8 +698,9 @@ pub const Session = struct {
     /// The LoadPythonRuntime call that waits for the Host's answer.
     python_wait: ?PythonWait = null,
     python_next_request: u64 = 0,
-    /// A Run without memory: the run constraints that leave ManageMemory out
-    /// of its tools, as Core reads them. Owned; null for a Run with memory.
+    /// A Run without memory or without a space to search: the run constraints
+    /// that leave those tools out, as Core reads them. Owned; null for a Run
+    /// with both.
     run_constraints_json: ?[]u8 = null,
     video_jobs: MediaJobs = .{},
     audio_jobs: MediaJobs = .{},
@@ -851,7 +858,7 @@ pub const Session = struct {
             };
         };
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null, null, null);
+        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null, null, null, null);
     }
 
     /// Freeze the Host-resolved tool inputs with the Run. A null input
@@ -872,12 +879,13 @@ pub const Session = struct {
     }
 
     pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
-        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, null, vision, office, null, null);
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, null, vision, office, null, null, null);
     }
 
     /// `memory` is the Run's ManageMemory capability: given, the Run may use
-    /// memory; absent, ManageMemory is left out of the Run's tools.
-    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?MediaJobInput, audio_input: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
+    /// memory; absent, ManageMemory is left out of the Run's tools. So is
+    /// SearchKnowledge without `knowledge`.
+    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?MediaJobInput, audio_input: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput, knowledge: ?search_knowledge.Input) (Error || std.mem.Allocator.Error)!u64 {
         if (video_input) |video| video.validate(generate_video.tool) catch return error.InvalidRunInput;
         if (audio_input) |audio| audio.validate(generate_audio.tool) catch return error.InvalidRunInput;
         var image: ?RunImage = if (image_input) |value| .{
@@ -887,10 +895,10 @@ pub const Session = struct {
             .images = value.images,
         } else null;
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory);
+        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory, knowledge);
     }
 
-    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?MediaJobInput, audio: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
+    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?MediaJobInput, audio: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput, knowledge: ?search_knowledge.Input) (Error || std.mem.Allocator.Error)!u64 {
         var owned_input = try OwnedRunInput.init(
             self.agent_runtime.allocator,
             input,
@@ -936,7 +944,7 @@ pub const Session = struct {
         std.debug.assert(!self.core_call_in_progress);
         std.debug.assert(self.abort_calls_in_progress == 0);
         std.debug.assert(self.input_calls_in_progress == 0);
-        std.debug.assert(self.image_calls.first == null and self.vision_calls.first == null);
+        std.debug.assert(self.image_calls.first == null and self.vision_calls.first == null and self.knowledge_calls.first == null);
         std.debug.assert(self.video_jobs.calls.first == null and self.audio_jobs.calls.first == null);
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         std.debug.assert(self.run_delivery == null);
@@ -953,12 +961,13 @@ pub const Session = struct {
         self.run_scheduled_tasks = scheduled;
         std.debug.assert(self.memory_wait == null and self.python_wait == null and self.run_constraints_json == null);
         self.run_memory = memory;
-        // A Run without memory leaves ManageMemory out of its tools. What the
-        // Session offers is read now, while it is idle. A describe that
-        // fails, or a Core without the constrained entry, leaves the tool
-        // listed, and its executor refuses every call.
-        if (memory == null and self.agent_runtime.api.session().runInputConstrained() != null)
-            self.run_constraints_json = self.memoryOffConstraintsLocked();
+        self.run_knowledge = knowledge;
+        // A Run without one of these leaves its tool out. What the Session
+        // offers is read now, while it is idle. A describe that fails, or a
+        // Core without the constrained entry, leaves the tool listed, and its
+        // executor refuses every call.
+        if ((memory == null or knowledge == null) and self.agent_runtime.api.session().runInputConstrained() != null)
+            self.run_constraints_json = self.runConstraintsLocked(.{ .memory = memory == null, .knowledge = knowledge == null });
         std.debug.assert(self.video_jobs.input == null and self.audio_jobs.input == null);
         self.video_jobs = .{ .input = video };
         self.audio_jobs = .{ .input = audio };
@@ -1783,12 +1792,17 @@ pub const Session = struct {
             return error.InstructionsUpdateFailed;
         defer assembly.deinit();
         const offered = assembly.offered();
-        // Memory goes first: a profile Core refuses with it is tried without
-        // it, and a Run never keeps a memory section it was not given.
-        var ladder: [5]session_prompt.Keep = undefined;
+        // What the Run may search goes first, then memory: a profile Core
+        // refuses with one is tried without it, and a Run never keeps such a
+        // section it was not given.
+        var ladder: [6]session_prompt.Keep = undefined;
         var steps: usize = 0;
-        if (offered.memory) {
+        if (offered.knowledge) {
             ladder[steps] = offered;
+            steps += 1;
+        }
+        if (offered.memory) {
+            ladder[steps] = .{ .global = offered.global, .project = offered.project, .memory = true };
             steps += 1;
         }
         if (offered.global and offered.project) {
@@ -1824,7 +1838,7 @@ pub const Session = struct {
             switch (session_prompt.set(self.agent_runtime.api, self.raw, &profile)) {
                 .contract_violation => return self.failInstructionsContract(),
                 .status => |status| switch (status) {
-                    .ok => return .{ .global = keep.global, .project = keep.project, .memory = keep.memory },
+                    .ok => return .{ .global = keep.global, .project = keep.project, .memory = keep.memory, .knowledge = keep.knowledge },
                     .busy, .session_handoff_in_progress => return error.SessionNotIdle,
                     // Core took nothing; the profile it had stays.
                     .out_of_memory, .internal_error => return error.InstructionsUpdateFailed,
@@ -2917,8 +2931,8 @@ pub const Session = struct {
         // deterministically on `struct_size` instead of exposing undefined data.
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = emptyOwnedBytes();
-        // The Run's input as Core reads it. A Run without memory goes through
-        // the constrained entry, whose policy leaves ManageMemory out.
+        // The Run's input as Core reads it. A Run that lacks a tool goes
+        // through the constrained entry, whose policy leaves it out.
         var skill_scratch: std.heap.FixedBufferAllocator = undefined;
         const run_input: wire.RunInputV1 = switch (input.*) {
             .multimodal => |parts| .{
@@ -3663,13 +3677,14 @@ pub const Session = struct {
     }
 
     fn clearRunToolsLocked(self: *Session) void {
-        std.debug.assert(self.image_calls.first == null and self.vision_calls.first == null);
+        std.debug.assert(self.image_calls.first == null and self.vision_calls.first == null and self.knowledge_calls.first == null);
         std.debug.assert(self.video_jobs.calls.first == null and self.audio_jobs.calls.first == null);
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         if (self.run_image) |*image| image.deinit(self.agent_runtime.allocator);
         self.run_image = null;
         self.run_office = null;
         self.run_vision = null;
+        self.run_knowledge = null;
         self.run_delivery = null;
         self.run_mcp_manage = null;
         self.run_scheduled_tasks = null;
@@ -3731,6 +3746,7 @@ pub const Session = struct {
             image_generation.Failure, image_generation.Reason, image_generation.OutputFailure.Code => generate_image.name,
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
+            search_knowledge.Failure => search_knowledge.name,
             load_python_runtime.Failure => load_python_runtime.name,
             present_files.Failure => present_files.name,
             McpManageFailure => mcp_manage.name,
@@ -3739,6 +3755,10 @@ pub const Session = struct {
             else => @compileError("unclassified host tool failure"),
         };
         const origin: log.Origin = switch (T) {
+            search_knowledge.Failure => switch (reason) {
+                .invalid_arguments, .unknown_space, .cancelled => .user,
+                .unavailable => .unknown,
+            },
             read_office.Failure => switch (reason) {
                 .invalid_arguments, .path_denied, .missing, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
                 .source_changed, .read_failed, .out_of_memory => .environment,
@@ -4636,12 +4656,12 @@ pub const Session = struct {
         self.agent_runtime.allocator.free(copy);
     }
 
-    /// The run constraints of a Run without memory: every tool the Session
-    /// offers but ManageMemory (`capabilities.writeWithoutMemory`), with the
+    /// The run constraints of a Run that lacks some tools: every tool the
+    /// Session offers but those (`capabilities.writeWithout`), with the
     /// MCP tools the Session's describe reports. Null when describe fails:
     /// the Run then keeps the tool listed, and its executor refuses every
     /// call.
-    fn memoryOffConstraintsLocked(self: *Session) ?[]u8 {
+    fn runConstraintsLocked(self: *Session, left_out: capabilities.LeftOut) ?[]u8 {
         const allocator = self.agent_runtime.allocator;
         var encoded = emptyOwnedBytes();
         defer releaseOwned(self.agent_runtime.api, &encoded);
@@ -4655,7 +4675,7 @@ pub const Session = struct {
         defer parsed.deinit();
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
-        capabilities.writeWithoutMemory(&out.writer, &Runtime.host_tool_names, parsed.value.mcp.tools) catch return null;
+        capabilities.writeWithout(&out.writer, left_out, &Runtime.host_tool_names, parsed.value.mcp.tools) catch return null;
         return out.toOwnedSlice() catch null;
     }
 
@@ -4777,6 +4797,45 @@ pub const Session = struct {
         return result;
     }
 
+    pub fn executeKnowledge(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
+        const result = out orelse return wire.HOST_FATAL;
+        result.* = emptyOwnedBytes();
+        const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
+        defer self.releaseCoreCallback();
+        const outcome = self.performKnowledge(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL);
+        const bytes = switch (outcome) {
+            .found => |answer| answer,
+            .failed => |reason| search_knowledge.failureJson(runtime.allocator, reason) catch return wire.HOST_FATAL,
+        };
+        result.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
+        return if (outcome == .failed) self.toolFailed(raw_run.?.run_id, outcome.failed) else wire.HOST_OK;
+    }
+
+    fn performKnowledge(self: *Session, raw: []const u8) search_knowledge.Outcome {
+        const allocator = self.agent_runtime.allocator;
+        const args = std.json.parseFromSlice(search_knowledge.Arguments, allocator, raw, .{}) catch |err|
+            return .{ .failed = if (err == error.OutOfMemory) .unavailable else .invalid_arguments };
+        defer args.deinit();
+        if (!args.value.valid()) return .{ .failed = .invalid_arguments };
+        var cancel: contract.CompletionCancellation = .{};
+        var call: HttpCall = .{ .cancellation = &cancel };
+        self.lock();
+        defer self.unlock();
+        if (self.state == .closed or self.state == .closing or self.termination_signal != null) return .{ .failed = .cancelled };
+        // A Run without a space to search: its run constraints leave the tool
+        // out, and this refuses whatever reaches it anyway.
+        const input = self.run_knowledge orelse return .{ .failed = .unavailable };
+        self.knowledge_calls.append(&call.node);
+        self.unlock();
+        const outcome = input.search_fn(input.context, allocator, args.value, &cancel);
+        self.lock();
+        self.knowledge_calls.remove(&call.node);
+        if (!cancel.isRequested()) return outcome;
+        if (outcome == .found) allocator.free(outcome.found);
+        return .{ .failed = .cancelled };
+    }
+
     const PythonWait = struct {
         call: load_python_runtime.Waiting,
         /// The result the model reads, owned in the Runtime's allocator.
@@ -4880,7 +4939,7 @@ pub const Session = struct {
         var cancel = contract.CompletionCancellation.init(input.transport);
         // Tracked to stop it; the Runtime's memory budget alone bounds how
         // many run at once.
-        var call: VisionCall = .{ .cancellation = &cancel };
+        var call: HttpCall = .{ .cancellation = &cancel };
         self.vision_calls.append(&call.node);
         self.unlock();
         var usage: view_image.Usage = .{};
@@ -5953,12 +6012,14 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
         runtime.vision_budget.beginStop(runtime.io);
         var image_calls = calls(image_generation.Call, &self.image_calls);
         while (image_calls.next()) |active| active.cancellation.request();
-        var vision_calls = calls(VisionCall, &self.vision_calls);
+        var vision_calls = calls(HttpCall, &self.vision_calls);
         while (vision_calls.next()) |active| active.cancellation.request();
         runtime.vision_budget.endStop(runtime.io);
         runtime.image_budget.endStop(runtime.io);
     }
     for (self.office_calls) |call| if (call) |active| active.store(true, .release);
+    var knowledge_calls = calls(HttpCall, &self.knowledge_calls);
+    while (knowledge_calls.next()) |active| active.cancellation.request();
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
     for ([_]*MediaJobs{ &self.video_jobs, &self.audio_jobs }) |jobs| {
         var job_calls = calls(image_generation.Call, &jobs.calls);

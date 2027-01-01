@@ -19,6 +19,7 @@
     "ManageMcp": "manage_mcp",
     "ManageScheduledTasks": "scheduled_tasks",
     "ManageMemory": "memory",
+    "SearchKnowledge": "knowledge",
     "mcp__demo__lookup": "mcp",
     "UnknownTool": "other"
   },

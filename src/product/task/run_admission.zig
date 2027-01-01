@@ -167,6 +167,7 @@ pub fn prepareRun(
     // tool out of its tools.
     var memory_tool = if (installed.memory == .applied) effects.memory_tool else null;
     if (memory_tool) |*value| value.task_id = task.durable.id;
+    const knowledge = if (installed.knowledge) effects.knowledge.?.*.?.input else null;
     // The Session is idle here and stays so until the Run is prepared, so
     // this is the one place where the Conversation this input is about to
     // enter can be named. Both numbers come from one read.
@@ -196,7 +197,7 @@ pub fn prepareRun(
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, self.sensitive_places) else null;
     defer if (readers) |*value| value.deinit();
     if (image) |*value| value.images = if (readers) |prepared| prepared.images else null;
-    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, audio, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
+    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, audio, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool, knowledge);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -246,6 +247,11 @@ pub fn prepareRun(
         if (run_record.file_delivery != null) {
             run_record.execution.?.tracked_outputs = captureTrackedOutputs(self.allocator, task) catch &.{};
         }
+    }
+
+    if (installed.knowledge) {
+        run_record.knowledge = effects.knowledge.?.*;
+        effects.knowledge.?.* = null;
     }
 
     var run_lease = task.runtime.worker_leases.acquire() catch return error.TaskBusy;
@@ -1152,6 +1158,7 @@ pub fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.audio_execution = null;
     clean.file_readers = null;
     clean.file_delivery = null;
+    clean.knowledge = null;
     clean.mcp_manage = null;
     clean.schedule_tool = null;
     return clean;
@@ -1168,15 +1175,19 @@ pub const Installed = struct {
     memory: task_state.MemoryUse,
     /// The project scope of the memory the Run carries.
     project: ?task_state.MemoryProject = null,
+    /// The Run carries the list of what it may search.
+    knowledge: bool = false,
 };
 
-/// Installs the user instructions and the memory section this turn found,
-/// when they differ from what the Session's profile carries.
+/// Installs the user instructions, the memory section and the list of
+/// knowledge spaces this turn found, when they differ from what the Session's
+/// profile carries.
 ///
-/// The memory section fails closed (docs/product-architecture.md, 记忆存储):
-/// when it must change and no new profile can be installed, the Run is not
-/// prepared, so it never goes on with the memory the Session had. A profile
-/// Core refuses with the section is tried without it first, by the Agent.
+/// The last two fail closed (docs/product-architecture.md, 记忆存储):
+/// when they must change and no new profile can be installed, the Run is not
+/// prepared, so it never goes on with what the Session had, which may be
+/// another account's list. A profile Core refuses with them is tried without
+/// the list and then without either first, by the Agent.
 pub fn applyInstructions(
     log_sink: ?log.Sink,
     task: *task_state.Task,
@@ -1184,21 +1195,24 @@ pub fn applyInstructions(
     effects: OperationEffects,
     interaction: task_state.PermissionInteraction,
 ) RunError!Installed {
-    // A scheduled Run carries no memory: nobody sees its cards.
+    // A scheduled Run carries neither: nobody sees its cards.
     const memory: runtime.MemoryPreparation = if (interaction == .interactive)
         (if (effects.memory) |value| value.* else .off)
     else
         .off;
-    const wanted: ?[32]u8 = switch (memory) {
+    const memory_key: ?[32]u8 = switch (memory) {
         .ready => |ready| ready.key,
         .off, .unavailable => null,
     };
+    const found: ?*const task_state.OwnedKnowledge = if (interaction == .interactive) (if (effects.knowledge) |value| value.* else null) else null;
+    const knowledge: ?[]const u8 = if (found) |value| value.section else null;
+    const wanted = task_state.sectionsKey(memory_key, knowledge);
     const attached = task.runtime.attached() orelse return .{ .instructions = null, .memory = memoryLeftOut(memory) };
-    const memory_changes = !std.meta.eql(wanted, attached.memory_key);
+    const sections_change = !std.meta.eql(wanted, attached.sections_key);
     const preparation = effects.instructions orelse {
         // Only a Composition that never prepares instructions gets here,
         // and it never installed a section either.
-        if (attached.memory_key != null and memory_changes) return error.InvalidInput;
+        if (attached.sections_key != null and sections_change) return error.InvalidInput;
         return .{ .instructions = null, .memory = memoryLeftOut(memory) };
     };
     const unattended = interaction == .noninteractive;
@@ -1208,17 +1222,17 @@ pub fn applyInstructions(
             // bug, which must not carry the wrong section into the Run.
             if (attached.instructions) |installed| if (installed.fingerprint.unattended != unattended)
                 return error.InvalidInput;
-            // Control reads the files again whenever the memory section
+            // Control reads the files again whenever one of these sections
             // changes, so the profile can be installed whole.
-            if (memory_changes) return error.InvalidInput;
-            return memoryKept(.{ .instructions = if (attached.instructions) |installed| installed.use else null, .memory = .off }, memory, false);
+            if (sections_change) return error.InvalidInput;
+            return memoryKept(.{ .instructions = if (attached.instructions) |installed| installed.use else null, .memory = .off, .knowledge = knowledge != null }, memory, false);
         },
         .changed => |*value| value,
     };
     if (candidate.fingerprint.unattended != unattended) return error.InvalidInput;
     const carries = if (attached.instructions) |installed| installed.sections else false;
     // A Session without added sections needs no call to stay so.
-    if (!candidate.hasDocuments() and !unattended and !carries and wanted == null and attached.memory_key == null) {
+    if (!candidate.hasDocuments() and !unattended and !carries and wanted == null and attached.sections_key == null) {
         const use = candidate.use(.{});
         attached.instructions = .{ .fingerprint = candidate.fingerprint, .use = use, .sections = false };
         return .{ .instructions = use, .memory = memoryLeftOut(memory) };
@@ -1228,6 +1242,7 @@ pub fn applyInstructions(
         .ready => |ready| ready.section,
         .off, .unavailable => null,
     };
+    request.knowledge = knowledge;
     const applied = access.setInstructions(request) catch |err| switch (err) {
         error.SessionNotIdle => return error.TaskBusy,
         // The Session itself is lost, not just this update: no Run can start
@@ -1246,9 +1261,9 @@ pub fn applyInstructions(
                 .@"error" = err,
                 .origin = log.Origin.internal,
             });
-            // That profile carries other memory than this turn's, or memory
-            // this turn has none of: the Run does not start with it.
-            if (memory_changes) return err;
+            // That profile carries other memory or spaces than this turn's:
+            // the Run does not start with it.
+            if (sections_change) return err;
             // The user chose to send without a temporarily unreadable
             // project file. Falling back to an older installed project
             // section would break that choice, so this Run cannot start.
@@ -1259,18 +1274,18 @@ pub fn applyInstructions(
                     }
                 }
             }
-            return memoryKept(.{ .instructions = candidate.useKept(if (attached.instructions) |installed| installed.use else null), .memory = .off }, memory, false);
+            return memoryKept(.{ .instructions = candidate.useKept(if (attached.instructions) |installed| installed.use else null), .memory = .off, .knowledge = knowledge != null }, memory, false);
         },
     };
     const use = candidate.use(applied);
     attached.instructions = .{
         .fingerprint = candidate.fingerprint,
         .use = use,
-        .sections = applied.global or applied.project or unattended or applied.memory,
+        .sections = applied.global or applied.project or unattended or applied.memory or applied.knowledge,
     };
-    attached.memory_key = if (applied.memory) wanted else null;
-    if (!applied.memory) return .{ .instructions = use, .memory = memoryLeftOut(memory) };
-    return memoryKept(.{ .instructions = use, .memory = .off }, memory, true);
+    attached.sections_key = task_state.sectionsKey(if (applied.memory) memory_key else null, if (applied.knowledge) knowledge else null);
+    if (!applied.memory) return .{ .instructions = use, .memory = memoryLeftOut(memory), .knowledge = applied.knowledge };
+    return memoryKept(.{ .instructions = use, .memory = .off, .knowledge = applied.knowledge }, memory, true);
 }
 
 /// The Run carries no memory section: why, for its report.
@@ -2036,6 +2051,7 @@ fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResourc
     effects.reasoning_effort = resources.reasoning_effort;
     effects.instructions = resources.instructions;
     effects.memory = resources.memory;
+    effects.knowledge = resources.knowledge;
     const prepared = switch (admission.origin) {
         .queued => startWaitingRun(self, task_id, queuedIndex(self, admission).?, leaves.workspace_order, effects),
         .continuation => |source_id| startInputContinuation(self, task_id, admission.binding_epoch, source_id, task_input, leaves.workspace_order, effects),

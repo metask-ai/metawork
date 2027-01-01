@@ -13,6 +13,7 @@
 
 const std = @import("std");
 pub const changes = @import("changes.zig");
+const search = @import("search.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,7 +39,7 @@ pub const Limits = struct {
 
 /// What the service names a space by.
 pub const Id = [id_prefix.len + 32]u8;
-const id_prefix = "resource_package:";
+pub const id_prefix = "resource_package:";
 
 pub fn parseId(text: []const u8) ?Id {
     if (text.len != @sizeOf(Id) or !std.mem.startsWith(u8, text, id_prefix)) return null;
@@ -66,6 +67,10 @@ pub const Space = struct {
     state: State,
     /// Made by the service, not by the user.
     automatic: bool,
+    /// What it is about, as the service sums it up.
+    subject: []const u8,
+    /// It holds something that may be searched now.
+    searchable: bool,
 };
 
 pub const FileState = enum { ready, pending, working, @"error" };
@@ -112,6 +117,7 @@ pub const Work = union(enum) {
     measures: Wanted,
     files: Id,
     file: FileRef,
+    search: search.Query,
     create: changes.Draft,
     edit: struct { space: changes.Own, draft: changes.Draft },
     leave: Id,
@@ -123,6 +129,7 @@ pub const Work = union(enum) {
     pub fn clone(self: Work, arena: Allocator) Allocator.Error!Work {
         var owned = self;
         switch (owned) {
+            .search => |*query| query.* = try query.clone(arena),
             .edit => |*edit| edit.space.name = try arena.dupe(u8, edit.space.name),
             .remove_material => |*material| material.space.name = try arena.dupe(u8, material.space.name),
             .remove => |*remove| if (remove.proof) |proof| {
@@ -139,6 +146,7 @@ pub const Result = union(enum) {
     measures: []Measure,
     files: []File,
     file: Content,
+    found: search.Found,
     change: changes.Change,
     /// Nothing was deleted: this is what would be.
     removal: changes.Removal,
@@ -211,7 +219,7 @@ pub const Control = struct {
 /// The request a failure came from; `start` when there was none, because the
 /// work itself could not begin, and `answer` when what was read is more than
 /// one answer holds.
-pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content, own_space, create, edit, leave, delete, remove_material, add_link, upload_address, upload };
+pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content, search, table_rows, own_space, create, edit, leave, delete, remove_material, add_link, upload_address, upload };
 
 /// One request that failed, for the log.
 pub const Fault = struct {
@@ -244,6 +252,7 @@ pub const Worker = struct {
             .measures => |wanted| .{ .measures = self.measures(wanted) catch |err| return .{ .failed = err } },
             .files => |id| .{ .files = self.files(id) catch |err| return .{ .failed = err } },
             .file => |ref| .{ .file = self.readFile(ref) catch |err| return .{ .failed = err } },
+            .search => |query| .{ .found = search.perform(self, query) catch |err| return .{ .failed = err } },
             .create => |draft| .{ .change = changes.create(self, draft) catch |err| return .{ .failed = err } },
             .edit => |edit| .{ .change = changes.edit(self, edit.space, edit.draft) catch |err| return .{ .failed = err } },
             .leave => |id| .{ .change = changes.leave(self, id) catch |err| return .{ .failed = err } },
@@ -258,7 +267,7 @@ pub const Worker = struct {
     /// Whether the service refused the Metask token, not the session.
     pub fn tokenRefused(self: *const Worker) bool {
         for (self.faults[0..self.fault_count]) |value| switch (value.step) {
-            .spaces, .files, .session, .create, .leave, .delete, .upload_address => if (value.err == error.Unauthorized) return true,
+            .spaces, .files, .session, .search, .table_rows, .create, .leave, .delete, .upload_address => if (value.err == error.Unauthorized) return true,
             else => {},
         };
         return false;
@@ -275,6 +284,8 @@ pub const Worker = struct {
             state: ?[]const u8 = null,
             kind: ?[]const u8 = null,
             file_count: ?Count = null,
+            goal: ?[]const u8 = null,
+            enabled: ?bool = null,
         } }, .spaces, .{
             .url = if (fresh) origin ++ "/api/v2/me/knowledge-bases?fresh=1" else origin ++ "/api/v2/me/knowledge-bases",
         });
@@ -294,6 +305,8 @@ pub const Worker = struct {
             else
                 std.meta.stringToEnum(State, entry.state orelse "") orelse .pending,
             .automatic = eql(entry.kind orelse "", "worklog"),
+            .subject = entry.goal orelse "",
+            .searchable = (entry.enabled orelse true) and eql(entry.status orelse "", "ok") and entry.file_count != 0,
         };
         return result;
     }

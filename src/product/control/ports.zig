@@ -11,6 +11,7 @@ const product_schedule = @import("metawork_product_schedule");
 const product_task = @import("metawork_product_task");
 const workspace = @import("metawork_product_workspace");
 const mcp = @import("metawork_product_mcp");
+const knowledge = @import("metawork_product_knowledge");
 const mcp_contract = mcp.contract;
 
 /// What an MCP management or OAuth operation can fail with, closed: MCP's
@@ -264,6 +265,14 @@ pub const FileDeliveryPreparation = struct {
     pub fn prepare(self: FileDeliveryPreparation, authority: workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
         return self.prepare_fn(self.context, authority);
     }
+};
+
+/// Carries out a Run's search of a knowledge space.
+pub const KnowledgeSearch = struct {
+    context: *anyopaque,
+    /// On the thread of the Run's call, which waits for it: for `account`, the
+    /// one signed in when the Run began. What it finds is in the allocator.
+    search_fn: *const fn (*anyopaque, std.mem.Allocator, account: []const u8, knowledge.search.Query, *agent.CompletionCancellation) agent.search_knowledge.Outcome,
 };
 
 pub const AgentEventConsumer = struct {

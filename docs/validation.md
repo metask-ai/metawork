@@ -81,7 +81,7 @@ npm test
 | 连接器 | `test-product-mcp-runtime`、`test-mcp-app`、`test-mcp-platform`、`test-mcp-interop`；登录加 `test-mcp-oauth`，npx 用 `test-mcp-npx` | 第三方服务、真实的登录网页 |
 | 定时任务 | `test-product-schedule`、`test-product-control`；在对话里管理加 `test-scheduled-tasks-tool`、`test-mcp-interop` | 真实睡眠、关窗后的长时间运行 |
 | 收件箱 | `test-inbox`、`test-inbox-host`、`test-http-transport`、`node --test scripts/inbox.test.mjs` | 真实的 MetaTeam 账号 |
-| 知识空间 | `test-knowledge`、`test-knowledge-host`、`node --test scripts/knowledge.test.mjs scripts/knowledge-host.test.mjs` | 真实的知识服务和账号 |
+| 知识空间 | `test-knowledge`、`test-knowledge-host`、`node --test scripts/knowledge.test.mjs scripts/knowledge-host.test.mjs`；在对话里查加上 `test-mcp-interop -Dinterop-filter="ManageMemory across"` 和 `test-execution-link` | 真实的知识服务和账号 |
 | 记忆 | `test-product-memory`、`test-mcp-interop -Dinterop-filter="ManageMemory across"`、`node --test scripts/memory-task.test.mjs scripts/memory-settings.test.mjs` | 真实模型会不会用 |
 | 附件 | `test-attachments` | 系统选文件框、真实拖放和粘贴 |
 | 文件预览、成果 | `test-file-preview`、`test-output-file`、`node --test scripts/reply-files.test.mjs scripts/task-panel.test.mjs scripts/file-preview-transfer.test.mjs scripts/office-document.test.mjs` | 组件画得对不对、内存够不够 |

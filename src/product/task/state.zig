@@ -84,7 +84,7 @@ pub const PermissionInteraction = enum {
 pub const ToolState = enum { running, completed, failed };
 
 /// The kinds of tool a step is shown and counted as.
-pub const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
+pub const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, knowledge, mcp, other };
 
 pub const RunPhase = enum {
     queued,
@@ -328,6 +328,30 @@ pub const MemoryPreparation = union(enum) {
         project_scope: ?MemoryProject,
     },
 };
+
+/// What a Run may search, as Control prepared it at the turn's start: the
+/// whole `host:knowledge` section, and the search for what it lists. The Run
+/// that carries the section owns this to its end. It lives in memory of its
+/// own, since every Run has room for what one may own, those of history too.
+pub const OwnedKnowledge = struct {
+    section: []const u8,
+    input: agent.search_knowledge.Input,
+    release_fn: *const fn (*anyopaque) void,
+
+    pub fn deinit(self: *OwnedKnowledge) void {
+        self.release_fn(self.input.context);
+    }
+};
+
+/// What a Session's profile carries besides the user's files, to compare:
+/// `memory` is the memory section's key, `knowledge` that section's text.
+pub fn sectionsKey(memory: ?[32]u8, knowledge: ?[]const u8) ?[32]u8 {
+    const text = knowledge orelse return memory;
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hash.update(&(memory orelse @as([32]u8, @splat(0))));
+    hash.update(text);
+    return hash.finalResult();
+}
 
 /// A Run's project scope: the Workspace it was filed under and the key of
 /// that Workspace's canonical identity when the Run was prepared.
@@ -1897,6 +1921,7 @@ pub const RunRecord = struct {
     audio_execution: ?OwnedMediaJobExecution = null,
     file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
+    knowledge: ?*OwnedKnowledge = null,
     updated_outputs: []const UpdatedOutput = &.{},
     media_jobs: std.ArrayList(MediaJob) = .empty,
 

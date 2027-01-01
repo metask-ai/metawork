@@ -70,6 +70,7 @@ import {
   decodeScheduledTasksPermissionPresentation,
   decodeScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
+import { decodeKnowledgeToolPresentation } from "./knowledge-tool.ts";
 import { decodeMemoryToolPresentation, type RunMemory } from "./memory-tool.ts";
 import { optionalMessageQuotes } from "./message-quotes.ts";
 import { TaskDetailContractError } from "./contract-error.ts";
@@ -2783,7 +2784,8 @@ function decodeToolEntry(
     (presentation.kind === "bash_output" ||
       presentation.kind === "web_fetch" ||
       presentation.kind === "scheduled_tasks" ||
-      presentation.kind === "memory") &&
+      presentation.kind === "memory" ||
+      presentation.kind === "knowledge") &&
     presentation.result !== null &&
     (state === "running" || item.contentTruncated === true)
   )
@@ -2872,6 +2874,8 @@ function toolPresentationKind(name: unknown) {
       return "scheduled_tasks";
     case "ManageMemory":
       return "memory";
+    case "SearchKnowledge":
+      return "knowledge";
     default:
       return null;
   }
@@ -2895,12 +2899,15 @@ function decodeToolPresentation(
     "skill",
     "scheduled_tasks",
     "memory",
+    "knowledge",
   ] as const);
   switch (kind) {
     case "scheduled_tasks":
       return decodeScheduledTasksToolPresentation(value, path);
     case "memory":
       return decodeMemoryToolPresentation(value, path);
+    case "knowledge":
+      return decodeKnowledgeToolPresentation(value, path);
     case "read": {
       const item = object(value, path, ["kind", "target", "offset", "limit"]);
       return {

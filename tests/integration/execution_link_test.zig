@@ -20,6 +20,8 @@ const agent_link = @import("metawork_agent_link");
 const lifecycle = @import("lifecycle_fixture");
 const fault = @import("app_fault");
 const product_office_component = @import("metawork_product_office_component");
+const knowledge = @import("metawork_product_knowledge");
+const knowledge_search = @import("app_knowledge_search");
 
 const agent = lifecycle.lifecycle;
 const product_control = lifecycle.product_control;
@@ -1006,6 +1008,77 @@ test "LoadPythonRuntime waits in the execution process for the user, and for a S
             },
         }
         try waitPage(&control, &owner, task_id, "\"officeRequest\":null");
+    }
+}
+
+/// Lists the scripted service's spaces for account "7", as the page does.
+fn listKnowledge(control: *product_control.Runtime) !void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var script: knowledge.service.testing.Service = .{ .answers = &.{.{ .path = "/me/knowledge-bases", .body = knowledge.service.testing.spaces_body }} };
+    var cancellation: std.Io.Event = .unset;
+    var worker = knowledge.service.testing.worker(&script, arena.allocator(), &cancellation);
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    try control.knowledgeManagement().answer(&output.writer, 1, "7", worker.perform(.{ .spaces = .{ .fresh = false } }), &.{});
+}
+
+test "SearchKnowledge waits in the window process, and ends with its Run, Session, process or application while nobody serves it" {
+    for ([_]enum { answered, stop, close, killed, quit }{ .answered, .stop, .close, .killed, .quit }) |ending| {
+        errdefer std.debug.print("ending: {s}\n", .{@tagName(ending)});
+        const fixture = try fixturePath();
+        defer allocator.free(fixture);
+        var wake: Wake = .{};
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--search-knowledge" }, fixture_message_limits, null);
+        defer owner.deinit();
+        // Far longer than this test waits for anything: only what ends the
+        // call may end it.
+        var calls: knowledge_search.Calls = .{ .io = io, .wake_context = null, .wake_fn = struct {
+            fn wakeNobody(_: ?*anyopaque) anyerror!void {}
+        }.wakeNobody, .limit = .fromSeconds(600) };
+        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+        defer control.deinit();
+        control.setKnowledgeSearch(calls.port());
+        try listKnowledge(&control);
+        const began = std.Io.Clock.awake.now(io).toMilliseconds();
+        const task_id = try createRunningTask(&control, "Look it up");
+        const task = control.testTask(task_id).?;
+        const run_id = task.runtime.active_run_id;
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const asked = while (true) {
+            if (try calls.take(arena.allocator())) |call| break call;
+            if (std.Io.Clock.awake.now(io).toMilliseconds() - began > wait_limit_ms) return error.NobodyAsked;
+            try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+        };
+        try std.testing.expectEqualStrings("7", asked.account);
+        try std.testing.expectEqualStrings("Research", asked.query.name);
+        try std.testing.expectEqualStrings("when", asked.query.text);
+        // From here on nothing serves the call.
+        switch (ending) {
+            .answered => {
+                calls.answer(asked.id, "{\"passages\":[]}");
+                try waitSnapshot(&control, &owner, "{\\\"passages\\\":[]}");
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
+            },
+            .stop => {
+                try control.cancel(task_id, run_id);
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"cancelled\"");
+            },
+            // This thread, the main one, is held until the Session is closed.
+            .close => _ = task.runtime.attached().?.binding.owner.?.session.closeOutcome(.session_close),
+            .killed => {
+                execution_client.TestSupport.killCurrent(&owner);
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"interrupted\"");
+            },
+            // So it is while the process is ended.
+            .quit => {
+                control.shutdownExecutor();
+                owner.shutdown();
+            },
+        }
+        try std.testing.expect(!calls.stands(asked.id));
+        try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - began < 60_000);
     }
 }
 
