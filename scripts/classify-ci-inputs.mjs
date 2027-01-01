@@ -24,6 +24,27 @@ export function selectsNativeTests(file) {
   );
 }
 
+// Of the Native graph only test-shared-session loads the Renderer, which its
+// fixtures start from source. The Renderer and the Node tests therefore select
+// that step instead of the whole graph, except for what other Native tests also
+// read: the contract fixtures build.zig embeds and one script helper.
+// classify-ci-inputs.test.mjs fails when another Native input starts reading
+// either tree.
+const contractFixturePrefix = "frontend/src/contracts/__fixtures__/";
+const nativeScriptHelper = "scripts/test-support/windows-powershell.mjs";
+
+export function selectsFullNativeGraph(file) {
+  if (!selectsNativeTests(file)) return false;
+  if (file.startsWith(contractFixturePrefix) || file === nativeScriptHelper)
+    return true;
+  return !(
+    file.startsWith("frontend/") ||
+    file.startsWith("scripts/test-support/") ||
+    file === "scripts/renderer-testing-library.mjs" ||
+    /^scripts\/[^/]+\.test\.mjs$/u.test(file)
+  );
+}
+
 const sharedInputs = new Set([
   "package.json",
   "package-lock.json",
@@ -193,6 +214,8 @@ if (
       (checks.packaging.length > 0) +
       "\nmigration=" +
       paths.some(selectsWindowsMigration) +
+      "\nnative-graph=" +
+      (checks.native.some(selectsFullNativeGraph) ? "full" : "renderer") +
       "\nupdates=" +
       paths.some(selectsUpdateAcceptance) +
       "\n",

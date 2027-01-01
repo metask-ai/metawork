@@ -122,6 +122,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       native: ${{ steps.select.outputs.native }}
+      native-graph: ${{ steps.select.outputs.native-graph }}
       packaging: ${{ steps.select.outputs.packaging }}
       migration: ${{ steps.select.outputs.migration }}
       updates: ${{ steps.select.outputs.updates }}
@@ -144,7 +145,8 @@ jobs:
     # The planning job is skipped for main pushes, which run everything, and
     # for draft pull requests, which wait until they are ready for review. On
     # a pull request every change except unread documentation selects this
-    # job (scripts/classify-ci-inputs.mjs).
+    # job, and one confined to the Renderer and the Node tests runs the one
+    # step of the graph that loads them (scripts/classify-ci-inputs.mjs).
     if: >-
       !cancelled() && (
         github.event_name == 'push' ||
@@ -260,8 +262,13 @@ jobs:
       - name: Run strict Native SDK checks
         run: npm run check:sdk
 
+      - name: Run the Native tests that load the Renderer
+        if: needs.pr-check-plan.outputs.native-graph == 'renderer'
+        run: node scripts/run-tests.mjs --native-renderer
+
       - name: Run the full Native test graph
         id: native-tests
+        if: needs.pr-check-plan.outputs.native-graph != 'renderer'
         run: npm run test:native
 
       # cache-hit is 'true' only for an exact match of the key, which now
