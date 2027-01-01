@@ -45,7 +45,7 @@ const question =
     \\
     \\Above are the goal, the conversation since it was set, the assistant's last reply, and facts the app recorded. Long texts are cut where you see […]. Decide what should happen now.
     \\
-    \\- DONE: everything the goal asks for is there. Check each part it names: every item, file, count and format. The assistant saying it is finished is not enough when its reply or the facts show a part missing, skipped, failed, only planned or only drafted, and a file name alone does not show what is in the file. A part that nothing above mentions counts as missing. A closing offer such as "Anything else?" does not make it unfinished, nor does a point the user may want to look over once the assistant has done its part.
+    \\- DONE: everything the goal asks for is there. Check each part it names: every item, file, count and format. The assistant saying it is finished is not enough when its reply or the facts show a part missing, skipped, failed, only planned or only drafted. You cannot open files, so do not ask for proof: a part that is reported done or was generated counts as there, unless something above speaks against it. A part that nothing above mentions counts as missing. A closing offer such as "Anything else?" does not make it unfinished, nor does a point the user may want to look over once the assistant has done its part.
     \\- CONTINUE: a part is missing and the assistant can go on by itself. Also when it only asks whether to go on, asks something it can do useful work without, or waits for a command of its own.
     \\- ASK: going on needs something only the user can give: a choice, a fact, a file, a login, or consent to send, publish, pay or delete, or to do what the user declined. Also when an earlier question like that is still unanswered; an unrelated message does not answer it.
     \\- BLOCKED: the goal cannot be reached and the assistant showed why after trying, or the user called it off.
@@ -56,7 +56,7 @@ const question =
     \\If your previous check named something missing and the assistant has since shown it is there, or why it does not apply, do not name it again.
     \\
     \\Reply with exactly two lines:
-    \\Reason: one short sentence in the language of the goal, at most 60 characters. For CONTINUE, what part of the goal is missing, without adding new requests or giving permission. For ASK, what the user has to answer or do. For BLOCKED, why.
+    \\Reason: one short sentence in the language of the goal, at most 60 characters. For CONTINUE, what part of the goal is missing, without adding new requests or giving permission. For ASK, what the user has to answer or do. For BLOCKED, why. In both, speak to the user as "you" and do not mention the assistant.
     \\Verdict: DONE, CONTINUE, ASK or BLOCKED
 ;
 
