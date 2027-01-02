@@ -4756,7 +4756,7 @@ pub const Runtime = struct {
         try self.validateNewTaskModelAdmission(model_selection);
         if (!self.task_runtime.hasCapacity()) return error.TaskCapacity;
         const workspace = try self.openWorkspaceInternal(input);
-        return self.createTaskInWorkspaceInternal(workspace, (self.workspace.facts(workspace) orelse return error.UnknownWorkspace).epoch, model_selection, null, null, .{ .interactive = input.approval_mode }, false, .{ .existing = workspace });
+        return self.createTaskInWorkspaceInternal(workspace, (self.workspace.facts(workspace) orelse return error.UnknownWorkspace).epoch, model_selection, null, null, .{ .interactive = input.approval_mode }, false, .{ .existing = workspace }, null);
     }
 
     pub fn createTaskInWorkspace(
@@ -4771,7 +4771,7 @@ pub const Runtime = struct {
         errdefer |err| self.recordCreateRejected(err, .ordinary, .manual, model_selection);
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
-        return self.createTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, .{ .existing = workspace_id });
+        return self.createTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, .{ .existing = workspace_id }, null);
     }
 
     pub fn createTaskForWorkspace(
@@ -4788,9 +4788,59 @@ pub const Runtime = struct {
         self.syncLifecycle();
         try self.validateProject(project_id);
         return switch (request) {
-            .manual => |manual| self.createTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, if (manual.ensure_project_entry) .workspace else .{ .existing = project_id }),
-            .automatic => self.createAutomaticTask(model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, project_id),
+            .manual => |manual| self.createTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, false, if (manual.ensure_project_entry) .workspace else .{ .existing = project_id }, null),
+            .automatic => self.createAutomaticTask(model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, project_id, null),
         };
+    }
+
+    /// What a SeparateTask call's Task has from the start, beyond what the
+    /// user's own new Task has.
+    pub const SeparateStart = struct {
+        /// The Task whose turn starts it, and that turn.
+        by_task: u64,
+        by_run: u64,
+        reasoning_effort: models_contract.KeptReasoningEffort,
+        title: []const u8,
+        first: TaskRunInput,
+    };
+
+    /// Starts a Task for the turn of `by_task`, in the folder the user chose for
+    /// that Task, or in one of its own where MetaWork made that folder. Its
+    /// first message waits in its queue, which the next pass takes up.
+    pub fn createSeparateTask(self: *Runtime, model_selection: NewTaskModelSelectionInput, mode: ApprovalMode, start: SeparateStart) Error!u64 {
+        const workspace = self.workspace.facts(self.task_runtime.taskWorkspaceId(start.by_task) orelse return error.UnknownTask) orelse return error.UnknownWorkspace;
+        errdefer |err| self.recordCreateRejected(err, .ordinary, if (workspace.kind == .manual) .manual else .automatic, model_selection);
+        if (!self.task_runtime.hasCapacity()) return error.TaskCapacity;
+        const project = try self.task_runtime.taskProjectId(start.by_task);
+        const task_id = try switch (workspace.kind) {
+            .manual => self.createTaskInWorkspaceInternal(workspace.id, workspace.epoch, model_selection, null, null, .{ .interactive = mode }, false, .{ .existing = project }, start),
+            .automatic => self.createAutomaticTask(model_selection, null, null, .{ .interactive = mode }, project, start),
+        };
+        _ = self.change_notifier.notify();
+        return task_id;
+    }
+
+    /// A new Task with what it starts with, before the history has it. Nothing
+    /// of it stays when one part cannot be made.
+    fn prepareNewTask(
+        self: *Runtime,
+        workspace_id: u64,
+        expected_workspace_epoch: u64,
+        model_selection: NewTaskModelSelectionInput,
+        expected_skill_catalog_revision: ?[]const u8,
+        expected_skill_selection_revision: ?u64,
+        permission: TaskPermissionRequest,
+        allow_unowned_automatic: bool,
+        shares: NewTaskShares,
+        separate: ?SeparateStart,
+    ) Error!PreparedTaskCreate {
+        const start = separate orelse
+            return self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, shares);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, start.reasoning_effort, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .separate, shares);
+        errdefer prepared.rollback(self);
+        try self.task_runtime.markStartedBy(prepared.id(), .{ .task_id = start.by_task, .run_id = start.by_run }, start.title, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection());
+        try self.receiveTaskInput(prepared.id(), "separate-start", start.first, null, null);
+        return prepared;
     }
 
     fn createTaskInWorkspaceInternal(
@@ -4803,8 +4853,9 @@ pub const Runtime = struct {
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
+        separate: ?SeparateStart,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .by_default);
+        var prepared = try self.prepareNewTask(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .by_default, separate);
         var prepared_live = true;
         errdefer if (prepared_live) prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
@@ -4830,7 +4881,7 @@ pub const Runtime = struct {
                 else => {
                     prepared_live = false;
                     prepared.rollback(self);
-                    prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .never);
+                    prepared = try self.prepareNewTask(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .never, separate);
                     prepared_live = true;
                     _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
                     try self.history_writer.commitBestEffort();
@@ -4840,7 +4891,8 @@ pub const Runtime = struct {
         const task_id = prepared.complete(self);
         // It would be shared, were it not for the history.
         if (!self.task_runtime.sharesSession(task_id) and self.newSharedRoot(permission) != null) self.task_runtime.noteNotShared(task_id);
-        if (permission == .interactive) self.rememberTaskModelPreference(task_id);
+        // What the user chose for one of their own, not what one brought along.
+        if (permission == .interactive and separate == null) self.rememberTaskModelPreference(task_id);
         _ = self.retryExhaustedMcpConnectionsQuiet();
         self.bumpRevision();
         return task_id;
@@ -5084,6 +5136,8 @@ pub const Runtime = struct {
         }
     }
 
+    const NewTaskShares = enum { by_default, never };
+
     pub fn prepareTaskInWorkspaceInternal(
         self: *Runtime,
         workspace_id: u64,
@@ -5097,7 +5151,7 @@ pub const Runtime = struct {
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
         entry: task_runtime.CreateEntry,
-        shares: enum { by_default, never },
+        shares: NewTaskShares,
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -5237,6 +5291,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
         project_id: ?u64,
+        separate: ?SeparateStart,
     ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -5254,7 +5309,7 @@ pub const Runtime = struct {
         var automatic = try self.prepareAutomaticWorkspace();
         errdefer if (automatic.workspace.isActive()) automatic.rollback(self);
         const workspace = automatic.facts(self);
-        const task_id = try self.createTaskInWorkspaceInternal(workspace.id, workspace.epoch, model_selection, null, null, permission, true, .{ .existing = project_id });
+        const task_id = try self.createTaskInWorkspaceInternal(workspace.id, workspace.epoch, model_selection, null, null, permission, true, .{ .existing = project_id }, separate);
         if (personal_revision) |revision|
             self.task_runtime.installInitialPersonalCatalog(task_id, revision, expected_skill_selection_revision.?);
         self.workspace.setAutomaticOwner(workspace.id, task_id);
@@ -16873,6 +16928,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     try std.testing.expectEqual(@as(?i32, null), (SystemTimeZone{}).utcOffsetSeconds(clock.now));
     const binding = TestSupport.scheduledBinding(&control);
     const run: task_runtime.Runtime.ScheduledTasksRun = .{
+        .sent_by_user = true,
         .interactive = true,
         .stopping = false,
         .cap = .auto_review,

@@ -20,7 +20,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 11;
+const current_host_tools = 12;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -141,9 +141,9 @@ const CoreProbe = struct {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
                 // The releases before ManageScheduledTasks, before
-                // ManageMemory, before GenerateAudio and before
-                // SearchKnowledge: the same rules.
-                7, 8, 9, 10 => host.permission_rules,
+                // ManageMemory, before GenerateAudio, before
+                // SearchKnowledge and before SeparateTask: the same rules.
+                7, 8, 9, 10, 11 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
@@ -1924,6 +1924,12 @@ test "ManageMemory first restore invalidates an eight-Host-tool Write grant once
     // rules; the allowed tool list alone changes the Session's policy.
     try checkpointTools(8, true, .current);
     try checkpointTools(8, false, .current);
+}
+
+test "SeparateTask first restore invalidates an eleven-Host-tool Write grant once" {
+    // The same of the release before it.
+    try checkpointTools(11, true, .current);
+    try checkpointTools(11, false, .current);
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {

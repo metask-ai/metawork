@@ -1,6 +1,11 @@
 import { arrayValue, enumValue, fail, object } from "./wire-codec.ts";
 
-export const messageQuoteSources = ["assistant", "user", "inbox"] as const;
+export const messageQuoteSources = [
+  "assistant",
+  "user",
+  "inbox",
+  "brief",
+] as const;
 
 /**
  * A passage a message quotes: whose words it holds, and the words as plain

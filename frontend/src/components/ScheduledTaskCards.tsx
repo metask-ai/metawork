@@ -7,6 +7,7 @@ import type {
   ScheduledTaskRule,
   ScheduledTasksPermissionPresentation,
   ScheduledTasksToolPresentation,
+  SeparateTaskPermissionPresentation,
 } from "../contracts/scheduled-tasks-tool.ts";
 import { useI18n } from "../i18n/context.ts";
 
@@ -251,6 +252,37 @@ export function ScheduledTaskApprovalDetails({
           : presentation.action === "create"
             ? t("scheduled.tool.note.workspace")
             : t("scheduled.tool.note.mode_kept")}
+      </p>
+    </div>
+  );
+}
+
+/** What an approval card says of the separate Task a call starts: all of the
+ * brief, for the user allows that and nothing else. */
+export function SeparateTaskApprovalDetails({
+  presentation,
+}: {
+  presentation: SeparateTaskPermissionPresentation;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="scheduled-tool-card separate-task-card">
+      <Fact
+        label={t("scheduled.tool.field.title")}
+        value={presentation.title}
+      />
+      <Fact
+        label={t("separate.folder")}
+        value={presentation.folder ?? t("separate.new_folder")}
+      />
+      <div className="separate-task-brief" tabIndex={0}>
+        <Fact
+          label={t("scheduled.tool.field.instruction")}
+          value={presentation.instruction}
+        />
+      </div>
+      <p className="approval-unavailable" role="note">
+        {t("separate.note")}
       </p>
     </div>
   );

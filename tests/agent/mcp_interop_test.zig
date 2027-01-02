@@ -7986,10 +7986,14 @@ const ScheduledTasksLinkHost = struct {
     }
 };
 
-/// One message whose Run calls ManageScheduledTasks as the request file
-/// says, answering each card once with allow and keeping what the cards
-/// showed.
+/// One message whose Run calls ManageScheduledTasks, or the tool `card` is
+/// of, as the request file says, answering each card once and keeping what
+/// the cards showed.
 const ScheduledTasksLinkRun = struct {
+    card: []const u8 = "scheduled_tasks",
+    answer: product_control.PermissionChoice = .allow_once,
+    /// Looks at the Task while its card waits.
+    while_asked: ?*const fn (*product_control.Runtime, *product_task.testing.state_module.Task, u64) anyerror!void = null,
     asks: usize = 0,
     remembers: bool = false,
     cards: std.ArrayList(u8) = .empty,
@@ -8026,10 +8030,12 @@ const ScheduledTasksLinkRun = struct {
                 const choices = std.mem.indexOf(u8, page, "\"availableChoices\":[") orelse return error.TestUnexpectedResult;
                 const end = std.mem.indexOfScalarPos(u8, page, choices, ']') orelse return error.TestUnexpectedResult;
                 self.remembers = self.remembers or std.mem.indexOf(u8, page[choices..end], "\"allow_session\"") != null;
-                const card = std.mem.indexOf(u8, page, "\"presentation\":{\"kind\":\"scheduled_tasks\"") orelse return error.TestUnexpectedResult;
+                const card = std.mem.indexOf(u8, page, "\"presentation\":{") orelse return error.TestUnexpectedResult;
+                try std.testing.expect(std.mem.startsWith(u8, page[card + "\"presentation\":{\"kind\":\"".len ..], self.card));
                 try self.cards.appendSlice(std.testing.allocator, page[card..@min(page.len, card + 2048)]);
                 try self.cards.append(std.testing.allocator, '\n');
-                try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+                if (self.while_asked) |look| try look(control, task, run_id);
+                try control.respondUi(task_id, run_id, request_id, .{ .permission = self.answer });
                 previous = request_id;
                 self.asks += 1;
             }
@@ -8065,12 +8071,39 @@ fn latestScheduledTasksResult(tmp: std.testing.TmpDir, a: std.mem.Allocator) !st
 }
 
 fn writeScheduledTasksRequest(tmp: std.testing.TmpDir, a: std.mem.Allocator, input: anytype) !void {
-    const request = try std.json.Stringify.valueAlloc(a, .{.{ .tool = "ManageScheduledTasks", .input = input }}, .{ .emit_null_optional_fields = false });
+    return writeHostToolRequest(tmp, a, "ManageScheduledTasks", input);
+}
+
+fn writeHostToolRequest(tmp: std.testing.TmpDir, a: std.mem.Allocator, tool: []const u8, input: anytype) !void {
+    const request = try std.json.Stringify.valueAlloc(a, .{.{ .tool = tool, .input = input }}, .{ .emit_null_optional_fields = false });
     defer a.free(request);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = request });
 }
 
+/// Product over a real execution process and a model that calls what the
+/// request file says, with one manual Task in a folder the user chose.
+const ScheduledTasksLink = struct {
+    control: *product_control.Runtime,
+    wakes: *@import("lifecycle_fixture").ControlWakes,
+    tmp: std.testing.TmpDir,
+    workspace: u64,
+    workspace_root: []const u8,
+    source_id: []const u8,
+    task_id: u64,
+    view: []u8,
+
+    fn model(self: ScheduledTasksLink) !product_control.NewTaskModelSelectionInput {
+        for (self.control.modelsView().custom_providers) |provider| if (std.mem.eql(u8, provider.id, self.source_id))
+            return .{ .target = .{ .source_id = self.source_id, .model_id = "install-model" }, .expected_source_generation = provider.source_generation, .expected_catalog_generation = provider.catalog_generation };
+        return error.TestUnexpectedResult;
+    }
+};
+
 test "ManageScheduledTasks across the execution link: cards, the page's entries, results and the Task's tool card" {
+    try overScheduledTasksLink(manageScheduledTasks);
+}
+
+fn overScheduledTasksLink(comptime scenario: fn (ScheduledTasksLink) anyerror!void) !void {
     const fixture_support = @import("lifecycle_fixture");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8148,13 +8181,19 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), model, catalog.revision, catalog.selection_revision, .{ .interactive = .manual });
     const view = try a.alloc(u8, 8 * 1024 * 1024);
     defer a.free(view);
+    try scenario(.{ .control = &control, .wakes = &wakes, .tmp = tmp, .workspace = workspace, .workspace_root = workspace_root, .source_id = source_id, .task_id = task_id, .view = view });
+}
+
+fn manageScheduledTasks(link: ScheduledTasksLink) !void {
+    const a = std.testing.allocator;
+    const control, const wakes, const tmp, const task_id, const view = .{ link.control, link.wakes, link.tmp, link.task_id, link.view };
 
     // create: one card, nothing to remember; the plan is made through the
     // page's entry with this manual Task's mode, in the system zone.
     try writeScheduledTasksRequest(tmp, a, .{ .action = "create", .title = "AI news", .instruction = "Summarize today's AI news in five lines.", .schedule = .{ .kind = "daily", .time = "09:00" } });
     var created: ScheduledTasksLinkRun = .{};
     defer created.deinit();
-    const created_run = try created.run(&control, &wakes, task_id, "Every morning at nine, summarize the AI news.");
+    const created_run = try created.run(control, wakes, task_id, "Every morning at nine, summarize the AI news.");
     try std.testing.expectEqual(@as(usize, 1), created.asks);
     try std.testing.expect(!created.remembers);
     try std.testing.expect(std.mem.indexOf(u8, created.cards.items, "\"action\":\"create\",\"task\":{\"title\":\"AI news\"") != null);
@@ -8180,7 +8219,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     try writeScheduledTasksRequest(tmp, a, .{ .action = "list" });
     var listed: ScheduledTasksLinkRun = .{};
     defer listed.deinit();
-    _ = try listed.run(&control, &wakes, task_id, "Which scheduled tasks are there?");
+    _ = try listed.run(control, wakes, task_id, "Which scheduled tasks are there?");
     try std.testing.expectEqual(@as(usize, 0), listed.asks);
     var revision: u64 = 0;
     {
@@ -8200,7 +8239,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     try writeScheduledTasksRequest(tmp, a, .{ .action = "update", .id = id_text, .revision = revision_text, .schedule = .{ .kind = "daily", .time = "10:00" } });
     var moved: ScheduledTasksLinkRun = .{};
     defer moved.deinit();
-    _ = try moved.run(&control, &wakes, task_id, "Move it to ten.");
+    _ = try moved.run(control, wakes, task_id, "Move it to ten.");
     try std.testing.expectEqual(@as(usize, 1), moved.asks);
     try std.testing.expect(std.mem.indexOf(u8, moved.cards.items, "\"action\":\"update\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, moved.cards.items, "\"after\":{\"schedule\":{\"kind\":\"daily\",\"time\":\"10:00\"}") != null);
@@ -8216,7 +8255,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     // The same revision again: the card says so and the answer refuses.
     var stale: ScheduledTasksLinkRun = .{};
     defer stale.deinit();
-    _ = try stale.run(&control, &wakes, task_id, "Move it to ten again.");
+    _ = try stale.run(control, wakes, task_id, "Move it to ten again.");
     try std.testing.expect(std.mem.indexOf(u8, stale.cards.items, "\"refusal\":\"changed\"") != null);
     {
         var result = try latestScheduledTasksResult(tmp, a);
@@ -8230,7 +8269,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     try writeScheduledTasksRequest(tmp, a, .{ .action = "update", .id = id_text, .revision = paused_revision, .paused = true });
     var paused: ScheduledTasksLinkRun = .{};
     defer paused.deinit();
-    _ = try paused.run(&control, &wakes, task_id, "Pause it.");
+    _ = try paused.run(control, wakes, task_id, "Pause it.");
     try std.testing.expectEqual(@as(usize, 1), paused.asks);
     try std.testing.expect(std.mem.indexOf(u8, paused.cards.items, "\"action\":\"pause\"") != null);
     try std.testing.expect(control.schedule.itemView(plan_id).?.health == .paused);
@@ -8239,7 +8278,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     try writeScheduledTasksRequest(tmp, a, .{ .action = "delete", .id = id_text, .revision = deleted_revision });
     var deleted: ScheduledTasksLinkRun = .{};
     defer deleted.deinit();
-    _ = try deleted.run(&control, &wakes, task_id, "Delete it.");
+    _ = try deleted.run(control, wakes, task_id, "Delete it.");
     try std.testing.expectEqual(@as(usize, 1), deleted.asks);
     try std.testing.expect(std.mem.indexOf(u8, deleted.cards.items, "\"action\":\"delete\"") != null);
     try std.testing.expectEqual(@as(usize, 0), control.schedule.itemViews(&plans).len);
@@ -8249,14 +8288,9 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     // itself says it is not available.
     try writeScheduledTasksRequest(tmp, a, .{ .action = "list" });
     for ([_]product_control.ApprovalMode{ .manual, .full_access }) |mode| {
-        const current = current: {
-            for (control.modelsView().custom_providers) |provider| if (std.mem.eql(u8, provider.id, source_id))
-                break :current product_control.NewTaskModelSelectionInput{ .target = .{ .source_id = source_id, .model_id = "install-model" }, .expected_source_generation = provider.source_generation, .expected_catalog_generation = provider.catalog_generation };
-            return error.TestUnexpectedResult;
-        };
         const schedule_id = try control.createScheduledTask(.{
             .title = "Self copy",
-            .model_selection = current,
+            .model_selection = try link.model(),
             .approval_mode = mode,
             .input = "Make another scheduled task.",
             .recurrence = .{ .once = .{ .at_unix_seconds = ScheduledTasksLinkHost.now_unix_seconds + 86_400 } },
@@ -8265,7 +8299,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
         const occurrence_task = control.testTask(occurrence).?;
         var unattended: ScheduledTasksLinkRun = .{};
         defer unattended.deinit();
-        try unattended.follow(&control, &wakes, occurrence, occurrence_task.runtime.active_run_id, view);
+        try unattended.follow(control, wakes, occurrence, occurrence_task.runtime.active_run_id, view);
         try std.testing.expectEqual(@as(usize, 0), unattended.asks);
         if (mode == .manual) {
             // Denied as a hard limit before any card: AgentCore's denial,
@@ -8289,6 +8323,184 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
         }
         try control.deleteScheduledTask(schedule_id, try control.scheduledTaskEpoch(schedule_id));
     }
+}
+
+test "SeparateTask across the execution link: the user lets one start, it works from the brief alone, and only who started it reads it" {
+    try overScheduledTasksLink(separateTasks);
+}
+
+const separate_brief = "Find three venues.\nhttps://brief.example.net/";
+
+fn separateTasks(link: ScheduledTasksLink) !void {
+    const state_module = product_task.testing.state_module;
+    const a = std.testing.allocator;
+    const control, const wakes, const tmp = .{ link.control, link.wakes, link.tmp };
+    const Look = struct {
+        fn taskCount(of: *product_control.Runtime) usize {
+            var count: usize = 0;
+            for (of.task_runtime.tasks) |entry| count += @intFromBool(entry != null);
+            return count;
+        }
+        fn folderCount(of: *product_control.Runtime) usize {
+            var count: usize = 0;
+            for (0..of.workspace.slotCount()) |index| count += @intFromBool(of.workspace.factsAt(index) != null);
+            return count;
+        }
+        /// An allow that comes before the card says what for is refused, and a
+        /// mode that has a reviewer leaves the card to the user.
+        fn unreadyThenReviewed(of: *product_control.Runtime, task: *state_module.Task, run_id: u64) !void {
+            const request_id = task.runtime.pending_ui_request_id;
+            const call = &task.scheduled_tasks_call.?;
+            const presentation = call.presentation.?;
+            call.presentation = null;
+            try std.testing.expectError(error.InvalidUiResponse, of.respondUi(task.durable.id, run_id, request_id, .{ .permission = .allow_once }));
+            const view = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
+            defer std.testing.allocator.free(view);
+            try std.testing.expect(std.mem.indexOf(u8, try of.writeViewFixture(view, .{ .task_id = task.durable.id }), "\"availableChoices\":[\"deny_once\"]") != null);
+            call.presentation = presentation;
+            _ = try of.setApprovalMode(task.durable.id, .auto_review, task.durable.binding_epoch, task.durable.approval_revision);
+            for (0..3) |_| {
+                try of.drainAgentEvents();
+                of.syncLifecycle();
+            }
+            try std.testing.expectEqual(request_id, task.runtime.pending_ui_request_id);
+            try std.testing.expectEqual(null, task.runtime.permission_review.identity);
+            try std.testing.expectEqual(1, taskCount(of));
+            // One that came from before a mode change, which MetaWork leaves to
+            // the user unread, gets its card all the same.
+            const run = state_module.findRun(task.durable.runs, run_id).?;
+            run.prior_policy_request_id = request_id;
+            defer run.prior_policy_request_id = null;
+            task.scheduled_tasks_call.?.deinit(std.testing.allocator);
+            task.scheduled_tasks_call = null;
+            task.runtime.pending_ui_request_id = 0;
+            try of.drainAgentEvents();
+            try std.testing.expect(task.scheduled_tasks_call.?.presentation != null);
+        }
+        fn notReviewed(_: *product_control.Runtime, task: *state_module.Task, _: u64) !void {
+            const review = &task.runtime.permission_review;
+            try std.testing.expectEqual(.needs_user, review.phase);
+            try std.testing.expectEqual(.not_started, review.audit.?.outcome);
+            try std.testing.expectEqual(.unverifiable_target, review.cause);
+        }
+        /// The turn the Task begins by itself with its first message.
+        fn first(of: *product_control.Runtime, on: @TypeOf(wakes), id: u64) !u64 {
+            var wait = on.begin();
+            while (true) : (try wait.next()) {
+                try of.drainAgentEvents();
+                of.syncLifecycle();
+                if (of.testTask(id).?.durable.runs[0]) |run| return run.id;
+            }
+        }
+    };
+    const parent = control.testTask(link.task_id).?;
+    const request = .{ .action = "start", .title = "场地调研", .instruction = separate_brief };
+    try writeHostToolRequest(tmp, a, "SeparateTask", request);
+
+    // The user says no: nothing is made.
+    var denied: ScheduledTasksLinkRun = .{ .card = "separate_task", .answer = .deny_once };
+    defer denied.deinit();
+    _ = try denied.run(control, wakes, link.task_id, "另开一个任务找场地");
+    try std.testing.expectEqual(1, denied.asks);
+    try std.testing.expectEqual(1, Look.taskCount(control));
+
+    // The user says yes, on a card that shows all of the brief.
+    control.task_runtime.default_approval_mode = .full_access;
+    var allowed: ScheduledTasksLinkRun = .{ .card = "separate_task", .while_asked = Look.unreadyThenReviewed };
+    defer allowed.deinit();
+    const started_in = try allowed.run(control, wakes, link.task_id, "再试一次");
+    try std.testing.expectEqual(1, allowed.asks);
+    try std.testing.expect(!allowed.remembers);
+    try std.testing.expect(std.mem.indexOf(u8, allowed.cards.items, "\"title\":\"场地调研\",\"instruction\":\"Find three venues.\\nhttps://brief.example.net/\",\"folder\":\"") != null);
+    const child = control.testTask(control.task_runtime.startedTask(link.task_id, null).?.id).?;
+    try std.testing.expectEqual(state_module.StartedBy{ .task_id = link.task_id, .run_id = started_in }, child.durable.started_by.?);
+    try std.testing.expectEqualStrings("场地调研", child.durable.title);
+    try std.testing.expectEqual(link.workspace, child.durable.workspace_id);
+    try std.testing.expectEqual(parent.durable.project_id, child.durable.project_id);
+    try std.testing.expect(parent.durable.model_intent.?.modelRef().eql(child.durable.model_intent.?.modelRef()));
+    try std.testing.expectEqual(parent.durable.reasoning_effort, child.durable.reasoning_effort);
+    // No wider than the card's turn began with, and no default for others.
+    try std.testing.expect(child.durable.permission_profile == .approval_required and !child.durable.permission_review_delegated);
+    try std.testing.expectEqual(.full_access, control.task_runtime.default_approval_mode);
+
+    // It begins by itself, and the same call in its first turn does nothing.
+    var begun: ScheduledTasksLinkRun = .{};
+    defer begun.deinit();
+    const first = try Look.first(control, wakes, child.durable.id);
+    try begun.follow(control, wakes, child.durable.id, first, link.view);
+    try std.testing.expectEqual(0, begun.asks);
+    try std.testing.expectEqual(2, Look.taskCount(control));
+    try expectSeparateRefusal(tmp, "not_available");
+    const words = &state_module.findRun(child.durable.runs, first).?.input;
+    try std.testing.expectEqualStrings("按这份说明做。", words.text.value);
+    try std.testing.expectEqual(.brief, words.quoted()[0].source);
+    try std.testing.expectEqualStrings(separate_brief, words.quoted()[0].text);
+
+    // In automatic review the card is the user's too: the reviewer never has it.
+    try std.testing.expect(parent.durable.permission_review_delegated);
+    var unreviewed: ScheduledTasksLinkRun = .{ .card = "separate_task", .answer = .deny_once, .while_asked = Look.notReviewed };
+    defer unreviewed.deinit();
+    _ = try unreviewed.run(control, wakes, link.task_id, "再开一个");
+    try std.testing.expectEqual(1, unreviewed.asks);
+
+    // Its result is read without a card, by the Task that started it alone.
+    var quiet: ScheduledTasksLinkRun = .{};
+    defer quiet.deinit();
+    try writeHostToolRequest(tmp, a, "SeparateTask", .{ .action = "read" });
+    _ = try quiet.run(control, wakes, link.task_id, "场地找得怎么样了");
+    {
+        var result = try latestScheduledTasksResult(tmp, a);
+        defer result.deinit();
+        const read = result.value.object;
+        try std.testing.expectEqualStrings("completed", read.get("task").?.object.get("state").?.string);
+        try std.testing.expectEqualStrings(child.durable.workspace_root, read.get("task").?.object.get("folder").?.string);
+        try std.testing.expectEqual(1, read.get("replies").?.array.items.len);
+        try std.testing.expectEqualStrings("ManageMcp request submitted.", read.get("replies").?.array.items[0].string);
+    }
+    _ = try quiet.run(control, wakes, child.durable.id, "And here?");
+    try expectSeparateRefusal(tmp, "not_found");
+    try writeHostToolRequest(tmp, a, "SeparateTask", .{ .action = "read", .id = "1" });
+    _ = try quiet.run(control, wakes, link.task_id, "Read this very task.");
+    try expectSeparateRefusal(tmp, "not_found");
+    // Neither tool does what the other is for.
+    try writeHostToolRequest(tmp, a, "SeparateTask", .{ .action = "list" });
+    _ = try quiet.run(control, wakes, link.task_id, "List the scheduled tasks with it.");
+    try std.testing.expectEqual(0, quiet.asks);
+    try writeScheduledTasksRequest(tmp, a, request);
+    _ = try quiet.run(control, wakes, link.task_id, "Start one with the other tool.");
+    try std.testing.expectEqual(2, Look.taskCount(control));
+
+    // Full access asks nobody. Where MetaWork made the folder, the new Task has
+    // one of its own.
+    const open = try control.createTaskForWorkspace(.automatic, null, try link.model(), null, null, .{ .interactive = .full_access });
+    try writeHostToolRequest(tmp, a, "SeparateTask", request);
+    var unasked: ScheduledTasksLinkRun = .{};
+    defer unasked.deinit();
+    _ = try unasked.run(control, wakes, open, "Start a separate task.");
+    const other = control.testTask(control.task_runtime.startedTask(open, null).?.id).?;
+    try unasked.follow(control, wakes, other.durable.id, try Look.first(control, wakes, other.durable.id), link.view);
+    try std.testing.expectEqual(0, unasked.asks);
+    try std.testing.expectEqual(.full_access, other.durable.permission_profile);
+    const own = control.workspace.facts(other.durable.workspace_id).?;
+    try std.testing.expect(own.kind == .automatic and own.automatic_task_id == other.durable.id and own.id != control.testTask(open).?.durable.workspace_id);
+
+    // One whose title or first message cannot be taken leaves nothing behind.
+    const folders = Look.folderCount(control);
+    for ([_]product_control.Runtime.SeparateStart{
+        .{ .by_task = open, .by_run = 1, .reasoning_effort = .unset, .title = " ", .first = .{ .text = "x" } },
+        .{ .by_task = open, .by_run = 1, .reasoning_effort = .unset, .title = "x", .first = .{ .text = " " } },
+        .{ .by_task = link.task_id, .by_run = 1, .reasoning_effort = .unset, .title = "x", .first = .{ .text = " " } },
+    }, [_]anyerror{ error.InvalidTaskTitle, error.MissingInstruction, error.MissingInstruction }) |start, expected| {
+        try std.testing.expectError(expected, control.createSeparateTask(try link.model(), .manual, start));
+        try std.testing.expectEqual(4, Look.taskCount(control));
+        try std.testing.expectEqual(folders, Look.folderCount(control));
+    }
+}
+
+fn expectSeparateRefusal(tmp: std.testing.TmpDir, reason: []const u8) !void {
+    var result = try latestScheduledTasksResult(tmp, std.testing.allocator);
+    defer result.deinit();
+    try std.testing.expectEqualStrings(reason, result.value.object.get("reason").?.string);
 }
 
 fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {

@@ -1,4 +1,5 @@
-//! Product Control's part in a Run's ManageScheduledTasks calls
+//! Product Control's part in a Run's ManageScheduledTasks calls, and the one
+//! way in and out for its SeparateTask calls (`separate_tasks.zig`)
 //! (docs/product-architecture.md): the box Runs' callbacks put calls in,
 //! which never waits for the main thread; the main thread's answers, made
 //! through the same Control entries the Scheduled Tasks page uses; and what
@@ -17,6 +18,7 @@ pub const tool = agent.scheduled_tasks;
 const product_schedule = @import("metawork_product_schedule");
 const product_task = @import("metawork_product_task");
 const models_contract = @import("metawork_product_models_contract");
+const separate_tasks = @import("separate_tasks.zig");
 
 const ItemView = product_schedule.Runtime.ItemView;
 const Zone = product_schedule.TimeZone;
@@ -118,8 +120,15 @@ pub fn serve(self: *Runtime) void {
         defer call.arguments.deinit();
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const outcome = respond(self, arena.allocator(), call) catch refused(.unavailable);
         var writer = std.Io.Writer.fixed(result orelse &unavailable);
+        // Its arguments were decoded as this tool's before they were sent.
+        if (separate_tasks.respond(self, arena.allocator(), call, result != null) catch agent.separate_task.Outcome{ .refused = .unavailable }) |outcome| {
+            const reason = agent.separate_task.Refusal.unavailable.result();
+            const written = if (agent.separate_task.writeResult(&writer, outcome)) |_| writer.buffered() else |_| reason;
+            self.task_runtime.answerScheduledTasks(call.task_id, call.run_id, call.request_id, outcome != .refused and written.ptr != reason.ptr, written);
+            continue;
+        }
+        const outcome = respond(self, arena.allocator(), call) catch refused(.unavailable);
         write(&writer, outcome) catch {
             writer = std.Io.Writer.fixed(&unavailable);
             tool.writeResult(&writer, refused(.unavailable)) catch unreachable;
@@ -329,7 +338,7 @@ fn timing(self: *Runtime, schedule: tool.Schedule, zone: Zone) Timing {
     }
 }
 
-fn selectionFor(self: *Runtime, source_id: []const u8, model_id: []const u8) ?control.NewTaskModelSelectionInput {
+pub fn selectionFor(self: *Runtime, source_id: []const u8, model_id: []const u8) ?control.NewTaskModelSelectionInput {
     const models = self.modelsView();
     for (models.providers) |provider| if (std.mem.eql(u8, provider.id, source_id)) return .{
         .target = .{ .source_id = source_id, .model_id = model_id },
@@ -356,7 +365,7 @@ fn modelName(self: *Runtime, a: std.mem.Allocator, model: models_contract.ModelR
 }
 
 /// `value` as the Scheduled Tasks page shows it: known credentials hidden.
-fn projected(self: *Runtime, a: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]const u8 {
+pub fn projected(self: *Runtime, a: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     const text = self.liveViewText();
     text.writeJson(&out.writer, value) catch return error.OutOfMemory;
@@ -520,8 +529,9 @@ fn refusedFor(self: *Runtime, err: control.Error) tool.Outcome {
 // ---------------------------------------------------------------------------
 // What a waiting call's card and the reviewer show.
 
-/// Writes the preview of every ManageScheduledTasks request that waits on
-/// a card or the reviewer and has none yet. True when a card changed.
+/// Writes the preview of every ManageScheduledTasks or SeparateTask request
+/// that waits on a card or the reviewer and has none yet. True when a card
+/// changed.
 pub fn attachPreviews(self: *Runtime) bool {
     var buffer: [8]product_task.Runtime.ScheduledTasksPreviewWanted = undefined;
     const wanted = self.task_runtime.scheduledTasksPreviewsWanted(&buffer);
@@ -532,7 +542,7 @@ pub fn attachPreviews(self: *Runtime) bool {
         const a = arena.allocator();
         var presentation: std.Io.Writer.Allocating = .init(a);
         var facts: std.Io.Writer.Allocating = .init(a);
-        writePreview(self, a, call, &presentation.writer, &facts.writer) catch continue;
+        (if (call.separate) separate_tasks.writePreview(self, a, call, &presentation.writer) else writePreview(self, a, call, &presentation.writer, &facts.writer)) catch continue;
         changed = (self.task_runtime.attachScheduledTasksPreview(call.task_id, call.run_id, call.request_id, presentation.written(), facts.written()) catch false) or changed;
     }
     return changed;

@@ -554,6 +554,8 @@ test("a step names what it works on the way a person would", () => {
     ["bash_output", "job-8f31", "Check command output", "查看命令输出"],
     ["kill_shell", "job-8f31", "Stop a command", "停止命令"],
     ["memory", "note-8f31", "Use memory", "读写记忆"],
+    // Reading a separate Task is not starting another.
+    ["other", "SeparateTask", "Use Separate task", "使用 另开的任务"],
   ];
   for (const [kind, on, english, chinese] of cases)
     for (const [locale, expected] of [

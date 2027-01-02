@@ -822,6 +822,7 @@ pub const TaskWire = struct {
     project_id: ?u64 = null,
     handoff: ?task_state.HandoffLink = null,
     creation_receipt: ?[32]u8 = null,
+    started_by: ?task_state.StartedBy = null,
     workspace_id: u64,
     workspace_epoch: u64,
     workspace_root: []const u8,
@@ -1882,6 +1883,7 @@ pub fn projectTask(
         .project_id = task.durable.project_id,
         .handoff = task.durable.handoff,
         .creation_receipt = task.durable.creation_receipt,
+        .started_by = task.durable.started_by,
         .workspace_id = task.durable.workspace_id,
         .workspace_epoch = task.durable.workspace_epoch,
         .workspace_root = task.durable.workspace_root,
@@ -2795,6 +2797,7 @@ pub fn restoreTask(
             .project_id = wire.project_id,
             .handoff = handoff,
             .creation_receipt = wire.creation_receipt,
+            .started_by = wire.started_by,
             .workspace_id = wire.workspace_id,
             .workspace_epoch = wire.workspace_epoch,
             .workspace_root = workspace_root,
@@ -4858,6 +4861,7 @@ fn validatePresentationItem(task: TaskWire, state: ?[]const u8, order: ?u64, cou
 
 fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !void {
     if (task.handoff) |link| if (!link.valid()) return error.Invalid;
+    if (task.started_by) |by| if (by.task_id == 0 or by.run_id == 0 or by.task_id == task.id) return error.Invalid;
     try validatePresentation(allocator, task, limits);
     if (task.input_submissions.len > limits.max_pending_inputs_per_task) return error.Invalid;
     for (task.input_submissions, 0..) |record, index| {
@@ -7637,6 +7641,8 @@ test "a stored message keeps what it quotes, and one written before quotes has n
         &.{.{ .source = "user", .text = "" }},
         &.{.{ .source = "user", .text = "\xff" }},
     }) |invalid| try std.testing.expectError(error.Invalid, validateQuotes(invalid, 1, testLimits()));
+    for (std.enums.values(task_state.quote.Source)) |source|
+        try validateQuotes(&.{.{ .source = @tagName(source), .text = "a" }}, 1, testLimits());
     const nine: [task_state.quote.max_per_message + 1]QuoteWire = @splat(quotes[0]);
     try std.testing.expectError(error.Invalid, validateQuotes(&nine, 1, testLimits()));
     try validateQuotes(&nine, 2, testLimits());
@@ -7647,6 +7653,22 @@ test "a stored message keeps what it quotes, and one written before quotes has n
     const parsed = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, old, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.quotes == null);
+}
+
+test "a stored Task keeps who started it, and names neither itself nor nobody" {
+    var attachments = [_]AttachmentWire{.{ .kind = "file", .format = null, .display_name = "sales.xlsx", .size_bytes = 2403, .redacted = false }};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var task = mediaTestTask(&attachments);
+    try std.testing.expectEqual(null, (try restoreTestTask(&arena, task)).durable.started_by);
+    const by: task_state.StartedBy = .{ .task_id = task.id + 1, .run_id = 4 };
+    task.started_by = by;
+    try validateTask(std.testing.allocator, task, testLimits());
+    try std.testing.expectEqual(by, (try restoreTestTask(&arena, task)).durable.started_by.?);
+    for ([_]task_state.StartedBy{ .{ .task_id = task.id, .run_id = 4 }, .{ .task_id = 0, .run_id = 4 }, .{ .task_id = by.task_id, .run_id = 0 } }) |invalid| {
+        task.started_by = invalid;
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
 }
 
 test "a multimodal row names its selected Skill with all four identity fields or none" {

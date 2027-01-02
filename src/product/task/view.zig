@@ -315,6 +315,9 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     writer.writeAll(",\"unreadCompletionRunId\":") catch return error.SnapshotTooLarge;
     if (task_policy.unreadCompletionRunId(task)) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
     try writeSharingRow(writer, task);
+    // Only a separate Task has it, as it only leads to another Task of the list.
+    if (task.durable.started_by) |by|
+        writer.print(",\"startedBy\":{{\"taskId\":\"{d}\",\"runId\":\"{d}\"}}", .{ by.task_id, by.run_id }) catch return error.SnapshotTooLarge;
     if (task.durable.archived) {
         if (lastReplyTime(task)) |timestamp|
             writer.print(",\"lastReplyAtUnixMs\":\"{d}\"", .{timestamp}) catch return error.SnapshotTooLarge;
@@ -1118,8 +1121,11 @@ pub const PendingUiChoices = struct {
     /// Raised under the approval policy the Task has since left.
     previous_policy: bool = false,
     /// A presentation Product wrote for the card, as JSON, already projected:
-    /// a ManageScheduledTasks request's plan. Written as it is.
+    /// a ManageScheduledTasks request's plan, or what a separate Task starts
+    /// with. Written as it is.
     host_presentation: ?[]const u8 = null,
+    /// False while nobody can allow it: its card does not say yet what for.
+    allow: bool = true,
     /// Product may remember the answer for the Task with Core's candidate:
     /// the Task runtime's `rememberAvailable`. Core must still offer its
     /// Session choice.
@@ -1217,6 +1223,7 @@ pub fn writePendingUi(
     } else null;
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool or choice == .deny_session) continue;
+        if (choice == .allow_once and !choices.allow) continue;
         if (choice == .allow_session and
             (own_scope or visible_candidate == null or previous_policy or !choices.remember or !allow_remembered)) continue;
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;

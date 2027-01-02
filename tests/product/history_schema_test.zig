@@ -105,6 +105,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_media_jobs", "9564a0b24cc08270b22a933ed5e6b926c3d1931c4349c28a293e9e5cbbb953c9" },
     .{ "task_title_by_user", "32ce74acde6c6dd5bd8c203fe711965ca9bb08497cd25f73a2006b789f54d49a" },
     .{ "output_names", "afede886017b62bb48f419010f4faeb703aa772fb59be34a8bcda10897865bee" },
+    .{ "task_started_by", "91dbf1cf43068e2dfdc6bd538f63fc63ff90d3d661af22974cac674e689024e6" },
 };
 
 test "a merged history migration never changes" {
@@ -1245,6 +1246,7 @@ test "history schema preserves approval revisions and the approval checkpoint un
         "UPDATE tasks SET reasoning_effort=X'6c6f77'",
         "UPDATE tasks SET title_by_user=2",
         "UPDATE tasks SET title_by_user='yes'",
+        "UPDATE tasks SET started_by_json='{'",
         "UPDATE history_state SET failures_json='['",
         "UPDATE runs SET input_json='{'",
         "UPDATE runs SET commentary_ends_json='{'",
@@ -3878,6 +3880,42 @@ test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 or 0043 does
         }
         // The version before refuses the store and leaves it as it is.
         try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
+test "a store from before separate Tasks opens as it was, and keeps who started one from then on" {
+    for ([_]usize{ 35, 45 }) |version| {
+        errdefer std.debug.print("written at {d}\n", .{version});
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            // Nothing changed, and nobody is said to have started a Task.
+            try expectSame(a, db.capability(), state);
+            try std.testing.expectEqual(@as(?i64, 0), try countWhere(db.capability(), "SELECT COUNT(*) FROM tasks WHERE started_by_json IS NOT NULL"));
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            state.tasks[0].started_by = .{ .task_id = state.tasks[0].id + 1, .run_id = 3 };
+            var tx = try repo.prepare(state, .{}, @splat(1));
+            defer tx.deinit();
+            try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+        }
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        try expectSame(a, db.capability(), state);
+        try std.testing.expectEqual(3, (try history.load(a, db.capability())).tasks[0].started_by.?.run_id);
     }
 }
 

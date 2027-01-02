@@ -5292,6 +5292,13 @@ test "a Task whose session the history cannot name shares nothing, says so, and 
         try rig.untilAnswered(task_id);
         try rig.expectSaved(&.{});
         try std.testing.expect(control.actOnShared(task_id, .dismiss) and !rig.task(task_id).sharing_ended);
+        if (why != .refused) continue;
+        // A separate Task is made anew as well, and still has all it starts with.
+        const separate = try control.createSeparateTask(try control_api.TestSupport.fixtureModelSelection(control), .full_access, .{ .by_task = first, .by_run = 1, .reasoning_effort = .unset, .title = "Beside", .first = .{ .text = "Turn 01" } });
+        try std.testing.expect(rig.binding(separate) == null);
+        try std.testing.expectEqualStrings("Beside", rig.task(separate).durable.title);
+        try std.testing.expectEqual(first, rig.task(separate).durable.started_by.?.task_id);
+        try rig.untilAnswered(separate);
     }
 }
 

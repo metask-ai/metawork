@@ -68,6 +68,7 @@ import {
 } from "./generated-wire.ts";
 import {
   decodeScheduledTasksPermissionPresentation,
+  decodeSeparateTaskPermissionPresentation,
   decodeScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
 import { decodeKnowledgeToolPresentation } from "./knowledge-tool.ts";
@@ -5006,6 +5007,13 @@ function decodePermissionPresentation(
       namespace,
       tool,
     );
+  if ((value as JsonObject)?.kind === "separate_task")
+    return decodeSeparateTaskPermissionPresentation(
+      value,
+      path,
+      namespace,
+      tool,
+    );
   const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
     "command",
     "read",
@@ -7651,6 +7659,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "unreadCompletionRunId",
     ...(hasReplyTime ? ["lastReplyAtUnixMs"] : []),
     ...(Object.hasOwn(item, "sharing") ? ["sharing"] : []),
+    ...(Object.hasOwn(item, "startedBy") ? ["startedBy"] : []),
     ...(isShared ? ["sharedCopy"] : []),
   ]);
   const operation =
@@ -7752,6 +7761,14 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
   };
   if (Object.hasOwn(item, "sharing"))
     summary.sharing = decodeTaskSharingRow(item.sharing, `${path}.sharing`);
+  if (Object.hasOwn(item, "startedBy")) {
+    const at = `${path}.startedBy`;
+    const by = object(item.startedBy, at, ["taskId", "runId"]);
+    summary.startedBy = {
+      taskId: positiveWireId(by.taskId, `${at}.taskId`),
+      runId: positiveWireId(by.runId, `${at}.runId`),
+    };
+  }
   if (hasReplyTime) {
     const timestampPath = `${path}.lastReplyAtUnixMs`;
     const timestamp = positiveWireId(item.lastReplyAtUnixMs, timestampPath);

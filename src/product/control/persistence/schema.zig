@@ -48,6 +48,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 43, .name = "run_media_jobs", .sql = @embedFile("migrations/0043_run_media_jobs.sql") },
     .{ .version = 44, .name = "task_title_by_user", .sql = @embedFile("migrations/0044_task_title_by_user.sql") },
     .{ .version = 45, .name = "output_names", .sql = @embedFile("migrations/0045_output_names.sql") },
+    .{ .version = 46, .name = "task_started_by", .sql = @embedFile("migrations/0046_task_started_by.sql") },
 };
 
 pub const codec = @import("codec.zig");

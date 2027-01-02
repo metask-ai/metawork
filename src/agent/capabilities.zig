@@ -12,6 +12,7 @@ const generate_audio = @import("generate_audio.zig");
 const present_files = @import("agent_present_files");
 const mcp_manage = @import("mcp_manage.zig");
 const scheduled_tasks = @import("scheduled_tasks.zig");
+const separate_task = @import("separate_task.zig");
 const manage_memory = @import("manage_memory.zig");
 const search_knowledge = @import("search_knowledge.zig");
 
@@ -29,6 +30,7 @@ pub fn hostToolPermissionContext(namespace: sdk.protocol.PermissionToolNamespace
     if (std.mem.eql(u8, name, present_files.name)) return present_files.description;
     if (std.mem.eql(u8, name, mcp_manage.name)) return mcp_manage.description;
     if (std.mem.eql(u8, name, scheduled_tasks.name)) return scheduled_tasks.description;
+    if (std.mem.eql(u8, name, separate_task.name)) return separate_task.description;
     if (std.mem.eql(u8, name, manage_memory.name)) return manage_memory.description;
     if (std.mem.eql(u8, name, search_knowledge.name)) return search_knowledge.description;
     return null;

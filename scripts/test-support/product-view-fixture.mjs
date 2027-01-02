@@ -74,6 +74,7 @@ export function taskSummary(task) {
   // it by itself.
   if (task.sharedCopy) summary.sharedCopy = task.sharedCopy;
   if (task.rowSharing) summary.sharing = task.rowSharing;
+  if (task.startedBy) summary.startedBy = task.startedBy;
   const compact = task.compacts?.find(
     (entry) => entry.operationId === task.activeOperation?.id,
   );
@@ -201,9 +202,11 @@ export function productViewFixture(
           excerpt: run.excerpt ?? runExcerpt(run.input),
         })),
         task: {
-          // A pin is a Task index fact; the page does not publish it.
+          // Task index facts; the page does not publish them.
           ...Object.fromEntries(
-            Object.entries(selected).filter(([key]) => key !== "pinned"),
+            Object.entries(selected).filter(
+              ([key]) => key !== "pinned" && key !== "startedBy",
+            ),
           ),
           compactBlocker: deriveTaskActions
             ? taskActionBlockers(selected).compactBlocker

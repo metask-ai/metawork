@@ -17,6 +17,7 @@ pub const OutputReceipt = session_impl.OutputReceipt;
 pub const OutputKind = session_impl.OutputKind;
 pub const mcp_manage = session_impl.mcp_manage;
 pub const scheduled_tasks = session_impl.scheduled_tasks;
+pub const separate_task = session_impl.separate_task;
 pub const ScheduledTasksInput = session_impl.ScheduledTasksInput;
 pub const manage_memory = session_impl.manage_memory;
 pub const ManageMemoryInput = session_impl.ManageMemoryInput;

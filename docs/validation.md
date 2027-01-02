@@ -79,7 +79,7 @@ npm test
 | 读 Office、内置技能、Office 组件 | `test-read-office`、`test-office-pipeline`、`test-office-component`、`test-office-request` | 模型做出来的文件好不好 |
 | 技能的安装和更新 | `test-product-skill-runtime`、`test-product-skill-policy`、`test-skill-resource-context` | |
 | 连接器 | `test-product-mcp-runtime`、`test-mcp-app`、`test-mcp-platform`、`test-mcp-interop`；登录加 `test-mcp-oauth`，npx 用 `test-mcp-npx` | 第三方服务、真实的登录网页 |
-| 定时任务 | `test-product-schedule`、`test-product-control`；在对话里管理加 `test-scheduled-tasks-tool`、`test-mcp-interop` | 真实睡眠、关窗后的长时间运行 |
+| 定时任务 | `test-product-schedule`、`test-product-control`；在对话里管理加 `test-scheduled-tasks-tool`、`test-mcp-interop`，另开任务也用后一个 | 真实睡眠、关窗后的长时间运行 |
 | 收件箱 | `test-inbox`、`test-inbox-host`、`test-http-transport`、`node --test scripts/inbox.test.mjs` | 真实的 MetaTeam 账号 |
 | 知识空间 | `test-knowledge`、`test-knowledge-host`、`node --test scripts/knowledge.test.mjs scripts/knowledge-host.test.mjs`；在对话里查加上 `test-mcp-interop -Dinterop-filter="ManageMemory across"` 和 `test-execution-link` | 真实的知识服务和账号 |
 | 记忆 | `test-product-memory`、`test-mcp-interop -Dinterop-filter="ManageMemory across"`、`node --test scripts/memory-task.test.mjs scripts/memory-settings.test.mjs` | 真实模型会不会用 |

@@ -608,7 +608,14 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.agent.optimize,
     });
     const scheduled_tasks_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-scheduled-tasks-tool", .root_module = scheduled_tasks_unit }));
-    b.step("test-scheduled-tasks-tool", "Run ManageScheduledTasks model-facing contract tests").dependOn(&scheduled_tasks_tests.step);
+    const separate_task_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/separate_task.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const scheduled_tasks_step = b.step("test-scheduled-tasks-tool", "Run ManageScheduledTasks and SeparateTask model-facing contract tests");
+    scheduled_tasks_step.dependOn(&scheduled_tasks_tests.step);
+    scheduled_tasks_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-separate-task-tool", .root_module = separate_task_unit })).step);
     const manage_memory_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/manage_memory.zig"),
         .target = test_modules.agent.resolved_target,

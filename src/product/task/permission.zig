@@ -168,18 +168,36 @@ pub const PolicyAnswer = enum {
     recorded,
 };
 
-/// Keeps a ManageScheduledTasks request's arguments for Control, which
-/// writes what its card and the reviewer show. A copy that cannot be made
-/// leaves the card with the arguments alone.
+fn isHostTool(tool: anytype, name: []const u8) bool {
+    return tool.namespace == .host and std.mem.eql(u8, tool.name, name);
+}
+
+/// Keeps a ManageScheduledTasks or SeparateTask request's arguments for
+/// Control, which writes what its card and the reviewer show. A copy that
+/// cannot be made leaves the card with the arguments alone, and then a
+/// separate Task cannot be allowed (`prepareUiRecord`).
 fn noteScheduledTasksCall(allocator: std.mem.Allocator, task: *task_state.Task, observation: agent.SessionPort.PendingUiObservation, request: agent.PermissionRequest) void {
-    if (request.tool.namespace != .host or !std.mem.eql(u8, request.tool.name, agent.scheduled_tasks.name)) return;
+    const separate = isHostTool(request.tool, agent.separate_task.name);
+    if (!separate and !isHostTool(request.tool, agent.scheduled_tasks.name)) return;
     if (task.scheduled_tasks_call) |*previous| {
         if (previous.matches(observation.run_id, observation.request_id)) return;
         previous.deinit(allocator);
         task.scheduled_tasks_call = null;
     }
     const arguments = allocator.dupe(u8, request.arguments_json) catch return;
-    task.scheduled_tasks_call = .{ .run_id = observation.run_id, .request_id = observation.request_id, .arguments = arguments };
+    task.scheduled_tasks_call = .{ .separate = separate, .run_id = observation.run_id, .request_id = observation.request_id, .arguments = arguments };
+}
+
+/// Whether a separate Task's card does not say yet what it starts: then nobody
+/// can allow it, and the card offers no allow.
+pub fn startUnready(allocator: std.mem.Allocator, task: *const task_state.Task, run_id: u64, request_id: u64, request: agent.PermissionRequest) bool {
+    if (!isHostTool(request.tool, agent.separate_task.name)) return false;
+    var refusal: agent.separate_task.Refusal = .unavailable;
+    var parsed = agent.separate_task.parse(allocator, request.arguments_json, &refusal) catch |err| return err == error.OutOfMemory;
+    defer parsed.deinit();
+    if (parsed.request != .start) return false;
+    const call = task.scheduled_tasks_call orelse return true;
+    return !call.matches(run_id, request_id) or call.presentation == null;
 }
 
 pub fn answerFromPolicy(
@@ -188,16 +206,6 @@ pub fn answerFromPolicy(
     access: *task_agent_session.Access,
     observation: agent.SessionPort.PendingUiObservation,
 ) PolicyAnswer {
-    // A Task changing approval mode, stopping or closing decides by hand;
-    // a request raised under the previous policy also stays a person's.
-    if (task.approval_change != null or task.runtime.cancel_requested or
-        task.runtime.close_requested or task.deletion != .idle or
-        task.runtime.active_run_id != observation.run_id)
-        return .unanswered;
-    const run = task_state.findRun(task.durable.runs, observation.run_id) orelse return .unanswered;
-    if (run.prior_policy_request_id == observation.request_id or
-        task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none)
-        return .unanswered;
     var pending = access.copyPendingUiRequest(self.allocator) catch return .unanswered;
     defer {
         std.crypto.secureZero(u8, pending.json);
@@ -209,16 +217,38 @@ pub fn answerFromPolicy(
         std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
         parsed.deinit();
     }
-    const request = parsed.value();
+    const answer = settleFromPolicy(self, task, access, observation, parsed.value(), pending.facts);
+    // Whatever left it to a person, the card says what it does.
+    if (answer == .unanswered) noteScheduledTasksCall(self.allocator, task, observation, parsed.value());
+    return answer;
+}
+
+fn settleFromPolicy(
+    self: *Runtime,
+    task: *task_state.Task,
+    access: *task_agent_session.Access,
+    observation: agent.SessionPort.PendingUiObservation,
+    request: agent.PermissionRequest,
+    facts: agent.PermissionFacts,
+) PolicyAnswer {
+    // A Task changing approval mode, stopping or closing decides by hand;
+    // a request raised under the previous policy also stays a person's.
+    if (task.approval_change != null or task.runtime.cancel_requested or
+        task.runtime.close_requested or task.deletion != .idle or
+        task.runtime.active_run_id != observation.run_id)
+        return .unanswered;
+    const run = task_state.findRun(task.durable.runs, observation.run_id) orelse return .unanswered;
+    if (run.prior_policy_request_id == observation.request_id or
+        task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none)
+        return .unanswered;
     if (request.run_id != observation.run_id) return .unanswered;
     const input = self.allocator.create(PolicyInput) catch return .unanswered;
     defer self.allocator.destroy(input);
     input.* = .{};
-    const outcome = input.decide(self, task, request, pending.facts) catch return .unanswered;
+    const outcome = input.decide(self, task, request, facts) catch return .unanswered;
     const Answer = struct { choice: agent.PermissionChoice, state: task_state.UiRecordState, source: permission_decision.Source };
     const answer: Answer = switch (outcome) {
         .ask => |ask| {
-            noteScheduledTasksCall(self.allocator, task, observation, request);
             // Settled at once so the card shows its reason; review
             // preparation decides again whatever happens here.
             if (!ask.reviewable and reviewTaskEligible(task)) {
@@ -1240,7 +1270,10 @@ pub fn prepareUiRecord(
                 .own => |scope| try newScopedGrant(self.allocator, run_id, request_id, response, request, scope),
             } orelse return error.InvalidUiResponse;
         },
-        .allow_once, .deny_once => {},
+        // The user lets a separate Task start with what its card shows, so
+        // nobody can before it shows it.
+        .allow_once => if (startUnready(self.allocator, task, run_id, request_id, request)) return error.InvalidUiResponse,
+        .deny_once => {},
     }
     fillUiRecord(&record, request, secrets);
     return record;
@@ -1496,6 +1529,15 @@ pub const PolicyKeys = struct {
             };
             result.scheduled_tasks = .{ .action = action, .unattended = false };
         }
+        if (isHostTool(permission.tool, agent.separate_task.name)) {
+            var refusal: agent.separate_task.Refusal = .unavailable;
+            var parsed = agent.separate_task.parse(allocator, permission.arguments_json, &refusal) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Invalid => null,
+            };
+            defer if (parsed) |*owned| owned.deinit();
+            result.separate_task = .{ .action = if (parsed) |owned| owned.request else null, .sent_by_user = false };
+        }
         if (permission.tool.namespace == .mcp) result.mcp = permission_decision.mcpRequest(switch (facts.target) {
             .mcp => |mcp| mcp,
             else => null,
@@ -1694,6 +1736,9 @@ pub const PolicyInput = struct {
             run.permission_interaction == .noninteractive
         else
             true;
+        if (request.separate_task) |*call| if (task_state.findRunConst(task.durable.runs, permission.run_id)) |run| {
+            call.sent_by_user = task_policy.sentByUser(task.durable.runs, run);
+        };
         if (request.fetch) |fetch| if (fetch.host != null) self.hosts.collect(task);
         var shared_count: usize = 0;
         for (shared_names) |name| {

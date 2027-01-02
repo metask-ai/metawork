@@ -1454,15 +1454,15 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[1] else null;
-    fake_core.video_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[3] else null;
-    fake_core.audio_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[9] else null;
-    fake_core.vision_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[4] else null;
-    fake_core.python_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[6] else null;
-    fake_core.knowledge_tool = if (config.?.host_tool_count == 11) config.?.host_tools.?[10] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[1] else null;
+    fake_core.video_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[3] else null;
+    fake_core.audio_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[9] else null;
+    fake_core.vision_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[4] else null;
+    fake_core.python_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[6] else null;
+    fake_core.knowledge_tool = if (config.?.host_tool_count == 12) config.?.host_tools.?[10] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 11 and
+        config.?.host_tool_count == 12 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1652,7 +1652,8 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 21 and
+                host.allowed_tool_count == 22 and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[21]) catch "", "SeparateTask") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[20]) catch "", "SearchKnowledge") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadPythonRuntime") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and

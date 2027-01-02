@@ -1673,6 +1673,40 @@ pub fn runProjected(task: *const task_state.Task, run: *const task_state.RunReco
     return !runSuperseded(task, run);
 }
 
+/// Whether the turn is still in the conversation: no edit here replaced it, and
+/// no other product rewound the shared one past it or went on without it.
+pub fn inConversation(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
+    return runProjected(task, run) and turnOutsideShared(task, run) == null;
+}
+
+/// How the conversation's newest turn stands, or the message that waits for one
+/// of its own, or got none.
+pub fn latestPhase(task: *const task_state.Task) ?task_state.RunPhase {
+    var newest: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| {
+        const run = if (entry.*) |*value| value else continue;
+        if (inConversation(task, run) and (newest == null or newest.?.id < run.id)) newest = run;
+    }
+    if (newest == null or task_state.terminalPayload(newest.?) != null)
+        for (task.input_submissions.items) |record| if (record.state == .waiting) return .queued;
+    const run = newest orelse return switch ((task.input_submissions.getLastOrNull() orelse return null).state) {
+        .waiting => .queued,
+        .failed => .failed,
+        .cancelled => .stopped,
+        .interrupted => .interrupted,
+    };
+    const phase = task_state.runPhase(run);
+    return if (phase == .cancelled) .stopped else phase;
+}
+
+/// What a completed turn answered, without what it said on the way.
+pub fn finalReply(run: *const task_state.RunRecord) ?[]const u8 {
+    const terminal = task_state.productTerminalFacts(run) orelse return null;
+    if (terminal.outcome != .completed or run.assistant_output_kind != .final) return null;
+    const text = run.assistant.list.items[run.assistant_output_start.?..run.assistant.committed_len];
+    return if (std.mem.trim(u8, text, " \t\r\n").len == 0) null else text;
+}
+
 /// A compaction stands after the Run it followed, so it is projected only
 /// where that Run is: an edited message replaces the turns after it together
 /// with what was compacted between them. A compaction under way follows the
@@ -2143,6 +2177,27 @@ pub fn requestTurns(runs: []const ?task_state.RunRecord, run: *const task_state.
         turn = task_state.findRunConst(runs, source) orelse return null;
     }
     return null;
+}
+
+/// Whether the user sent the message `run` works on: not a schedule, not a
+/// goal's own round, not the one a separate Task starts with, and no retry or
+/// continuation of one of these.
+pub fn sentByUser(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord) bool {
+    var turn = run;
+    while (turn.permission_interaction == .interactive and turn.input != .goal) {
+        const source = turn.recovery_source_run_id orelse return turn.input != .retry and !startsFromBrief(turn);
+        if (source >= turn.id) return false;
+        turn = task_state.findRunConst(runs, source) orelse return false;
+    }
+    return false;
+}
+
+/// Its words are the app's own over the brief, also when it is sent again. Any
+/// other words with the brief, or a passage of it, are the user's.
+fn startsFromBrief(run: *const task_state.RunRecord) bool {
+    if (run.input != .text or !quote.isBriefMessage(run.input.text.value)) return false;
+    for (run.input.quoted()) |quoted| if (quoted.source == .brief) return true;
+    return false;
 }
 
 pub const AdoptedInputs = struct {
@@ -3613,6 +3668,36 @@ test "insertions are told in the order Core accepted them, whichever adoption ev
     try std.testing.expectEqual(RecoveryDecision{ .blocked = .record_unavailable }, recoveryDecision(&task, run, open_facts));
     additional[0].?.sequence = 2;
     try std.testing.expectError(error.RecordUnavailable, noteFor(&task, run, &storage));
+}
+
+test "only a turn the user sent may start or read a separate Task, whatever retries or continues it" {
+    var brief = [_]quote.Record{.{ .source = .brief, .text = @constCast("Find three venues.") }};
+    var cited = [_]quote.Record{.{ .source = .assistant, .text = @constCast("a reply") }};
+    // 1 the brief, 2 its retry, 3 its continuation, 4 the user's own, 5 a
+    // schedule's, 6 its retry, 7 a goal, 8 its round, 9 that one's retry, 10 a
+    // passage of the brief in a message of the user's.
+    var runs: [10]?task_state.RunRecord = undefined;
+    for (&runs, 1..) |*run, id| run.* = terminalRun(id, .covered);
+    runs[0].?.input.text = .{ .value = @constCast(quote.briefMessage("Venues")), .quotes = &brief };
+    runs[1].?.input = .retry;
+    runs[3].?.input.text.quotes = &cited;
+    runs[4].?.permission_interaction = .noninteractive;
+    runs[5].?.input = .retry;
+    runs[7].?.input = .{ .goal = .{ .run_id = 7 } };
+    runs[8].?.input = .retry;
+    runs[9].?.input.text.quotes = &brief;
+    for ([_]struct { usize, u64 }{ .{ 1, 1 }, .{ 2, 2 }, .{ 5, 5 }, .{ 8, 8 } }) |link| runs[link[0]].?.recovery_source_run_id = link[1];
+    for (&runs, [_]bool{ false, false, false, true, false, false, true, false, false, true }) |*run, expected| {
+        errdefer std.debug.print("turn {d}\n", .{run.*.?.id});
+        try std.testing.expectEqual(expected, sentByUser(&runs, &run.*.?));
+    }
+    // The app's own message sent again is still not the user's, after one of
+    // theirs that quoted the brief too.
+    runs[9].?.input.text.value = @constCast(quote.briefMessage("场地调研"));
+    try std.testing.expect(!sentByUser(&runs, &runs[9].?));
+    // A turn it goes back to that is not there any more says nothing.
+    runs[0] = null;
+    try std.testing.expect(!sentByUser(&runs, &runs[1].?));
 }
 
 test "a continuation Core never took in stands for the turn it was continuing" {
