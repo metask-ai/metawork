@@ -2169,20 +2169,26 @@ export const enUS = {
     "Compact this task's conversation without starting a new Run.",
   "slash.command.goal": "Set a goal",
   "slash.command.goal_help":
-    "Describe the result you want. The AI keeps going, up to 10 more rounds.",
+    "Describe the result you want. The AI keeps going until it gets there or needs you.",
   "goal.label": "Goal",
   "goal.round": "Continuing toward the goal",
-  "goal.progress": "Continued {rounds}/{max}",
-  "goal.resume": "Continue goal",
-  "goal.end": "End goal",
-  "goal.stopped.no_action":
-    "This round took no action. It may be done, or waiting for your answer.",
-  "goal.stopped.limit": "Continued 10 times, the limit for one go.",
-  "goal.stopped.unfinished":
-    "The last round didn't finish, or you declined a step, so it didn't continue.",
-  "goal.stopped.pending":
-    "A video or background command is still pending, so it didn't continue.",
-  "goal.stopped.paused": "Paused.",
+  "goal.pause": "Pause after this round",
+  "goal.resume": "Continue",
+  "goal.end": "Clear goal. The current round keeps going",
+  "goal.pausing": "Pausing after this round",
+  "goal.minutes": "{minutes} min",
+  "goal.took": "{minutes} min",
+  "goal.state.active": "In progress",
+  "goal.state.files": "Waiting for a file to be generated, then it continues",
+  "goal.state.ask": "Waiting for you: {reason}",
+  "goal.state.declined": "You declined a step. Tell the AI what to do next",
+  "goal.state.unfinished": "The last round didn't finish",
+  "goal.state.limit": "Not done yet. Stopped for you to take a look",
+  "goal.state.unconfirmed": "Couldn't confirm whether it's done",
+  "goal.state.blocked": "Stopped: {reason}",
+  "goal.state.paused": "Paused",
+  "goal.state.restarted": "Paused because MetaWork restarted",
+  "goal.state.done": "Goal complete",
   "goal.note.empty": "Write the goal after /goal, then send.",
   "goal.note.too_long":
     "A goal can have up to 4,000 characters. Make it shorter.",
@@ -2192,6 +2198,7 @@ export const enUS = {
   "goal.note.active": "The goal is already in progress.",
   "goal.note.busy":
     "Something is still in progress. Continue the goal once it ends.",
+  "goal.note.waiting": "The goal is waiting for you. Just send a message.",
   "goal.note.unfinished":
     'The last round didn\'t finish. Use "Retry" or "Continue" below it first.',
   "goal.note.failed": "That didn't work. Try again.",

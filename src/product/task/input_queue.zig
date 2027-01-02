@@ -141,7 +141,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     // continuation work so additional messages cannot restart its query.
     if (!hasWaitingInputs(task) and inputContinuation(self, task_id) == null)
         task.skill_preparation = null;
-    task.input_submissions.appendAssumeCapacity(.{ .submission = submission, .input = safe, .payload = payload });
+    task.input_submissions.appendAssumeCapacity(.{ .submission = submission, .input = safe, .payload = payload, .goal = goal.said(task) });
     task.shared_message_returned = false;
     task.shared_edit_returned = false;
     if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
@@ -201,8 +201,7 @@ pub fn receiveEditedInput(
     // adoption would put the edited text into the very turn the rewind is
     // about to drop.
     record.edited_run_id = run_id;
-    // What the goal rested on may be gone. The edited message may set one anew.
-    goal.end(self, task);
+    goal.edited(self, task, run_id);
     // The declared impact of this mutation, applied to the half of the
     // queue Core already adopted: those messages went into the turn this
     // rewind removes, and their text comes back for an explicit resend
@@ -817,7 +816,9 @@ pub const WaitingInputScope = union(enum) {
 /// Freeze the current batch by changing its records, never a sticky Task flag.
 pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason, scope: WaitingInputScope) bool {
     const task = find(self, task_id) orelse return false;
-    var changed = goal.stop(self, task, goalStop(reason));
+    // What a turn came to the goal looks at itself (`goal.advanceAll`).
+    var changed = if (reason == .previous_run_ended) false else goal.stop(self, task, goalStop(reason));
+    goal.withdrawRound(self, task);
     task.skill_preparation = null;
     for (task.input_submissions.items) |*record| {
         switch (scope) {
@@ -969,6 +970,8 @@ pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_i
         .unsupported_input, .skill_run, .capacity_reached => {},
     };
     if (history_unknown) return .history_unconfirmed;
+    goal.interrupted(task, run_id);
+    errdefer goal.interrupted(task, null);
     _ = try self.cancelRun(task_id, run_id, .user_cancel, effects);
     // The user settled what this stop does to the queue: it goes on.
     task_state.findRun(task.durable.runs, run_id).?.input_stop_requested = true;
@@ -1180,7 +1183,7 @@ pub fn recordContinuationFailed(self: *Runtime, task_id: u64, failure: InputFail
 const InputFailureKind = enum { additional };
 
 /// What a goal stops for when a message, or its next round, could not go out.
-fn goalStop(reason: SendInputReason) task_state.Goal.Stop {
+fn goalStop(reason: SendInputReason) task_state.Goal.State {
     return switch (reason) {
         .continuation_cancelled, .conversation_moved_on, .edit_continued_elsewhere => .paused,
         else => .unfinished,
@@ -1242,6 +1245,7 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
     if (index >= task.input_submissions.items.len) return;
     const run = task_state.findRun(task.durable.runs, run_id) orelse return;
     const record = &task.input_submissions.items[index];
+    goal.taken(self, task, run_id, record, input_id != null);
     if (input_id) |id| {
         for (run.additional_inputs) |*entry| if (entry.*) |*additional| {
             if (additional.id != id) continue;
@@ -1255,7 +1259,6 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
             additional.submission = record.submission;
         };
     } else {
-        goal.begun(self, task, run_id, record);
         invalidateSubmissionBoundary(task, record.submission);
         // A queued message opens its own Run and is shown at its start.
         // An edited message keeps the place of the turn it replaces.

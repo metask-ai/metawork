@@ -598,9 +598,17 @@ fn writeGoal(writer: *std.Io.Writer, task: *const task_state.Task, input: anytyp
     };
     writer.writeAll(",\"goal\":{\"objective\":") catch return error.SnapshotTooLarge;
     try input.text.writeJson(writer, task_state.Goal.objectiveOf(text) orelse "");
-    writer.print(",\"rounds\":{d},\"maxRounds\":{d},\"stopped\":", .{ goal.rounds, task_state.Goal.max_rounds }) catch return error.SnapshotTooLarge;
-    if (goal.stopped) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.print(",\"resumable\":{}}}", .{input.goal_resumable}) catch return error.SnapshotTooLarge;
+    writer.print(",\"state\":\"{t}\",\"pausing\":{},\"reason\":", .{ goal.state, goal.pausing }) catch return error.SnapshotTooLarge;
+    if (goal.answer != null and (goal.state == .ask or goal.state == .blocked))
+        try input.text.writeJson(writer, goal.answer.?.reason())
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    // The time its turns took, and not what passed between them.
+    var elapsed: u64 = 0;
+    for (task.durable.runs) |*entry| if (entry.*) |*turn| {
+        if (turn.id >= goal.run_id) elapsed +|= task_state.runElapsedMs(turn, input.now_ms) orelse 0;
+    };
+    writer.print(",\"elapsedMs\":\"{d}\",\"resumable\":{}}}", .{ elapsed, input.goal_resumable }) catch return error.SnapshotTooLarge;
 }
 
 /// The breaker fault the view may show: none when its tool or code holds a

@@ -1310,6 +1310,14 @@ pub fn latestTerminalRun(
     return latest;
 }
 
+/// What the Task's goal makes of `run`, its last ended one: while the goal
+/// goes on no end is news, and where it stopped it says what the end means.
+/// Null where the Run speaks for itself, as one the user began since does.
+pub fn goalOfEnd(task: *const task_state.Task, run: *const task_state.RunRecord) ?task_state.Goal.State {
+    const goal = task.goal orelse return null;
+    return if (goal.state.works() or run.id <= goal.seen_run_id) goal.state else null;
+}
+
 pub fn unreadCompletionRunId(task: *const task_state.Task) ?u64 {
     // A read-only Task cannot record acknowledgement, so it never reminds.
     if (task.durable.archived or task.read_only_history != null) return null;
@@ -1318,6 +1326,7 @@ pub fn unreadCompletionRunId(task: *const task_state.Task) ?u64 {
     if (terminal.outcome != .completed or
         task.durable.completion_seen_run_id == run.id)
         return null;
+    if (goalOfEnd(task, run)) |state| if (state != .done) return null;
     return run.id;
 }
 
@@ -1416,6 +1425,11 @@ pub fn navigationSignal(task: *const task_state.Task) ?NavigationSignal {
     }
     if (task.deletion == .failed) return .failed;
     const run = latestTerminalRun(task) orelse return null;
+    if (goalOfEnd(task, run)) |state| {
+        if (state.works()) return .running;
+        if (state.needsUser()) return .attention;
+        if (state == .unfinished) return .failed;
+    }
     return switch (task_state.productTerminalFacts(run).?.outcome) {
         .failed, .dependency_contract_failure => .failed,
         .interrupted => .interrupted,

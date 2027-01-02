@@ -17,6 +17,7 @@ Completion.complete(request, cancellation) -> Result | Failure
 - Custom Model Probe；每次 preparation 精确绑定 `ModelRef + provider revision + source generation + catalog generation`，完成时任一 token 过期都只销毁结果，不提交 Models 状态；
 - `ViewImage` 发送图片和问题，输出预算为 8192 token。
 - 首个 Run 的自动标题生成；
+- 目标有没有做完的判断；
 - 用户选择自动评审后的本次 permission 建议；接纳、授权与历史仍归 Product Task，见 [Product 架构](product-architecture.md#3-并发与生命周期)。
 
 这些消费者都只要最终文本，所以 Completion 不提供 `Stream` 或 `next()`。但它向 Provider 一律请求流式，不保留非流式分支：
@@ -158,7 +159,7 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 
 ## 7. 辅助调用
 
-辅助调用是主任务之外单独问模型的一个小问题：自动评审的建议、首个 Run 的自动标题和 `ViewImage` 的看图描述。`src/agent/completion/auxiliary.zig` 只负责怎么调，三处共用：
+辅助调用是主任务之外单独问模型的一个小问题：自动评审的建议、首个 Run 的自动标题、目标有没有做完的判断和 `ViewImage` 的看图描述。`src/agent/completion/auxiliary.zig` 只负责怎么调，四处共用：
 
 - 路由由调用方给出：调用方交来已绑定模型与凭据的 Completion，以及路由对该模型的能力声明。这里不选模型，也不回退到其他路由。
 - 路由声明模型可以关闭思考时一律关闭，请求使用上表中该协议的字段；没有声明时请求不带思考控制字段，与直接调用 Completion 相同。能否关闭只看 Models 的 `can_disable_reasoning`：Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown`；自定义服务商不声明，沿用模型默认行为。
@@ -168,7 +169,7 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 - 调用方可以给出去密钥钩子。它在回复离开调用前原位遮掉不该出现的内容，例如这次请求带的凭据；钩子只能缩短文本，遮掉后剩下的尾部清零。
 - 在后台运行的辅助调用由所属 owner 的有界 job 池承载：池满时不再启动，每个 job 一个线程，只碰自己持有的数据。只有 owner 的线程启动、取消和回收 job；回收前先 join 线程，shutdown 时取消并逐个 join。job 不持有 owner 的状态，带回的结果由 owner 对照自己的状态核对后才使用。
 
-输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：评审的输入、策略与结论落地属于 Product permission 与 Task，标题的触发、输入与替换规则属于 Task，见 [Product 架构](product-architecture.md#3-并发与生命周期)；`ViewImage` 的读图、提问与结果属于 Agent，它在 Core 的工具回调线程上同步调用，由本轮的取消约束，并发由 Session 自己的槽位限制。
+输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：评审的输入、策略与结论落地属于 Product permission 与 Task，标题的触发、输入与替换规则，以及目标何时判断、给什么材料、回答之后做什么，都属于 Task，见 [Product 架构](product-architecture.md#3-并发与生命周期)；`ViewImage` 的读图、提问与结果属于 Agent，它在 Core 的工具回调线程上同步调用，由本轮的取消约束，并发由 Session 自己的槽位限制。
 
 ## 8. AgentCore hard cut
 

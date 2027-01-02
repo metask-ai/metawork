@@ -2129,7 +2129,7 @@ test("the ring opens a panel that compacts, holds it back for the reason `/compa
   await until(() => panel() === null, "the panel closes with it");
 });
 
-test("a goal shows how far it is or why it stopped, and offers what the Host says it may do", async (ctx) => {
+test("a goal shows where it stands and offers what goes with that: pause while it works or waits, continue once it stopped", async (ctx) => {
   const goals = hostFixture("task-goal");
   const app = await renderApp(ctx, {
     setup: (task) => {
@@ -2142,38 +2142,69 @@ test("a goal shows how far it is or why it stopped, and offers what the Host say
     },
   });
   const line = () => document.querySelector(".composer-goal");
-  const button = (name) =>
-    [...line().querySelectorAll("button")].find(
-      (one) => one.textContent === t(name),
-    );
+  const button = (action) =>
+    [...(line()?.querySelectorAll("button") ?? [])].find(
+      (one) => one.getAttribute("aria-label") === t(`goal.${action}`),
+    ) ?? null;
   await until(() => line() !== null, "the goal");
-  assert.equal(
-    line().querySelector(".composer-goal-status").textContent,
-    t("goal.progress", { rounds: 3, max: 10 }),
-  );
   assert.ok(line().textContent.includes(goals[0].objective));
-  assertNotShown(button("goal.resume") ?? null, "Continue goal");
   // The round has no message of its own: one line says what it is.
   assert.equal(document.querySelectorAll(".conversation-goal-round").length, 1);
-  for (const goal of goals.slice(1)) {
+  const shown = {
+    active: [
+      t("goal.state.active") + " · " + t("goal.minutes", { minutes: 12 }),
+      "pause",
+    ],
+    files: [t("goal.state.files"), "pause"],
+    ask: [t("goal.state.ask", { reason: "用哪个模板" }), "pause"],
+    declined: [t("goal.state.declined"), "pause"],
+    unfinished: [t("goal.state.unfinished"), "resume"],
+    limit: [t("goal.state.limit"), "resume"],
+    unconfirmed: [t("goal.state.unconfirmed"), "resume"],
+    blocked: [t("goal.state.blocked", { reason: "原图太模糊" }), "resume"],
+    paused: [t("goal.state.paused"), "resume"],
+    restarted: [t("goal.state.restarted"), "resume"],
+    done: [
+      t("goal.state.done") + " · " + t("goal.took", { minutes: 12 }),
+      null,
+    ],
+  };
+  for (const goal of goals) {
     app.task.goal = goal;
     await app.publish();
+    const [text, action] = goal.pausing
+      ? [t("goal.pausing"), "resume"]
+      : shown[goal.state];
     await until(
-      () => line().textContent.includes(t(`goal.stopped.${goal.stopped}`)),
-      goal.stopped,
+      () => line().querySelector(".composer-goal-status").textContent === text,
+      goal.state,
+    );
+    assert.deepEqual(
+      ["pause", "resume", "end"].filter((name) => button(name) !== null),
+      action ? [action, "end"] : [],
+      goal.state,
     );
   }
-  fireEvent.click(button("goal.resume"));
+  // Less than a minute is not told.
+  app.task.goal = { ...goals[0], elapsedMs: "59999" };
+  await app.publish();
+  await until(
+    () =>
+      line().querySelector(".composer-goal-status").textContent ===
+      t("goal.state.active"),
+    "no time yet",
+  );
+  fireEvent.click(button("pause"));
   await app.sent(command.controlGoal);
   // One answer at a time.
-  assert.ok(button("goal.end").disabled);
+  assert.ok(button("end").disabled);
   await app.answer(command.controlGoal, { taskId: "3", accepted: true });
-  fireEvent.click(button("goal.end"));
+  fireEvent.click(button("end"));
   await app.answer(command.controlGoal, { taskId: "3", accepted: true });
   assert.deepEqual(
     app.named(command.controlGoal).map(([, payload]) => payload),
     [
-      { taskId: "3", action: "resume" },
+      { taskId: "3", action: "pause" },
       { taskId: "3", action: "end" },
     ],
   );
@@ -2182,8 +2213,64 @@ test("a goal shows how far it is or why it stopped, and offers what the Host say
   assertNotShown(line(), "the goal");
 });
 
+test("Stop is there while the end of a goal's turn is judged, and is answered at once", async (ctx) => {
+  const goalIn = (state) =>
+    hostFixture("task-goal").find((goal) => goal.state === state);
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      task.runs = [finishedRun()];
+      task.goal = goalIn("active");
+    },
+  });
+  const stop = () => document.querySelector(".composer-stop");
+  await until(() => stop() !== null, "Stop");
+  fireEvent.click(stop());
+  await app.sent(command.stop);
+  await app.answer(command.stop, { taskId: "3", stopRequested: true });
+  await app.viewsRead();
+  // Nothing more is awaited: the goal's line says that it stopped.
+  await until(() => !stop().disabled, "Stop can be pressed again");
+  app.task.goal = goalIn("files");
+  await app.publish();
+  await until(() => stop() === null, "no Stop");
+});
+
+test("continue takes up a last turn that did not finish as its own card does, and is not there where nothing can", async (ctx) => {
+  const goal = {
+    ...hostFixture("task-goal").find((one) => one.state === "paused"),
+    resumable: false,
+  };
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      const run = finishedRun();
+      run.recovery = { action: "continue", blocker: null };
+      task.runs = [run];
+      task.goal = goal;
+    },
+  });
+  const button = () =>
+    [...document.querySelectorAll(".composer-goal button")].find(
+      (one) => one.getAttribute("aria-label") === t("goal.resume"),
+    ) ?? null;
+  await until(() => button() !== null, "continue");
+  const run = app.task.runs[0];
+  fireEvent.click(button());
+  await app.sent(command.recover);
+  const [, payload] = app.named(command.recover)[0];
+  assert.equal(payload.sourceRunId, run.id);
+  assert.equal(payload.action, "continue");
+  assert.equal(payload.text, t("run.continue_message"));
+  assert.equal(app.named(command.controlGoal).length, 0);
+  app.task.runs[0].recovery = { action: null, blocker: "request_unavailable" };
+  await app.publish();
+  await until(() => button() === null, "no continue");
+});
+
 test("/goal in the Composer sets a goal, does what its buttons do, or says why nothing was sent", async (ctx) => {
-  const [active, stopped] = hostFixture("task-goal");
+  const goalIn = (state) =>
+    hostFixture("task-goal").find((goal) => goal.state === state);
+  const active = goalIn("active");
+  const stopped = goalIn("limit");
   const app = await renderApp(ctx, {
     setup: (task) => {
       task.runs = [finishedRun()];
@@ -2227,6 +2314,16 @@ test("/goal in the Composer sets a goal, does what its buttons do, or says why n
   type("/goal  run");
   send();
   await says("unfinished");
+  for (const [state, text, note] of [
+    ["ask", "/goal   run", "waiting"],
+    ["done", "/goal    run", "none"],
+  ]) {
+    app.task.goal = goalIn(state);
+    await app.publish();
+    type(text);
+    send();
+    await says(note);
+  }
   assert.equal(app.named(command.controlGoal).length, 0);
 
   app.task.goal = stopped;

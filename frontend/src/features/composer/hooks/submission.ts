@@ -996,7 +996,9 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     const pendingIds = localSubmissionsRef.current
       .filter(pendingHere)
       .map((entry) => entry.operationId);
-    if (!taskHasWork(currentTask) && pendingIds.length === 0) return;
+    // While the end of a goal's turn is judged, the goal is all there is.
+    const goalOnly = !taskHasWork(currentTask) && pendingIds.length === 0;
+    if (goalOnly && currentTask?.goal?.state !== "active") return;
     if (taskId && cancelPendingTasks.current.has(taskId)) return;
     if (taskId) setCancelPendingForTask(taskId, true);
     const token = controller.begin(scope, currentTask, pendingIds);
@@ -1024,7 +1026,8 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
         return;
       }
       if (!current()) return;
-      if (token.taskId && !localOnly) controller.settle(token, "awaiting");
+      if (token.taskId && !localOnly && !goalOnly)
+        controller.settle(token, "awaiting");
       else controller.retire(token);
       await refreshSnapshot().catch(() => undefined);
     } finally {

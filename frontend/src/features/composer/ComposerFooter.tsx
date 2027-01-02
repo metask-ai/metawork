@@ -69,6 +69,7 @@ import {
   type GoalCommand,
   type GoalNote,
 } from "../../contracts/goal-command.ts";
+import type { GoalAction } from "./GoalLine.tsx";
 import { WorkspaceContextSelector } from "./WorkspaceContextSelector.tsx";
 import { useComposerKeyboard } from "./useComposerKeyboard.ts";
 import { desktopPlatform } from "../../platform/keyboard.ts";
@@ -208,6 +209,7 @@ export function ComposerFooter({
   onStop,
   onSlashCommand,
   goal,
+  goalContinues,
   onGoalControl,
   onRefreshSkillCatalog,
   onOpenConnectors,
@@ -316,8 +318,9 @@ export function ComposerFooter({
   onStop: () => void;
   onSlashCommand: (command: Exclude<SlashCommandName, "goal">) => void;
   goal: TaskGoalView | null;
-  /** Whether the goal goes on, or is gone. */
-  onGoalControl: (action: "resume" | "end") => Promise<boolean>;
+  /** Whether "continue" has the goal go on now. */
+  goalContinues: boolean;
+  onGoalControl: (action: GoalAction) => Promise<boolean>;
   onRefreshSkillCatalog: () => void;
   onOpenConnectors?: () => void;
   onConfirmAccess: () => void;
@@ -460,13 +463,15 @@ export function ComposerFooter({
   const runGoalCommand = async (kind: Exclude<GoalCommand["kind"], "set">) => {
     const note = async (): Promise<GoalNote | null> => {
       if (kind !== "end" && kind !== "resume") return kind;
-      if (!goal) return "none";
-      if (kind === "resume" && !goal.resumable)
-        return goal.stopped === null
+      if (!goal || (kind === "resume" && goal.state === "done")) return "none";
+      if (kind === "resume" && !goalContinues)
+        return goal.state === "active" || goal.state === "files"
           ? "active"
           : runInFlight || queueing
             ? "busy"
-            : "unfinished";
+            : goal.state === "ask" || goal.state === "declined"
+              ? "waiting"
+              : "unfinished";
       return (await onGoalControl(kind)) ? null : "failed";
     };
     const problem = await note();

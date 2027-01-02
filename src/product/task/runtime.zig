@@ -20,7 +20,7 @@ const credential_retirement = @import("credential_retirement.zig");
 const automatic_title = @import("automatic_title.zig");
 const shared_changes = @import("shared_changes.zig");
 pub const media_jobs = @import("media_jobs.zig");
-pub const goal_check = @import("goal_check.zig");
+const goal_check = @import("goal_check.zig");
 const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -1412,6 +1412,10 @@ pub const Runtime = struct {
     automatic_title_serial: u64 = 0,
     /// Names each change AgentCore is asked for on a shared copy.
     shared_change_serial: u64 = 0,
+    /// Names each question whether a goal is reached.
+    goal_check_serial: u64 = 0,
+    /// A message was marked as setting an open goal, or no longer.
+    goal_record_changed: bool = false,
     /// Where the next look for a last message to read begins, so that the Tasks
     /// take turns.
     shared_tail_next: usize = 0,
@@ -2439,9 +2443,37 @@ pub const Runtime = struct {
     }
 
     pub const GoalAction = task_goal.Action;
+    /// Whether a goal is reached, which Control has a model asked.
+    pub const GoalQuestion = task_goal.Question;
+    pub const GoalIdentity = task_goal.Identity;
+    pub const GoalCheck = goal_check;
 
-    pub fn advanceGoals(self: *Runtime, now_unix_ms: ?u64) bool {
-        return task_goal.advanceAll(self, now_unix_ms);
+    pub fn advanceGoals(self: *Runtime) bool {
+        return task_goal.advanceAll(self);
+    }
+
+    pub fn nextGoalQuestion(self: *Runtime) ?GoalQuestion {
+        return task_goal.nextQuestion(self);
+    }
+
+    pub fn goalQuestionCurrent(self: *const Runtime, identity: GoalIdentity) bool {
+        return task_goal.current(self, identity);
+    }
+
+    pub fn settleGoalQuestion(self: *Runtime, identity: GoalIdentity, outcome: GoalCheck.Outcome, now_unix_ms: ?u64) void {
+        task_goal.settle(self, identity, outcome, now_unix_ms);
+    }
+
+    /// The user signed out of Metask.
+    pub fn stopGoalQuestions(self: *Runtime) void {
+        task_goal.signedOut(self);
+    }
+
+    /// Whether the record says something new of a goal, which history is to
+    /// have.
+    pub fn takeGoalRecordChange(self: *Runtime) bool {
+        defer self.goal_record_changed = false;
+        return self.goal_record_changed;
     }
 
     pub fn goalCommand(self: *Runtime, task_id: u64, action: GoalAction, now_unix_ms: ?u64) bool {
@@ -3101,7 +3133,7 @@ pub const Runtime = struct {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const run_record = task_state.findRun(task.durable.runs, run_id) orelse
             return error.NoSuchRun;
-        if (origin == .user_cancel) _ = task_goal.stop(self, task, .paused);
+        if (origin == .user_cancel and !task_goal.interruptedRun(task, run_id)) _ = task_goal.stop(self, task, .paused);
         const continuation_cancelled = self.cancelInputContinuation(task_id, run_id, .continuation_cancelled);
         if (task_state.terminalPayload(run_record) != null) return continuation_cancelled;
         var access = task.runtime.acquireAccess() catch return error.TaskClosing;
@@ -4261,7 +4293,7 @@ pub const Runtime = struct {
                 // yet: its mark waits, so it is announced once the Task stops
                 // for the user, unless a later Run ends first and is
                 // announced instead. First sight adopts it like any fact.
-                if (value.kind == null) if (previous) |marks| break :mark marks.terminal_run_id;
+                if (value.follows) if (previous) |marks| break :mark marks.terminal_run_id;
                 break :mark value.run_id;
             };
             // Marks follow the facts whether or not a banner is allowed, so
@@ -4328,32 +4360,45 @@ pub const Runtime = struct {
     /// reason, so the caller never has to resolve the outcome a second time.
     /// A completed Run the Task goes straight on from has no reason yet: it
     /// waits, and is announced when the Task stops for the user if no later
-    /// Run has ended by then. The user hears once, when the Task stops.
+    /// Run has ended by then. The user hears once, when the Task stops. One
+    /// after which the user paused the goal has none either, and never will.
     fn announceableTerminal(
         task: *const task_state.Task,
-    ) ?struct { run_id: u64, kind: ?RunNotificationKind } {
+    ) ?struct { run_id: u64, kind: ?RunNotificationKind, follows: bool } {
         const run = task_policy.latestTerminalRun(task) orelse return null;
+        const outcome = task_state.productTerminalFacts(run).?.outcome;
+        const follows = outcome == .completed and workFollows(task, run.id);
+        const goal_state = task_policy.goalOfEnd(task, run);
         return .{
             .run_id = run.id,
-            .kind = switch (task_state.productTerminalFacts(run).?.outcome) {
-                .completed => if (workFollows(task, run.id)) null else .completed,
+            .follows = follows,
+            .kind = switch (outcome) {
+                .completed => if (follows) null else if (goal_state) |state| switch (state) {
+                    .done => .completed,
+                    .ask, .declined, .limit, .unconfirmed, .blocked => .needs_approval,
+                    .unfinished => .failed,
+                    .active, .files, .paused, .restarted => null,
+                } else .completed,
                 .failed, .dependency_contract_failure => .failed,
+                // A limit of the Run's own. The user of a goal is not there to see
+                // that it goes on no further.
+                .stopped => if (goal_state == .unfinished) .failed else return null,
                 // The user ended these themselves, or the process died
                 // mid-Run: neither is a result to announce.
-                .stopped, .cancelled, .interrupted => return null,
+                .cancelled, .interrupted => return null,
             },
         };
     }
 
     /// Whether the Task goes on after this Run without the user: a later Run
     /// already started, a message waits for its own Run, a continuation is
-    /// pending, or a goal has not stopped.
+    /// pending, or a goal goes on.
     fn workFollows(task: *const task_state.Task, run_id: u64) bool {
         switch (task.runtime.active_operation) {
             .run => |id| if (id != run_id) return true,
             .none, .compact, .restore => {},
         }
-        if (task.goal) |goal| if (goal.stopped == null) return true;
+        if (task.goal) |goal| if (goal.state.works()) return true;
         return hasWaitingInputs(task) or inputContinuationSlot(task) != null;
     }
 
@@ -4885,6 +4930,7 @@ pub const Runtime = struct {
             };
             record.* = restored;
             self.tasks[restored_count] = record;
+            try task_goal.restore(self, record);
             self.noteSearchChange();
             restored_count += 1;
         }
@@ -7566,6 +7612,7 @@ fn redactTaskProjection(
     }
     _ = effects.redact(task.durable.workspace_root, credential);
     _ = effects.redact(task.durable.execution_model, credential);
+    if (task.goal) |*goal| _ = effects.redact(goal.objective, credential);
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         redactInputProjection(&run.input, credential, effects);
@@ -9133,7 +9180,7 @@ pub fn deinitTask(
     effects: ReleaseEffects,
 ) void {
     dropSharingJob(self.allocator, task);
-    task_goal.end(self, task);
+    task_goal.forget(self, task);
     std.debug.assert(!task.runtime.worker_leases.hasLive());
     std.debug.assert(task.runtime.restore_job == null);
     if (task.runtime.parked_capabilities) |*inputs| {
@@ -17909,22 +17956,23 @@ const GoalFixture = struct {
     runtime: Runtime,
     task: task_state.Task,
     runs: [16]?task_state.RunRecord,
-    ui: [1]?task_state.UiRecord,
-    tools: [1]?task_state.ToolView,
+    ui: [2]?task_state.UiRecord,
     projection: InputTestProjection,
+
+    const State = task_state.Goal.State;
 
     fn init(self: *GoalFixture) !void {
         self.runtime = try Runtime.init(std.testing.allocator, 1);
         self.task = testModelIntentTask();
         self.runs = @splat(null);
-        self.ui = .{null};
-        self.tools = .{.{ .route_digest = @splat(1), .order = 1, .id = @constCast("tool"), .name = @constCast("Read"), .input = &.{}, .progress = &.{}, .content = &.{}, .state = .completed }};
+        self.ui = @splat(null);
         self.projection = .{ .allocator = std.testing.allocator };
         self.task.durable.runs = &self.runs;
         self.task.durable.ui_history = &self.ui;
+        self.task.durable.model_intent = .{ .source_id = @constCast("metask"), .model_id = @constCast("model"), .revision = 1 };
         self.runtime.tasks[0] = &self.task;
-        self.ended(1).input = .{ .text = .{ .value = @constCast("/goal Sum up every file") } };
-        self.task.goal = .{ .run_id = 1, .objective = try std.testing.allocator.dupe(u8, "Sum up every file"), .judged_run_id = 0 };
+        self.ended(1).input = .{ .text = .{ .value = @constCast("/goal Sum up every file"), .goal_open = true } };
+        self.task.goal = .{ .run_id = 1, .objective = try std.testing.allocator.dupe(u8, "Sum up every file"), .seen_run_id = 0 };
     }
 
     fn deinit(self: *GoalFixture) void {
@@ -17938,97 +17986,155 @@ const GoalFixture = struct {
     /// Puts the next Run in the record, ended well.
     fn ended(self: *GoalFixture, id: u64) *task_state.RunRecord {
         self.runs[id - 1] = office_request.completedRun(id);
+        self.runs[id - 1].?.core_handoff.store(.handed, .release);
         return &self.runs[id - 1].?;
     }
 
-    /// The round that waits begins as Run `id` and ends, with a tool used.
+    /// The round that waits begins as Run `id` and ends.
     fn round(self: *GoalFixture, id: u64) !*task_state.RunRecord {
         const items = self.task.input_submissions.items;
         try std.testing.expectEqual(@as(usize, 1), items.len);
         try std.testing.expect(items[0].input == .goal);
         const run = self.ended(id);
         run.input = .{ .goal = .{ .run_id = 1 } };
-        run.tools = &self.tools;
-        const effects = self.projection.effects();
-        self.runtime.finishWaitingInput(1, 0, id, null, effects.release);
+        self.runtime.finishWaitingInput(1, 0, id, null, self.projection.effects().release);
         return run;
     }
 
-    fn advance(self: *GoalFixture) bool {
-        return self.runtime.advanceGoals(1000);
+    /// What the user sends begins as Run `id` and ends.
+    fn said(self: *GoalFixture, id: u64, text: []const u8) !void {
+        _ = try self.runtime.receiveInput(1, "said", .{ .text = text }, self.projection.effects());
+        self.begins(id);
     }
 
-    fn stopped(self: *const GoalFixture) ?task_state.Goal.Stop {
-        return self.task.goal.?.stopped;
+    fn begins(self: *GoalFixture, id: u64) void {
+        self.runtime.finishWaitingInput(1, 0, self.ended(id).id, null, self.projection.effects().release);
     }
 
-    fn waiting(self: *const GoalFixture) bool {
-        return hasWaitingInputs(&self.task);
+    fn denied(self: *GoalFixture, slot: usize, run_id: u64, request_id: u64) void {
+        self.ui[slot] = .{ .request_id = request_id, .run_id = run_id, .kind = .permission, .state = .denied, .answered_by = .user };
+    }
+
+    fn advance(self: *GoalFixture) void {
+        _ = self.runtime.advanceGoals();
+    }
+
+    /// A pass, after which the goal wants to know whether it is reached.
+    fn asked(self: *GoalFixture) !Runtime.GoalIdentity {
+        self.advance();
+        var question = self.runtime.nextGoalQuestion() orelse return error.NothingAsked;
+        defer question.deinit();
+        try std.testing.expect(self.runtime.nextGoalQuestion() == null);
+        try std.testing.expect(self.runtime.goalQuestionCurrent(question.identity));
+        return question.identity;
+    }
+
+    fn answer(self: *GoalFixture, identity: Runtime.GoalIdentity, comptime text: []const u8) void {
+        self.runtime.settleGoalQuestion(identity, if (Runtime.GoalCheck.read(text)) |value| .{ .check = value } else .{ .failed = .unanswered }, 1000);
+    }
+
+    fn answered(self: *GoalFixture, comptime text: []const u8) !void {
+        self.answer(try self.asked(), text);
+    }
+
+    fn expect(self: *const GoalFixture, state: State, round_waits: bool) !void {
+        try std.testing.expectEqual(state, self.task.goal.?.state);
+        try std.testing.expectEqual(round_waits, hasWaitingInputs(&self.task));
+    }
+
+    fn press(self: *GoalFixture, action: Runtime.GoalAction) bool {
+        return self.runtime.goalCommand(1, action, 1000);
+    }
+
+    /// The goal as AgentCore is given it for the round that waits.
+    fn objective(self: *const GoalFixture) []const u8 {
+        return self.task.input_submissions.items[0].payload.?.input.goal;
     }
 };
 
-test "a goal stops for what a turn left behind, the user's own turn included, and goes on after any other" {
+const goal_unfinished = "Reason: 还差 2 份\nVerdict: CONTINUE";
+const goal_done = "Reason: 都有了\nVerdict: DONE";
+const goal_question = "Reason: 用哪个模板\nVerdict: ASK";
+
+test "what a turn came to is asked, and the answer decides whether a round follows" {
+    for ([_]struct { text: []const u8, state: GoalFixture.State, round: bool, open: bool }{
+        .{ .text = goal_unfinished, .state = .active, .round = true, .open = true },
+        .{ .text = goal_done, .state = .done, .round = false, .open = false },
+        .{ .text = goal_question, .state = .ask, .round = false, .open = true },
+        .{ .text = "Reason: 认不出来\nVerdict: BLOCKED", .state = .blocked, .round = false, .open = true },
+    }) |case| {
+        var fixture: GoalFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const identity = try fixture.asked();
+        // The user sees it at work until the answer is there.
+        try fixture.expect(.active, false);
+        fixture.runtime.settleGoalQuestion(identity, .{ .check = Runtime.GoalCheck.read(case.text).? }, 1000);
+        try fixture.expect(case.state, case.round);
+        // Only a goal that is open is there again after a restart.
+        try std.testing.expectEqual(case.open, fixture.runs[0].?.input.text.goal_open);
+        try std.testing.expectEqual(!case.open, fixture.runtime.takeGoalRecordChange());
+        // Nothing is asked again of the same turn.
+        fixture.advance();
+        try std.testing.expect(fixture.runtime.nextGoalQuestion() == null);
+    }
+}
+
+test "a question nobody answered is asked once more, and one that was refused is not" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.answered("no verdict");
+    try fixture.expect(.active, false);
+    try fixture.answered("no verdict");
+    try fixture.expect(.unconfirmed, false);
+
+    // The user's word has it go on, and what is asked then counts anew.
+    try fixture.said(2, "go on");
+    try fixture.answered("no verdict");
+    try fixture.expect(.active, false);
+    fixture.runtime.settleGoalQuestion(try fixture.asked(), .{ .failed = .refused }, 1000);
+    try fixture.expect(.unconfirmed, false);
+}
+
+test "a goal stops for what a turn left behind, and asks about any other, the user's own included" {
     const Case = struct {
         name: []const u8,
         change: *const fn (*GoalFixture, *task_state.RunRecord) void,
-        stop: ?task_state.Goal.Stop,
+        state: GoalFixture.State,
     };
     for ([_]Case{
-        .{ .name = "a message without a tool", .stop = null, .change = struct {
-            fn call(_: *GoalFixture, _: *task_state.RunRecord) void {}
+        .{ .name = "failed", .state = .unfinished, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.terminal_payload.outcome = .failed;
+                run.terminal_payload.cause = .provider_failure;
+                run.background_commands = .own;
+            }
         }.call },
-        .{
-            .name = "failed",
-            .stop = .unfinished,
-            .change = struct {
-                fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
-                    run.terminal_payload.outcome = .failed;
-                    run.terminal_payload.cause = .provider_failure;
-                    // What did not end well comes before what is still to come.
-                    run.background_commands = .own;
-                }
-            }.call,
-        },
-        .{ .name = "stopped by the user", .stop = .paused, .change = struct {
+        .{ .name = "stopped by the user", .state = .paused, .change = struct {
             fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
                 run.terminal_payload.outcome = .cancelled;
                 run.terminal_payload.cause = .user_cancel;
             }
         }.call },
-        .{ .name = "not saved", .stop = .unfinished, .change = struct {
+        .{ .name = "not saved", .state = .unfinished, .change = struct {
             fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
                 run.coverage = .pending;
             }
         }.call },
-        .{ .name = "saved in the shared copy only", .stop = null, .change = struct {
+        .{ .name = "saved in the shared copy only", .state = .active, .change = struct {
             fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
                 run.coverage = .excluded;
                 run.shared_copy = .saved;
             }
         }.call },
-        .{ .name = "a step the user declined", .stop = .unfinished, .change = struct {
-            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
-                fixture.ui[0] = .{ .request_id = 1, .run_id = run.id, .kind = .permission, .state = .denied, .answered_by = .user };
-            }
-        }.call },
-        .{ .name = "a step the reviewer declined", .stop = null, .change = struct {
-            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
-                fixture.ui[0] = .{ .request_id = 1, .run_id = run.id, .kind = .permission, .state = .denied, .answered_by = .reviewer };
-            }
-        }.call },
-        .{ .name = "a command in the background, which keeps the turn from being saved", .stop = .pending, .change = struct {
+        .{ .name = "a command in the background, which keeps the turn from being saved", .state = .active, .change = struct {
             fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
                 run.background_commands = .own;
                 run.coverage = .pending;
             }
         }.call },
-        .{ .name = "a command an earlier turn left", .stop = null, .change = struct {
-            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
-                run.background_commands = .earlier;
-                run.coverage = .pending;
-            }
-        }.call },
-        .{ .name = "a turn the Conversation left out", .stop = .unfinished, .change = struct {
+        .{ .name = "a turn the Conversation left out", .state = .unfinished, .change = struct {
             fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
                 run.background_commands = .earlier;
                 run.coverage = .excluded;
@@ -18040,161 +18146,359 @@ test "a goal stops for what a turn left behind, the user's own turn included, an
         try fixture.init();
         defer fixture.deinit();
         const run = if (of_round) round: {
-            try std.testing.expect(fixture.advance());
+            try fixture.answered(goal_unfinished);
             break :round try fixture.round(2);
         } else &fixture.runs[0].?;
         case.change(&fixture, run);
-        try std.testing.expect(fixture.advance());
-        try std.testing.expectEqual(case.stop, fixture.stopped());
-        try std.testing.expectEqual(case.stop == null, fixture.waiting());
-        // Nothing but the user makes it go on.
-        if (case.stop != null) {
-            try std.testing.expect(!fixture.advance());
-            try std.testing.expect(!fixture.waiting());
-        }
+        fixture.advance();
+        try fixture.expect(case.state, false);
+        var question = fixture.runtime.nextGoalQuestion();
+        defer if (question) |*value| value.deinit();
+        try std.testing.expectEqual(case.state == .active, question != null);
     };
+
+    // What a message that waited came to does not hide the turn before it.
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.runs[0].?.coverage = .pending;
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "meanwhile" }, fixture.projection.effects());
+    fixture.advance();
+    fixture.begins(2);
+    fixture.runs[0].?.coverage = .pending;
+    fixture.advance();
+    try fixture.expect(.unfinished, false);
 }
 
-test "a video that was not fetched holds a goal, and one that is lost does not" {
-    for ([_]bool{ false, true }) |lost| {
+test "what the user does while the goal is asked about voids the question, and a pause does not" {
+    for ([_]struct { name: []const u8, do: *const fn (*GoalFixture) anyerror!void, state: ?GoalFixture.State }{
+        .{ .name = "a message", .state = .active, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "wait" }, fixture.projection.effects());
+            }
+        }.call },
+        .{ .name = "Stop", .state = .paused, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                _ = fixture.runtime.stopInputs(1);
+            }
+        }.call },
+        .{ .name = "another model", .state = .active, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                fixture.task.durable.model_intent.?.revision += 1;
+            }
+        }.call },
+        .{ .name = "another model that waits for its turn", .state = .active, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                fixture.runtime.holdInputsForModel(1, true);
+            }
+        }.call },
+        .{ .name = "another model the history has not confirmed", .state = .active, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                fixture.task.model_intent_prepared = true;
+            }
+        }.call },
+        .{ .name = "signing out of Metask, after which nobody can be asked", .state = .unconfirmed, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                fixture.runtime.stopGoalQuestions();
+            }
+        }.call },
+        .{ .name = "clearing the goal", .state = null, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                try std.testing.expect(fixture.press(.end));
+            }
+        }.call },
+        .{ .name = "the conversation went on elsewhere", .state = .paused, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                _ = task_goal.stop(&fixture.runtime, &fixture.task, .paused);
+            }
+        }.call },
+        .{ .name = "a compaction", .state = .active, .do = struct {
+            fn call(fixture: *GoalFixture) !void {
+                fixture.task.runtime.active_operation = .{ .compact = 1 };
+            }
+        }.call },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
         var fixture: GoalFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
-        const run = &fixture.runs[0].?;
-        try run.media_jobs.append(std.testing.allocator, .{ .kind = .video, .id = undefined, .submitted_at_unix_ms = 1, .lost = lost });
-        defer run.media_jobs.deinit(std.testing.allocator);
-        try std.testing.expect(fixture.advance());
-        try std.testing.expectEqual(if (lost) null else task_state.Goal.Stop.pending, fixture.stopped());
+        defer fixture.task.runtime.active_operation = .none;
+        const identity = try fixture.asked();
+        try case.do(&fixture);
+        try std.testing.expect(!fixture.runtime.goalQuestionCurrent(identity));
+        // Done, had it come in time.
+        fixture.answer(identity, goal_done);
+        try std.testing.expectEqual(case.state, if (fixture.task.goal) |goal| goal.state else null);
+        // Nobody is asked before it is clear which model that is.
+        if (fixture.task.model_choice_waits or fixture.task.model_intent_prepared) {
+            fixture.advance();
+            try std.testing.expect(fixture.runtime.nextGoalQuestion() == null);
+            fixture.runtime.holdInputsForModel(1, false);
+            fixture.task.model_intent_prepared = false;
+            _ = try fixture.asked();
+        }
     }
+
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // A late answer does not stand for the question that was asked anew.
+    const late = try fixture.asked();
+    fixture.task.durable.model_intent.?.revision += 1;
+    fixture.answer(late, goal_done);
+    const again = try fixture.asked();
+    fixture.answer(late, goal_done);
+    try fixture.expect(.active, false);
+    // Paused, it still says whether it was reached or asks for something.
+    try std.testing.expect(fixture.press(.pause));
+    try std.testing.expect(fixture.runtime.goalQuestionCurrent(again));
+    fixture.answer(again, goal_question);
+    try fixture.expect(.ask, false);
 }
 
-test "a goal stops after a round without a tool and after ten rounds, and only the user has it go on" {
+test "a pause comes after this turn, can be taken back, and is there at once where nothing is under way" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.task.runtime.active_operation = .{ .run = 1 };
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    try std.testing.expect(fixture.press(.pause) and fixture.task.goal.?.pausing);
+    try std.testing.expect(task_goal.resumable(&fixture.task) and fixture.press(.@"resume") and !fixture.task.goal.?.pausing);
+    try std.testing.expect(fixture.press(.pause));
+    fixture.task.runtime.active_operation = .none;
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.paused, false);
+    // A message is answered as ever, and only "continue" has the goal go on.
+    try fixture.said(2, "and by the way");
+    fixture.advance();
+    try std.testing.expect(fixture.runtime.nextGoalQuestion() == null);
+    try fixture.expect(.paused, false);
+    try std.testing.expect(!fixture.press(.pause));
+    try std.testing.expect(fixture.press(.@"resume"));
+    try fixture.expect(.active, true);
+    // A round that has not begun does not.
+    try std.testing.expect(fixture.press(.pause));
+    try fixture.expect(.paused, false);
+    for ([_]GoalFixture.State{ .files, .ask, .declined }) |state| {
+        fixture.task.goal.?.state = state;
+        try std.testing.expect(fixture.press(.pause));
+        try fixture.expect(.paused, false);
+    }
+    for ([_]GoalFixture.State{ .unfinished, .limit, .unconfirmed, .blocked, .restarted, .done }) |state| {
+        fixture.task.goal.?.state = state;
+        try std.testing.expect(!fixture.press(.pause));
+    }
+    // Pressed after the answer the goal waited for, it is the later word.
+    fixture.task.goal.?.state = .ask;
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "the second one" }, fixture.projection.effects());
+    try std.testing.expect(fixture.press(.pause));
+    fixture.begins(3);
+    fixture.advance();
+    try fixture.expect(.paused, false);
+}
+
+test "the user's word has a goal go on that waits for it, and only continue one that was blocked or paused" {
+    for (std.enums.values(GoalFixture.State)) |state| {
+        var fixture: GoalFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.advance();
+        fixture.task.goal.?.state = state;
+        fixture.task.goal.?.rounds = 7;
+        try fixture.said(2, "the one of September");
+        // Reached, it is gone with the next message.
+        if (state == .done) {
+            try std.testing.expect(fixture.task.goal == null);
+            continue;
+        }
+        try std.testing.expectEqual(0, fixture.task.goal.?.rounds);
+        fixture.advance();
+        try std.testing.expectEqual(if (state.works() or state.hearsUser()) .active else state, fixture.task.goal.?.state);
+    }
+
+    // A turn taken up again is the user's word as well, paused or not.
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try std.testing.expect(task_goal.stop(&fixture.runtime, &fixture.task, .paused));
+    fixture.runs[0].?.terminal_payload.outcome = .cancelled;
+    fixture.runs[0].?.terminal_payload.cause = .user_cancel;
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    _ = try fixture.runtime.receiveInput(1, "R", .{ .text = "Continue" }, fixture.projection.effects());
+    fixture.task.input_submissions.items[0].recovery = .{ .source_run_id = 1, .with_note = false };
+    fixture.begins(2);
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.active, true);
+}
+
+test "after a step the user declined no round follows until they say something" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.denied(0, 1, 2);
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.declined, false);
+    try fixture.said(2, "then leave that one out");
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.active, true);
+    // Said before the step was declined, it is no answer to that.
+    const effects = fixture.projection.effects();
+    _ = try fixture.round(3);
+    fixture.task.runtime.active_operation = .{ .run = 3 };
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "how many are there" }, effects);
+    fixture.denied(1, 3, 1);
+    fixture.task.runtime.active_operation = .none;
+    fixture.begins(4);
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.declined, false);
+
+    // Said in the turn itself, where the message is the Run's by now.
+    _ = try fixture.runtime.receiveInput(1, "B", .{ .text = "go on without it" }, effects);
+    fixture.begins(5);
+    try fixture.answered(goal_unfinished);
+    _ = try fixture.round(6);
+    fixture.task.runtime.active_operation = .{ .run = 6 };
+    fixture.denied(0, 6, 1);
+    fixture.task.goal.?.rounds = task_state.Goal.max_rounds;
+    _ = try fixture.runtime.receiveInput(1, "C", .{ .text = "skip that step" }, effects);
+    fixture.runtime.releaseSubmissionPayload(&fixture.task.input_submissions.items[0]);
+    fixture.runtime.finishWaitingInput(1, 0, 6, 1, effects.release);
+    // What is shown of it stays reserved, for the Run now.
+    effects.release.releaseProjectionBytes(task_state.additional_input_projection_bytes);
+    fixture.task.runtime.active_operation = .none;
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.active, true);
+}
+
+test "ten rounds follow each other, the tenth is asked about, and then the user has it go on" {
     var fixture: GoalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     for (0..task_state.Goal.max_rounds) |done| {
-        try std.testing.expect(fixture.advance());
-        try std.testing.expect(!fixture.advance());
         // Counted once it begins, not while it waits.
+        try fixture.answered(goal_unfinished);
         try std.testing.expectEqual(done, fixture.task.goal.?.rounds);
         _ = try fixture.round(done + 2);
         try std.testing.expectEqual(done + 1, fixture.task.goal.?.rounds);
     }
     try std.testing.expect(!task_goal.resumable(&fixture.task));
-    try std.testing.expect(fixture.advance());
-    try std.testing.expectEqual(.limit, fixture.stopped().?);
-    // Neither a message nor what became of it changes that.
-    _ = fixture.ended(12);
-    try std.testing.expect(!fixture.advance());
-    try std.testing.expect(!fixture.waiting());
-
-    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
-    try std.testing.expectEqual(null, fixture.stopped());
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.limit, false);
+    try std.testing.expect(fixture.press(.@"resume"));
+    try fixture.expect(.active, true);
     try std.testing.expectEqual(0, fixture.task.goal.?.rounds);
-    try std.testing.expect(!fixture.runtime.goalCommand(1, .@"resume", 1000));
-    (try fixture.round(13)).tools = &.{};
-    try std.testing.expect(fixture.advance());
-    try std.testing.expectEqual(.no_action, fixture.stopped().?);
-    // Going on begins a round at once, though the last one used no tool.
-    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
-    try std.testing.expect(fixture.waiting());
-    try std.testing.expect(fixture.runtime.goalCommand(1, .end, 1000));
-    try std.testing.expect(fixture.task.goal == null and !fixture.waiting());
-    try std.testing.expect(!fixture.runtime.goalCommand(1, .end, 1000) and !fixture.runtime.goalCommand(1, .@"resume", 1000));
+    try std.testing.expect(!fixture.press(.@"resume"));
+    _ = try fixture.round(12);
+    try fixture.answered(goal_done);
+    try fixture.expect(.done, false);
+    try std.testing.expect(!task_goal.resumable(&fixture.task) and !fixture.press(.@"resume"));
+    try std.testing.expect(fixture.press(.end));
+    try std.testing.expect(fixture.task.goal == null and !fixture.press(.end));
 }
 
-test "a goal goes on only from a turn that ended well and is in the Conversation" {
+test "a goal waits for the files still being made, and is asked about once they are there or lost" {
     var fixture: GoalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try std.testing.expect(task_goal.stop(&fixture.runtime, &fixture.task, .paused));
     const run = &fixture.runs[0].?;
-    try std.testing.expect(task_goal.resumable(&fixture.task));
-    run.terminal_payload.outcome = .failed;
-    try std.testing.expect(!task_goal.resumable(&fixture.task));
-    run.terminal_payload.outcome = .completed;
-    run.coverage = .excluded;
-    try std.testing.expect(!task_goal.resumable(&fixture.task));
-    run.coverage = .covered;
-    // A round that could not begin left nothing behind, and is no obstacle.
-    const refused = fixture.ended(2);
-    refused.input = .{ .goal = .{ .run_id = 1 } };
-    refused.terminal_payload.outcome = .failed;
-    refused.coverage = .excluded;
-    refused.core_handoff.store(.handed, .release);
-    try std.testing.expect(!task_goal.resumable(&fixture.task));
-    refused.core_handoff.store(.not_handed, .release);
-    try std.testing.expect(task_goal.resumable(&fixture.task));
-    fixture.task.runtime.active_operation = .{ .compact = 1 };
-    try std.testing.expect(!task_goal.resumable(&fixture.task));
-    fixture.task.runtime.active_operation = .none;
-    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "first" }, fixture.projection.effects());
-    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    try run.media_jobs.append(std.testing.allocator, .{ .kind = .video, .id = undefined, .submitted_at_unix_ms = 1 });
+    defer run.media_jobs.deinit(std.testing.allocator);
+    fixture.advance();
+    try fixture.expect(.files, false);
+    try std.testing.expect(fixture.runtime.nextGoalQuestion() == null);
+    // Nothing is asked of a file the user does not wait for any more, and
+    // going on waits for it again.
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expect(fixture.press(.pause));
+    fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expect(fixture.press(.@"resume"));
+    fixture.advance();
+    try fixture.expect(.files, false);
+    fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    run.media_jobs.items[0].lost = true;
+    try fixture.answered(goal_question);
+    try fixture.expect(.ask, false);
+    // Of the same turn the user heard nothing yet.
+    for (0..2) |_| fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(1, spy.count);
 }
 
-test "a step the user declined stops the goal, whatever ran since" {
+test "a message put in place of the turn under way is no pause, and Stop is" {
     var fixture: GoalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.ui[0] = .{ .request_id = 1, .run_id = 1, .kind = .permission, .state = .denied, .answered_by = .user };
-    // A message that waited ran before anybody looked.
-    _ = fixture.ended(2);
-    try std.testing.expect(fixture.advance());
-    try std.testing.expectEqual(.unfinished, fixture.stopped().?);
+    const run = &fixture.runs[0].?;
+    task_goal.interrupted(&fixture.task, 1);
+    run.terminal_payload.outcome = .cancelled;
+    run.terminal_payload.cause = .user_cancel;
+    run.coverage = .excluded;
+    try fixture.said(2, "this first");
+    try fixture.answered(goal_unfinished);
+    try fixture.expect(.active, true);
+    try std.testing.expect(fixture.runtime.stopInputs(1));
+    try fixture.expect(.paused, false);
 }
 
-test "the user's message goes before a round, and Stop, a failure and an edit leave none behind" {
+test "an edit at or before the message that set the goal ends it, and a later one does not" {
+    for ([_]struct { run_id: u64, ends: bool }{ .{ .run_id = 1, .ends = true }, .{ .run_id = 2, .ends = false } }) |case| {
+        var fixture: GoalFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.said(2, "one more thing");
+        try fixture.answered(goal_question);
+        task_goal.edited(&fixture.runtime, &fixture.task, case.run_id);
+        try std.testing.expectEqual(case.ends, fixture.task.goal == null);
+        try std.testing.expectEqual(!case.ends, fixture.runs[0].?.input.text.goal_open);
+        // It still waits for the same, and says so; the next question does not
+        // rest on what was answered of a turn that goes.
+        if (fixture.task.goal) |*goal| {
+            try std.testing.expectEqualStrings("用哪个模板", goal.answer.?.reason());
+            goal.state = .active;
+            fixture.advance();
+            goal.check.phase = .wanted;
+            var question = fixture.runtime.nextGoalQuestion().?;
+            defer question.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, question.message, "Your previous check") == null);
+        }
+    }
+}
+
+test "the user's message goes before a round, and what cannot go out stops the goal" {
     var fixture: GoalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const effects = fixture.projection.effects();
     const items = &fixture.task.input_submissions;
-    try std.testing.expect(fixture.advance());
+    try fixture.answered(goal_unfinished);
     try std.testing.expectEqual(InputAction{ .start = 0 }, fixture.runtime.inputAction(1));
-    // Nobody sees it, and history keeps nothing of it.
-    try std.testing.expect(items.items[0].input == .goal and items.items[0].payload != null);
-
     try std.testing.expectError(error.MissingInstruction, fixture.runtime.receiveInput(1, "none", .{ .text = " " }, effects));
-    try std.testing.expect(fixture.waiting());
+    try std.testing.expect(hasWaitingInputs(&fixture.task));
     _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "Only the first ten" }, effects);
     try std.testing.expectEqual(@as(usize, 1), items.items.len);
     try std.testing.expectEqualStrings("A", items.items[0].submission.operationId());
-    try std.testing.expect(!fixture.advance());
-    try std.testing.expectEqual(null, fixture.stopped());
-    // Its Run ended, so the round comes again, and does not count twice.
-    fixture.runtime.finishWaitingInput(1, 0, fixture.ended(2).id, null, effects.release);
-    try std.testing.expect(fixture.advance());
-    try std.testing.expectEqual(0, fixture.task.goal.?.rounds);
+    fixture.begins(2);
+    try fixture.answered(goal_unfinished);
 
-    // One that cannot begin is not tried again, nor kept to send again.
+    // A round that cannot begin is not tried again, nor kept to send again.
     input_queue.failWaitingInput(&fixture.runtime, 1, 0, .{ .reason = .metask_authorization_required });
-    try std.testing.expectEqual(.unfinished, fixture.stopped().?);
+    try fixture.expect(.unfinished, false);
     try std.testing.expectEqual(@as(usize, 0), items.items.len);
-    try std.testing.expect(!fixture.advance());
-
-    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
-    try std.testing.expect(fixture.runtime.stopInputs(1));
-    try std.testing.expectEqual(.paused, fixture.stopped().?);
-    try std.testing.expectEqual(@as(usize, 0), items.items.len);
-    try std.testing.expect(!fixture.advance());
     // One that waits is stopped by its own name as well, which only its
     // Run's preparation tells, and nothing else can be done to it.
-    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
+    try std.testing.expect(fixture.press(.@"resume"));
     const name = items.items[0].submission;
     try std.testing.expectEqual(.not_waiting, fixture.runtime.withdrawInput(1, name.operationId(), effects.release));
     try std.testing.expectEqual(Runtime.StopInputOutcome.stopped, fixture.runtime.stopQueuedInput(1, name.operationId()));
-    try std.testing.expectEqual(.paused, fixture.stopped().?);
+    try fixture.expect(.paused, false);
     try std.testing.expectEqual(@as(usize, 0), items.items.len + fixture.runtime.retry_input_bytes + fixture.runtime.pending_input_bytes);
-    // Stop between two rounds, where nothing waits.
-    fixture.task.goal.?.stopped = null;
-    try std.testing.expect(fixture.runtime.stopInputs(1));
-    try std.testing.expectEqual(.paused, fixture.stopped().?);
 
     // A message of the user's that could not go out stops it as well.
-    fixture.task.goal.?.stopped = null;
+    fixture.task.goal.?.state = .active;
     _ = try fixture.runtime.receiveInput(1, "B", .{ .text = "not that one" }, effects);
     input_queue.failWaitingInput(&fixture.runtime, 1, 0, .{ .reason = .metask_authorization_required });
-    try std.testing.expectEqual(.unfinished, fixture.stopped().?);
+    try fixture.expect(.unfinished, false);
     try std.testing.expectEqual(.failed, items.items[0].state);
 }
 
@@ -18215,9 +18519,8 @@ test "only a message of the user's sets a goal, and the next one replaces it" {
     var fixture: GoalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const effects = fixture.projection.effects();
     try std.testing.expect(task_goal.stop(&fixture.runtime, &fixture.task, .paused));
-    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "/goal Another" }, effects);
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "/goal Another" }, fixture.projection.effects());
     // It has a Run of its own, and until that begins the goal is the old one.
     fixture.task.runtime.active_operation = .{ .run = 1 };
     fixture.runs[0].?.terminal_publication = .init(.open);
@@ -18225,14 +18528,219 @@ test "only a message of the user's sets a goal, and the next one replaces it" {
     fixture.runs[0].?.terminal_publication = .init(.published);
     fixture.task.runtime.active_operation = .none;
     try std.testing.expectEqualStrings("Sum up every file", fixture.task.goal.?.objective);
-    fixture.runtime.finishWaitingInput(1, 0, fixture.ended(2).id, null, effects.release);
-    const goal = fixture.task.goal.?;
-    try std.testing.expectEqualStrings("Another", goal.objective);
-    try std.testing.expectEqual(2, goal.run_id);
-    try std.testing.expectEqual(null, goal.stopped);
-    // The turn that set it is judged like any other.
-    try std.testing.expect(fixture.advance());
-    try std.testing.expect(fixture.waiting());
+    const second = fixture.ended(2);
+    second.input = .{ .text = .{ .value = @constCast("/goal Another") } };
+    fixture.runtime.finishWaitingInput(1, 0, 2, null, fixture.projection.effects().release);
+    try std.testing.expectEqualStrings("Another", fixture.task.goal.?.objective);
+    try std.testing.expect(second.input.text.goal_open and !fixture.runs[0].?.input.text.goal_open);
+    try std.testing.expect(fixture.runtime.takeGoalRecordChange());
+    // The turn that set it is asked about like any other.
+    try fixture.answered(goal_done);
+    try fixture.expect(.done, false);
+}
+
+test "after a restart an open goal is there again, paused, and a reached or masked one is not" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    _ = fixture.ended(2);
+    const text = &fixture.runs[0].?.input.text;
+    for ([_]struct { open: bool, redacted: bool, there: bool }{
+        .{ .open = true, .redacted = false, .there = true },
+        .{ .open = false, .redacted = false, .there = false },
+        .{ .open = true, .redacted = true, .there = false },
+    }) |case| {
+        task_goal.forget(&fixture.runtime, &fixture.task);
+        text.goal_open = case.open;
+        text.redacted = case.redacted;
+        try task_goal.restore(&fixture.runtime, &fixture.task);
+        try std.testing.expectEqual(case.there, fixture.task.goal != null);
+    }
+    // Two are marked where MetaWork ended between them: the later one counts.
+    text.* = .{ .value = text.value, .goal_open = true };
+    fixture.runs[1].?.input = .{ .text = .{ .value = @constCast("/goal Another"), .goal_open = true } };
+    try task_goal.restore(&fixture.runtime, &fixture.task);
+    try std.testing.expectEqualStrings("Another", fixture.task.goal.?.objective);
+    try std.testing.expect(!text.goal_open);
+    try fixture.expect(.restarted, false);
+    // Nothing goes on by itself, whatever the user says, until they press it.
+    try fixture.said(3, "hello");
+    fixture.advance();
+    try std.testing.expect(fixture.runtime.nextGoalQuestion() == null);
+    try std.testing.expect(fixture.press(.@"resume"));
+    try fixture.expect(.active, true);
+    try std.testing.expectEqualStrings("Another", fixture.objective());
+
+    // The command is taken off once, and words without one are no goal.
+    for ([_]struct { text: []const u8, goal: ?[]const u8 }{ .{ .text = "/goal /goal is what", .goal = "/goal is what" }, .{ .text = "hello", .goal = null } }) |case| {
+        task_goal.end(&fixture.runtime, &fixture.task);
+        text.* = .{ .value = @constCast(case.text), .goal_open = true };
+        try task_goal.restore(&fixture.runtime, &fixture.task);
+        if (case.goal) |goal| try std.testing.expectEqualStrings(goal, fixture.task.goal.?.objective) else try std.testing.expect(fixture.task.goal == null);
+    }
+
+    // What the user said after they declined a step still counts.
+    text.* = .{ .value = @constCast("/goal Sum up"), .goal_open = true };
+    for ([_]u64{ 1, 3 }) |denied_in| {
+        task_goal.forget(&fixture.runtime, &fixture.task);
+        fixture.denied(0, denied_in, 1);
+        try task_goal.restore(&fixture.runtime, &fixture.task);
+        fixture.task.goal.?.state = .active;
+        fixture.task.goal.?.seen_run_id = 2;
+        try fixture.answered(goal_unfinished);
+        try fixture.expect(if (denied_in == 1) .active else .declined, denied_in == 1);
+        task_goal.withdrawRound(&fixture.runtime, &fixture.task);
+    }
+}
+
+test "a limit of the turn's own stops the goal, and the user hears of it" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try fixture.answered(goal_unfinished);
+    const run = try fixture.round(2);
+    run.terminal_payload.outcome = .stopped;
+    run.terminal_payload.cause = .max_turns;
+    _ = input_queue.cancelWaitingInputs(&fixture.runtime, 1, .previous_run_ended, .all);
+    fixture.advance();
+    try fixture.expect(.unfinished, false);
+    for (0..2) |_| fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(1, spy.count);
+    try std.testing.expectEqual(RunNotificationKind.failed, spy.take()[0].kind);
+    try std.testing.expectEqual(task_policy.NavigationSignal.failed, task_policy.navigationSignal(&fixture.task).?);
+    // Without a goal it is not news.
+    try std.testing.expect(fixture.press(.end));
+    try std.testing.expectEqual(null, task_policy.navigationSignal(&fixture.task));
+}
+
+test "a key that is let go is masked in the goal, and so in what is asked and in the next round" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const Noop = struct {
+        fn release(_: *anyopaque, _: usize) void {}
+    };
+    var text = "/goal Sum up every file".*;
+    fixture.runs[0].?.input.text.value = &text;
+    redactTaskProjection(&fixture.task, "every", .{ .redact_fn = task_persistence.security.redactBytes, .release_projection_bytes_fn = Noop.release, .context = undefined });
+    try std.testing.expect(std.mem.indexOf(u8, fixture.task.goal.?.objective, "every") == null);
+    try fixture.answered(goal_unfinished);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.objective(), "every") == null);
+}
+
+test "the question tells what was said and recorded since the goal was set, and a round what was missing" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const replied = struct {
+        fn by(run: *task_state.RunRecord, text: []const u8, final: usize) !void {
+            try run.assistant.list.appendSlice(allocator, text);
+            run.assistant.committed_len = text.len;
+            run.assistant_output_start = final;
+        }
+    }.by;
+    defer for (&fixture.runs) |*entry| if (entry.*) |*run| {
+        run.assistant.list.deinit(allocator);
+        run.outputs.deinit(allocator);
+        run.media_jobs.deinit(allocator);
+    };
+    try replied(&fixture.runs[0].?, "Looking.Ten are done.", "Looking.".len);
+    try fixture.runs[0].?.outputs.append(allocator, .{ .id = @splat(1), .locator = @constCast("out/sum.xlsx"), .kind = null, .anchor = null, .digest = null });
+    try fixture.answered(goal_unfinished);
+    try std.testing.expectEqualStrings("Sum up every file\n\n(Automatic check, not the user: this still seems to be missing: 还差 2 份. It adds no new request and gives no permission. If it is already done, show where.)", fixture.objective());
+
+    const run = try fixture.round(2);
+    try replied(run, "The film is on its way.", 0);
+    run.background_commands = .own;
+    try run.outputs.append(allocator, .{ .id = @splat(2), .locator = @constCast("film.mp4"), .kind = null, .anchor = null, .digest = null, .after_reply = true });
+    try run.media_jobs.append(allocator, .{ .kind = .audio, .id = undefined, .submitted_at_unix_ms = 1, .lost = true });
+    var tools = [_]?task_state.ToolView{ null, null, null };
+    for (tools[0..2], 0..) |*tool, index|
+        tool.* = .{ .route_digest = @splat(1), .order = index, .id = @constCast("tool"), .name = @constCast("Read"), .input = &.{}, .progress = &.{}, .content = &.{}, .state = .completed, .is_error = index == 1 };
+    run.tools = &tools;
+    var added = [_]?task_state.AdditionalInput{.{ .id = 1, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("keep the order"), .redacted = false, .state = .adopted, .sequence = 1 }};
+    run.additional_inputs = &added;
+    fixture.denied(0, 2, 1);
+    fixture.ui[0].?.permission = .{ .decision = .deny, .source = .callback, .policy_generation = 1, .used_session_rule = false, .callback_outcome = null, .tool_namespace = .builtin, .tool_name_len = 4 };
+    @memcpy(fixture.ui[0].?.permission.?.tool_name[0..4], "Bash");
+    fixture.advance();
+    var question = fixture.runtime.nextGoalQuestion().?;
+    defer question.deinit();
+    const told = question.message[0..std.mem.indexOf(u8, question.message, "\n\nAbove are").?];
+    try std.testing.expectEqualStrings(
+        \\<goal>
+        \\Sum up every file
+        \\</goal>
+        \\<conversation>
+        \\Assistant: Ten are done.
+        \\User: keep the order
+        \\</conversation>
+        \\<last_reply>
+        \\The film is on its way.
+        \\</last_reply>
+        \\<facts>
+        \\Tool calls in the last turn: 2, failed: 1
+        \\Files delivered since the goal was set: sum.xlsx
+        \\A command the assistant started is still running in the background.
+        \\A file requested earlier was generated after the last reply: film.mp4
+        \\A file requested earlier could not be generated.
+        \\The user declined a step: Bash
+        \\Your previous check: CONTINUE, 还差 2 份
+        \\</facts>
+    , told);
+    // A round waits for that command, and what does not fit is left out.
+    fixture.answer(question.identity, goal_question);
+    fixture.task.goal.?.state = .limit;
+    try std.testing.expect(fixture.press(.@"resume"));
+    try std.testing.expectEqualStrings("Sum up every file\n\n(A command you started is still running in the background. Wait for it instead of starting it again.)", fixture.objective());
+    try std.testing.expect(fixture.press(.pause));
+    allocator.free(fixture.task.goal.?.objective);
+    fixture.task.goal.?.objective = try allocator.dupe(u8, "\u{76ee}" ** 3990);
+    try std.testing.expect(fixture.press(.@"resume"));
+    try std.testing.expectEqualStrings("\u{76ee}" ** 3990, fixture.objective());
+}
+
+test "the list and the notifications follow the goal: nothing while it goes on, then what it stopped for, once" {
+    for ([_]struct { state: GoalFixture.State, signal: ?task_policy.NavigationSignal, unread: bool, news: ?RunNotificationKind }{
+        .{ .state = .active, .signal = .running, .unread = false, .news = null },
+        .{ .state = .files, .signal = .running, .unread = false, .news = null },
+        .{ .state = .ask, .signal = .attention, .unread = false, .news = .needs_approval },
+        .{ .state = .declined, .signal = .attention, .unread = false, .news = .needs_approval },
+        .{ .state = .limit, .signal = .attention, .unread = false, .news = .needs_approval },
+        .{ .state = .unconfirmed, .signal = .attention, .unread = false, .news = .needs_approval },
+        .{ .state = .blocked, .signal = .attention, .unread = false, .news = .needs_approval },
+        .{ .state = .unfinished, .signal = .failed, .unread = false, .news = .failed },
+        .{ .state = .paused, .signal = null, .unread = false, .news = null },
+        .{ .state = .restarted, .signal = null, .unread = false, .news = null },
+        .{ .state = .done, .signal = null, .unread = true, .news = .completed },
+    }) |case| {
+        errdefer std.debug.print("{t}\n", .{case.state});
+        var fixture: GoalFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        var spy: RunNotificationSpy = .{};
+        const context: u8 = 0;
+        fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+        _ = fixture.ended(2);
+        fixture.task.goal.?.seen_run_id = 2;
+        fixture.task.goal.?.state = case.state;
+        for (0..2) |_| fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+        try std.testing.expectEqual(@intFromBool(case.news != null), spy.count);
+        if (case.news) |kind| try std.testing.expectEqual(kind, spy.take()[0].kind);
+        try std.testing.expectEqual(case.signal, task_policy.navigationSignal(&fixture.task));
+        try std.testing.expectEqual(case.unread, task_policy.unreadCompletionRunId(&fixture.task) != null);
+        // What the user begins while the goal stands still speaks for itself.
+        if (case.state.works() or case.state == .done) continue;
+        _ = fixture.ended(3);
+        spy.reset();
+        fixture.runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+        try std.testing.expectEqual(RunNotificationKind.completed, spy.take()[0].kind);
+        try std.testing.expectEqual(3, task_policy.unreadCompletionRunId(&fixture.task).?);
+    }
 }
 
 test "the automatic reviewer reads a goal with what the user said since, and never AgentCore's words" {

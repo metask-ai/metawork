@@ -1094,6 +1094,12 @@ function AppContent() {
         load: run.history.loadEarlierFiles,
         loading: run.history.loading,
       }}
+      snapshotReceivedAt={appState.snapshotReceivedAt}
+      onRecoverRun={(taskId, runId, text) =>
+        text === null
+          ? run.retryRun(taskId, runId)
+          : run.continueRun(taskId, runId, text)
+      }
       onRetrySessionClose={run.retrySessionClose}
       onRetryModelsCatalog={() => runModelSetupAction("refresh")}
       onOpenAttachment={(attachment, opener) => {

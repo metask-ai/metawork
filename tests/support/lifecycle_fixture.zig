@@ -694,6 +694,8 @@ pub const FakeCore = struct {
     goal_storage: [256]u8 = undefined,
     goal: []const u8 = "",
     goal_runs: usize = 0,
+    /// The goal Runs that had ended when it was taken back.
+    goal_cleared_after: ?usize = null,
     /// The next Run is refused with this status before it is admitted, as
     /// real Core refuses one it cannot take: no event, its id unused and the
     /// Conversation as it was.
@@ -3829,8 +3831,10 @@ fn unopenedGoalUpdate(_: ?*wire.SessionHandle, _: ?*const wire.GoalUpdateV1, _: 
     @panic("MetaWork must not update a Goal");
 }
 
-fn unopenedGoalClear(_: ?*wire.SessionHandle, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
-    @panic("MetaWork must not clear a Goal");
+fn goalClear(_: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    fake_core.goal_cleared_after = fake_core.goal_runs;
+    out_error.?.* = std.mem.zeroes(wire.OwnedBytesV1);
+    return wire.STATUS_OK;
 }
 
 const fake_goal_api = wire.GoalApiV1{
@@ -3839,7 +3843,7 @@ const fake_goal_api = wire.GoalApiV1{
     .get = unopenedSessionJson,
     .set = goalSet,
     .update = unopenedGoalUpdate,
-    .clear = unopenedGoalClear,
+    .clear = goalClear,
 };
 
 const fake_team_api = wire.TeamApiV1{

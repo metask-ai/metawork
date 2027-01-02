@@ -531,10 +531,10 @@ export class TaskRequests {
         "Invalid task stop result",
       );
   }
-  /** Whether the goal goes on, or is gone; false when that was not offered. */
+  /** Whether the goal does so; false when that was not offered. */
   async controlGoal(
     taskId: string,
-    action: "resume" | "end",
+    action: "pause" | "resume" | "end",
   ): Promise<boolean> {
     const item = object(
       await this.#invoke(commands.controlGoal, { taskId, action }),

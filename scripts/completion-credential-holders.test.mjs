@@ -37,8 +37,8 @@ function zigFiles(prefix) {
  * this list and the architecture together.
  */
 const expected_sites = [
-  // The routes of both auxiliary calls Control runs: permission reviews and
-  // automatic titles.
+  // The routes of the auxiliary calls Control runs: permission reviews,
+  // automatic titles and whether a goal is reached.
   "src/product/control/runtime.zig",
 ];
 
@@ -70,6 +70,7 @@ test("each holder is named on the execution side by the architecture", () => {
     "compaction",
     "自动标题",
     "自动审批",
+    "目标有没有做完",
     "图像",
     "视频",
   ]) {
@@ -95,6 +96,16 @@ test("the approval reviewer redacts before it builds the request", () => {
     "the permission scrub must run before the reviewer's request is built, " +
       "or unredacted user history crosses the process boundary",
   );
+});
+
+test("the question about a goal is redacted before anybody is asked", () => {
+  // It tells what the user and the assistant said, as Task keeps it in memory.
+  const goal = read("src/product/control/goal_job.zig");
+  const scrub = goal.indexOf("redactWithKnownCredentialsNoFail(");
+  const create = goal.indexOf("auxiliaryCompletion(");
+  assert.ok(scrub !== -1, "the question's scrub is gone");
+  assert.ok(create !== -1, "the question's Completion is gone");
+  assert.ok(scrub < create, "the scrub must run before the question is asked");
 });
 
 test("a Run's own credential reaches the model as a bounded copy", () => {

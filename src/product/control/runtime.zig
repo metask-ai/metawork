@@ -44,6 +44,7 @@ const shared_tail = @import("shared_tail.zig");
 const model_choices = @import("model_choices.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
+const goal_job = @import("goal_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
 const media_fetch = @import("media_fetch.zig");
 const workspace_checks = @import("workspace_checks.zig");
@@ -2243,6 +2244,7 @@ pub const Runtime = struct {
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
     permission_jobs: permission_job.Jobs = .{},
     automatic_title_jobs: title_job.Jobs = .{},
+    goal_jobs: goal_job.Jobs = .{},
     shared_change_jobs: shared_change_job.Jobs = .{},
     media_fetch: media_fetch.Lane = .{},
     workspace_checks: workspace_checks.Lane = .{},
@@ -2995,6 +2997,8 @@ pub const Runtime = struct {
                 .none, .restore => {},
             }
         }
+        self.task_runtime.stopGoalQuestions();
+        _ = self.change_notifier.notify();
     }
 
     pub fn runningTaskCount(self: *const Runtime) usize {
@@ -5918,12 +5922,15 @@ pub const Runtime = struct {
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
     }
 
-    /// The user goes on with a goal that stopped, or ends it. False when that
-    /// is not offered now, and then nothing changed.
+    /// The user has the goal pause after this turn, go on, or end. False when
+    /// that is not offered now, and then nothing changed.
     // guard: reentry-root
     pub fn controlTaskGoal(self: *Runtime, task_id: u64, action: task_runtime.Runtime.GoalAction) bool {
         _ = self.syncLifecycleFacts();
         if (self.shutting_down or !self.task_runtime.goalCommand(task_id, action, self.run_clock.nowUnixMs())) return false;
+        // What is no longer asked is stopped, and what is still to be is asked.
+        _ = self.change_notifier.notify();
+        if (self.task_runtime.takeGoalRecordChange()) self.history_writer.noteDurableChange();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5937,7 +5944,8 @@ pub const Runtime = struct {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);
         defer self.reconcileMcpInstallation(null);
-        _ = self.task_runtime.stopInputs(task_id);
+        // Whether its goal is reached is asked no longer.
+        if (self.task_runtime.stopInputs(task_id)) _ = self.change_notifier.notify();
         if (!self.turn_start_closed) self.turn_start_reads.cancelTask(task_id);
         self.rearmTurnStartTimerNoFail();
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
@@ -7061,14 +7069,14 @@ pub const Runtime = struct {
 
     /// The Completion an auxiliary call of a Task goes to: the model and the
     /// credential its caller froze on the Task's execution.
-    fn auxiliaryCompletion(self: *Runtime, config: models_contract.ConfigInput) !*lifecycle.Completion {
+    pub fn auxiliaryCompletion(self: *Runtime, config: models_contract.ConfigInput) !*lifecycle.Completion {
         return self.completion_factory.create(self.allocator, .{
             .target = .{ .provider_id = config.target.provider_id, .protocol = agent_protocol.toAgent(config.target.protocol), .base_url = config.target.base_url, .model = config.target.model },
             .credential = config.api_key,
         });
     }
 
-    fn auxiliaryWake(self: *Runtime) lifecycle.auxiliary.Wake {
+    pub fn auxiliaryWake(self: *Runtime) lifecycle.auxiliary.Wake {
         return .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake };
     }
 
@@ -8448,6 +8456,7 @@ pub const Runtime = struct {
         self.beginShutdown();
         self.shutdownPermissionReviews();
         self.shutdownAutomaticTitleJobs();
+        goal_job.shutdown(self);
         media_fetch.shutdown(self);
         workspace_checks.shutdown(self);
         self.shutdownAttachmentStagingExecutor();
@@ -8686,13 +8695,27 @@ pub const Runtime = struct {
     /// registered: Control's half of `prepareTaskBinding`. Renewal and the
     /// rebind decision are Task's.
     pub fn resolveTaskCandidate(self: *Runtime, task_id: u64) Error!models_contract.OwnedSourceCandidate {
-        const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
-        const intent = facts.intent orelse return error.ExecutionUnavailable;
-        const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
+        var candidate = try self.taskCandidate(task_id);
         errdefer candidate.deinit();
         try self.registerTaskCredential(candidate.input().projectedKey());
         return candidate;
+    }
+
+    /// The same for a question asked beside the Task, outside its protocol: a
+    /// credential nobody knew is learned whole.
+    pub fn resolveQuestionCandidate(self: *Runtime, task_id: u64) Error!models_contract.OwnedSourceCandidate {
+        var candidate = try self.taskCandidate(task_id);
+        errdefer candidate.deinit();
+        const key = candidate.input().projectedKey();
+        if (key.len != 0 and !self.retainsProjectionCredential(key)) try self.prepareTaskCredential(key);
+        return candidate;
+    }
+
+    fn taskCandidate(self: *Runtime, task_id: u64) Error!models_contract.OwnedSourceCandidate {
+        const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
+        const intent = facts.intent orelse return error.ExecutionUnavailable;
+        const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
+        return (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse error.ExecutionUnavailable;
     }
 
     /// Whether a Task's installed binding may go on: Models still serves
@@ -10968,14 +10991,17 @@ pub const Runtime = struct {
         task_driver.driveRetirements(self);
     }
 
-    /// A permission review or an automatic title of the Task is in its job
-    /// lane: what it borrows stays held.
+    /// A permission review, an automatic title or a question about the goal of
+    /// the Task is in its job lane: what it borrows stays held.
     pub fn taskAuxiliaryCallPending(self: *const Runtime, task_id: u64) bool {
         for (self.permission_jobs.jobs) |entry| if (entry) |job| {
             if (job.work.prepared.identity.task_id == task_id) return true;
         };
         for (self.automatic_title_jobs.jobs) |entry| if (entry) |job| {
             if (job.work.prepared.identity.task_id == task_id) return true;
+        };
+        for (self.goal_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.identity.task_id == task_id) return true;
         };
         return false;
     }
@@ -33207,27 +33233,41 @@ test "a goal is told as the independent Renderer fixture has it, and a round tha
     run.event_stream_finalized = true;
     run.coverage = .covered;
     task.runtime.active_operation = .none;
-    task.goal = .{ .run_id = run.id, .objective = try allocator.dupe(u8, "not shown: the record is"), .judged_run_id = run.id };
+    run.elapsed_ms = 720_000;
+    task.goal = .{ .run_id = run.id, .objective = try allocator.dupe(u8, "not shown: the record is"), .seen_run_id = run.id };
     const before = task.input_submissions.items.len;
     var output: [96 * 1024]u8 = undefined;
     var told: std.Io.Writer.Allocating = .init(allocator);
     defer told.deinit();
     try told.writer.writeByte('[');
-    for ([_]struct { u8, ?@TypeOf(task.goal.?.stopped.?) }{ .{ 3, null }, .{ 1, .no_action }, .{ 10, .limit }, .{ 2, .unfinished }, .{ 2, .pending }, .{ 2, .paused } }, 0..) |case, index| {
-        task.goal.?.rounds, task.goal.?.stopped = case;
-        control.bumpRevision();
-        // What waits begins by itself; the user is only told of the goal.
-        if (case[1] == null) try std.testing.expect(control.task_runtime.advanceGoals(1000)) else try std.testing.expectEqual(before, task.input_submissions.items.len);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try control.writeViewFixture(&output, .{ .task_id = 3 }), .{});
-        defer parsed.deinit();
-        const shown = parsed.value.object.get("taskPage").?.object.get("task").?.object;
-        try std.testing.expectEqual(before, shown.get("inputSubmissions").?.array.items.len);
-        if (index != 0) try told.writer.writeByte(',');
-        try std.json.Stringify.value(shown.get("goal").?, .{}, &told.writer);
-        if (case[1] == null) try std.testing.expect(control.task_runtime.stopInputs(3));
+    for (std.enums.values(@TypeOf(task.goal.?.state)), 0..) |state, index| {
+        task.goal.?.state = state;
+        task.goal.?.answer = task_runtime.Runtime.GoalCheck.read(if (state == .blocked) "Reason: 原图太模糊\nVerdict: BLOCKED" else "Reason: 用哪个模板\nVerdict: ASK");
+        // One more: it goes on, until this turn is over.
+        for ([_]bool{ false, true }) |pausing| {
+            if (pausing and state != .active) continue;
+            task.goal.?.pausing = pausing;
+            control.bumpRevision();
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try control.writeViewFixture(&output, .{ .task_id = 3 }), .{});
+            defer parsed.deinit();
+            const shown = parsed.value.object.get("taskPage").?.object.get("task").?.object;
+            if (index != 0 or pausing) try told.writer.writeByte(',');
+            try std.json.Stringify.value(shown.get("goal").?, .{}, &told.writer);
+        }
+        task.goal.?.pausing = false;
     }
     try told.writer.writeByte(']');
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.task_goal, "\r\n"), told.written());
+    // What waits begins by itself; the user is only told of the goal.
+    task.goal.?.state = .paused;
+    try std.testing.expect(control.task_runtime.goalCommand(3, .@"resume", 1000));
+    control.bumpRevision();
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try control.writeViewFixture(&output, .{ .task_id = 3 }), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(before, parsed.value.object.get("taskPage").?.object.get("task").?.object.get("inputSubmissions").?.array.items.len);
+        try std.testing.expectEqual(before + 1, task.input_submissions.items.len);
+    }
     try std.testing.expect(control.controlTaskGoal(3, .end));
     try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&output, .{ .task_id = 3 }), "\"goal\":") == null);
 }

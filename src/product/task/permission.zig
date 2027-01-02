@@ -969,7 +969,7 @@ fn goalMessage(request: *const task_policy.RequestTurns) ?*const task_state.RunR
 /// Whether what the user said for `turn` is part of the intent of a goal set
 /// by `first`. A message that was replaced, that the model never had, or that
 /// left the shared conversation is not.
-fn inGoalIntent(first: *const task_state.RunRecord, turn: *const task_state.RunRecord) bool {
+pub fn inGoalIntent(first: *const task_state.RunRecord, turn: *const task_state.RunRecord) bool {
     if (turn == first) return true;
     return turn.id > first.id and turn.superseded_by_run_id == null and task_policy.turnTakenIn(turn) and
         turn.shared_copy != .rewound and turn.shared_copy != .left_out;
