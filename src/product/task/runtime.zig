@@ -18687,7 +18687,7 @@ test "the question tells what was said and recorded since the goal was set, and 
         \\Files delivered since the goal was set: sum.xlsx
         \\A command the assistant started is still running in the background.
         \\A file requested earlier was generated after the last reply: film.mp4
-        \\A file requested earlier could not be generated.
+        \\An audio clip requested earlier could not be generated.
         \\The user declined a step: Bash
         \\Your previous check: CONTINUE, 还差 2 份
         \\</facts>

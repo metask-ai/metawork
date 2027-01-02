@@ -317,6 +317,7 @@ fn compose(allocator: std.mem.Allocator, task: *const Task, goal: *const Goal) e
     var conversation: std.ArrayList(goal_check.Said) = .empty;
     var delivered: std.ArrayList([]const u8) = .empty;
     var generated: std.ArrayList([]const u8) = .empty;
+    var not_generated: std.ArrayList(agent.MediaJobKind) = .empty;
     var declined: std.ArrayList([]const u8) = .empty;
     var facts: goal_check.Facts = .{ .command_running = last.background_commands != .none, .previous = if (goal.answered_run_id != 0) goal.answer else null };
     var id = goal.run_id - 1;
@@ -335,9 +336,7 @@ fn compose(allocator: std.mem.Allocator, task: *const Task, goal: *const Goal) e
         const since = run.id > goal.answered_run_id;
         for (run.outputs.items) |*output| if (!output.redacted)
             try (if (output.after_reply and since) &generated else &delivered).append(arena, std.fs.path.basename(output.locator));
-        if (since) for (run.media_jobs.items) |*job| {
-            facts.not_generated += @intFromBool(job.lost);
-        };
+        if (since) for (run.media_jobs.items) |*job| if (job.lost) try not_generated.append(arena, job.kind);
     }
     for (task.durable.ui_history) |*slot| if (slot.*) |*record| {
         if (!record.isDenial() or record.answered_by != .user) continue;
@@ -355,6 +354,7 @@ fn compose(allocator: std.mem.Allocator, task: *const Task, goal: *const Goal) e
     };
     facts.delivered = delivered.items;
     facts.generated = generated.items;
+    facts.not_generated = not_generated.items;
     facts.declined = declined.items;
     return goal_check.request(allocator, .{
         .objective = goal.objective,

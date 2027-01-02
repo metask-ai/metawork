@@ -73,10 +73,10 @@ pub const Facts = struct {
     /// Names of the files delivered since the goal was set.
     delivered: []const []const u8 = &.{},
     command_running: bool = false,
-    /// Names of the files that arrived after the last reply, and how many
-    /// never will.
+    /// Names of the files that arrived after the last reply, and what each was
+    /// to be that never will.
     generated: []const []const u8 = &.{},
-    not_generated: usize = 0,
+    not_generated: []const agent.MediaJobKind = &.{},
     /// What the user declined since the goal was set.
     declined: []const []const u8 = &.{},
     previous: ?Check = null,
@@ -314,7 +314,10 @@ fn writeFacts(out: *Writer, facts: Facts) Writer.Error!void {
         try writeExcerpt(out, name, name_head, name_tail, .line);
         try out.writeByte('\n');
     }
-    for (0..@min(facts.not_generated, names_shown)) |_| try out.writeAll("A file requested earlier could not be generated.\n");
+    for (facts.not_generated[0..@min(facts.not_generated.len, names_shown)]) |kind| try out.writeAll(switch (kind) {
+        .video => "A video requested earlier could not be generated.\n",
+        .audio => "An audio clip requested earlier could not be generated.\n",
+    });
     for (shown(facts.declined)) |step| {
         try out.writeAll("The user declined a step: ");
         try writeExcerpt(out, step, name_head, name_tail, .line);
@@ -428,7 +431,8 @@ test "a check shows the goal, what was said since, the last reply and the record
         \\Files delivered since the goal was set: 合同汇总.xlsx, 说明.md
         \\A command the assistant started is still running in the background.
         \\A file requested earlier was generated after the last reply: 短片.mp4
-        \\A file requested earlier could not be generated.
+        \\A video requested earlier could not be generated.
+        \\An audio clip requested earlier could not be generated.
         \\The user declined a step: Bash
         \\Your previous check: CONTINUE, 还差 40 份合同
         \\</facts>
@@ -443,7 +447,7 @@ test "a check shows the goal, what was said since, the last reply and the record
             .delivered = &.{ "合同汇总.xlsx", "说明.md" },
             .command_running = true,
             .generated = &.{"短片.mp4"},
-            .not_generated = 1,
+            .not_generated = &.{ .video, .audio },
             .declined = &.{"Bash"},
             .previous = read("Reason: 还差 40 份合同。\nVerdict: CONTINUE").?,
         },
