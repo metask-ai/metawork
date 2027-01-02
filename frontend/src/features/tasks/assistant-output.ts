@@ -86,6 +86,9 @@ export type HandledOperation = Pick<
   | "redacted"
 > & { toolName: string | null };
 
+/** An output of the turn it reads in, or of the earlier one it names. */
+export type TurnOutput = OutputView & { runId?: string };
+
 export type RunReadingEntry =
   | {
       kind: "group";
@@ -119,7 +122,7 @@ export type RunReadingEntry =
    * and after its media, from the first file on: what the turn does next
    * reads above it, and its end moves nothing.
    */
-  | { kind: "outputs"; identity: string; outputs: OutputView[] }
+  | { kind: "outputs"; identity: string; outputs: TurnOutput[] }
   /**
    * A turn's one component of images, or of videos: its outputs of that
    * kind and the generations it started, after the turn's last content
@@ -131,6 +134,8 @@ export type RunReadingEntry =
       media: MediaKind;
       outputs: OutputView[];
       left?: LeftMediaCounts;
+      /** The earlier turn they are of, where several read as one. */
+      run?: RunView;
     }
   | { kind: "local"; identity: string; operationId: string }
   /** What a turn that ended without completing changed, after its work. */
@@ -359,7 +364,7 @@ function completedReadingFlow(
     entries: [],
   };
   const before: (RunReadingEntry | ProcessFold)[] = [];
-  const deliveries: OutputView[] = [];
+  const deliveries: TurnOutput[] = [];
   const media: RunReadingEntry[] = [];
   const after: RunReadingEntry[] = [];
   const later: RunReadingEntry[] = [];
@@ -468,8 +473,10 @@ const kindRank = { image: 0, video: 1, audio: 2, file: 3 } as const;
  * files, each kind in the order of its places. One with no kind yet (older history) is
  * told apart only once the Host described it, after the others.
  */
-export function outputsByKind(outputs: readonly OutputView[]): OutputView[] {
-  const rank = (output: OutputView) =>
+export function outputsByKind<Output extends OutputView>(
+  outputs: readonly Output[],
+): Output[] {
+  const rank = (output: Output) =>
     output.kind == null ? 4 : kindRank[output.kind];
   return outputs
     .map((output, index) => ({ output, index }))
@@ -482,10 +489,10 @@ export function outputsByKind(outputs: readonly OutputView[]): OutputView[] {
  * that grows, or the outputs gathering below the answer, keep what they
  * already show.
  */
-function outputsEntry(runId: string, outputs: OutputView[]) {
+export function outputsEntry(runId: string, outputs: TurnOutput[]) {
   return {
     kind: "outputs" as const,
-    identity: `${runId}:outputs:${outputs[0]!.id}`,
+    identity: `${outputs[0]!.runId ?? runId}:outputs:${outputs[0]!.id}`,
     outputs,
   };
 }
@@ -493,7 +500,7 @@ function outputsEntry(runId: string, outputs: OutputView[]) {
 export type RunReadingPlan = ReturnType<typeof runPlan>;
 export type ReadingPlanCache = WeakMap<RunView, RunReadingPlan>;
 
-function sameMembers<T>(
+export function sameMembers<T>(
   left: readonly T[],
   right: readonly T[],
   equal: (a: T, b: T) => boolean = Object.is,

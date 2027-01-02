@@ -19,6 +19,11 @@ import type {
   FileTarget,
   WorkspaceView,
 } from "../../../contracts/contracts.ts";
+import {
+  goalWords,
+  sentTextDraft,
+  withGoalWords,
+} from "../../../contracts/goal-command.ts";
 import type { BridgeClient } from "../../../services/client.ts";
 import {
   useHostCommand,
@@ -973,7 +978,7 @@ export function useComposer(input: ComposerInput) {
     if (input.kind === "retry" || input.redacted) return null;
     const quotes = input.quotes ?? [];
     if (input.kind === "text")
-      return { kind: "text", text: input.text, quotes };
+      return { kind: "text", text: sentTextDraft(input.text), quotes };
     // The attachments were consumed by the Run: their files are chosen again,
     // and a selected Skill comes back as a Skill draft holding the text.
     if (input.kind === "multimodal")
@@ -987,7 +992,7 @@ export function useComposer(input: ComposerInput) {
           }
         : {
             kind: "text",
-            text: input.text ?? "",
+            text: sentTextDraft(input.text ?? ""),
             quotes,
             attachmentsReloadRequired: true,
           };
@@ -1076,7 +1081,7 @@ export function useComposer(input: ComposerInput) {
     }
     const next = {
       ...current,
-      text: prompt,
+      text: withGoalWords(current.text, prompt),
     };
     composerDraftRef.current = next;
     updateComposerDraft(next);
@@ -1120,10 +1125,12 @@ export function useComposer(input: ComposerInput) {
     const draft = await newTaskDrafts.loadDraft(unscopedNewTaskDraftId);
     // A Skill's draft has no message to begin, and one that begins so
     // already needs no more: it only opens.
-    if (draft.kind !== "skill" && !draft.text.startsWith(prompt))
+    const words =
+      draft.kind === "skill" ? null : (goalWords(draft.text) ?? draft.text);
+    if (draft.kind !== "skill" && words !== null && !words.startsWith(prompt))
       newTaskDrafts.setDraft(unscopedNewTaskDraftId, {
         ...draft,
-        text: prompt + draft.text,
+        text: withGoalWords(draft.text, prompt + words),
       });
     input.openNewTaskDraft();
   }

@@ -8,6 +8,7 @@ import {
   maxMessageQuotes,
   type MessageQuote,
 } from "../../contracts/message-quotes.ts";
+import { sentTextDraft } from "../../contracts/goal-command.ts";
 import type { ComposerDraft } from "./slash.ts";
 
 type Returned = {
@@ -113,7 +114,7 @@ export function draftWithReturned(
     if (back.length + others.length > maxMessageQuotes) continue;
     quotes = back;
     typed = others;
-    if (input.text) texts.push(input.text);
+    if (input.text) texts.push(sentTextDraft(input.text));
     if (withFiles && input.attachments.length > 0) filesLeft = true;
     operationIds.push(submission.operationId);
   }

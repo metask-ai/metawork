@@ -5067,7 +5067,7 @@ test("Composer Add menu selects an enabled Skill and preserves the message", asy
   assert.ok(await screen.findByRole("menuitem", { name: "Add files" }));
   assert.deepEqual(
     screen.getAllByRole("menuitem").map((item) => item.textContent),
-    ["Add files", "Add Skill"],
+    ["Add files", "Goal", "Add Skill"],
   );
   assert.equal(picks, 0);
   await user.click(screen.getByRole("menuitem", { name: "Add Skill" }));

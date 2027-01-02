@@ -140,6 +140,7 @@ function AudioGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
       resetKey={slots.map((slot) => slot.key).join("\n")}
     >
       <div ref={root}>
+        {playing && <span hidden data-media-in-use="" />}
         <ul className="reply-audio-list">
           {slots.map((slot) => {
             if (!("item" in slot))

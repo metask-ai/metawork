@@ -21,7 +21,7 @@ import {
 } from "./ReplyMarkdown.tsx";
 import { useSelectionQuoteMenu } from "./SelectionQuoteMenu.tsx";
 import {
-  MessageText,
+  SentText,
   SkillMessageBody,
   UserInputMessage,
 } from "./UserInputMessage.tsx";
@@ -53,6 +53,8 @@ import {
 import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import {
   goalNoteMessageId,
+  sentGoal,
+  sentTextDraft,
   parseGoalCommand,
 } from "../../contracts/goal-command.ts";
 import type { MessageQuote } from "../../contracts/message-quotes.ts";
@@ -133,6 +135,12 @@ import {
   type HandledOperation,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
+import {
+  goalStretches,
+  goalStretchStart,
+  type GoalStretch,
+  type GoalStretchCache,
+} from "./goal-stretch.ts";
 import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
   formatElapsedDuration,
@@ -218,7 +226,11 @@ function readingAnchor(viewport: HTMLDivElement): ReadingState["anchor"] {
     const rect = entry.getBoundingClientRect();
     if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue;
     return {
-      runId: entry.closest<HTMLElement>("[data-run-id]")?.dataset.runId ?? "",
+      // What an earlier turn handed over may read under a later one.
+      runId:
+        entry.dataset.readingRun ??
+        entry.closest<HTMLElement>("[data-run-id]")?.dataset.runId ??
+        "",
       entryId: entry.dataset.readingId!,
       offset: rect.top - bounds.top,
       neighbors: entries
@@ -603,7 +615,9 @@ type SentInputMedia = { taskId: string; message: MessageIdentity };
  * MetaWork sent, and nothing reads it back from there.
  */
 function editableRunText(input: RunInputView): string | null {
-  return input.kind === "text" && !input.redacted ? input.text : null;
+  return input.kind === "text" && !input.redacted
+    ? sentTextDraft(input.text)
+    : null;
 }
 
 /** Cancels a message that waits. One that begins within a second shows none. */
@@ -767,7 +781,7 @@ function TaskInput({
   const { t } = useI18n();
   const content =
     input.kind === "text" ? (
-      <MessageText>{input.text}</MessageText>
+      <SentText goal={sentGoal(input.text)}>{input.text}</SentText>
     ) : input.kind === "skill" ? (
       <SkillMessageBody skill={input} />
     ) : (
@@ -780,7 +794,9 @@ function TaskInput({
             }}
           />
         ) : (
-          input.text && <MessageText>{input.text}</MessageText>
+          input.text && (
+            <SentText goal={sentGoal(input.text)}>{input.text}</SentText>
+          )
         )}
         <div className="task-input-attachments" role="list">
           {input.attachments.map((attachment, index) => {
@@ -1182,6 +1198,28 @@ export function TaskContent({
     : null;
   const taskId = task?.id;
   const taskTitle = task?.title ?? "";
+  const elsewhere = placeAmongRuns(
+    task ? (writtenElsewhere ?? []) : [],
+    plan?.runs.map(({ run }) => run.id) ?? [],
+    Boolean(history?.available),
+  );
+  const stretchStart = goalStretchStart(runManifest, task?.runs[0]);
+  const [stretchCache] = useState<GoalStretchCache>(() => new WeakMap());
+  const stretches = goalStretches(plan?.runs ?? [], {
+    parted: (runId) => elsewhere.has(runId),
+    partial: stretchStart !== null,
+    inUse:
+      viewport.current
+        ?.querySelector("[data-media-in-use]")
+        ?.closest<HTMLElement>("[data-run-id]")?.dataset.runId ?? null,
+    cache: stretchCache,
+  });
+  const openStretches = new Set(
+    [...new Set(stretches.values())].filter(({ plans }) =>
+      plans.some(keepsOpen),
+    ),
+  );
+  const [, setStretchRevision] = useState(0);
   const retryDisabled =
     !synchronized ||
     Boolean(task?.sessionCloseRetryAvailable) ||
@@ -1204,6 +1242,58 @@ export function TaskContent({
   const localNodes = new Map(
     localSubmissions?.map((item) => [item.operationId, item.content]),
   );
+  /**
+   * Whether a turn of a stretch keeps it open. What the user did with the line
+   * counts for the turns it folded then. Of any other it is where they opened
+   * its work, or read its reply as it folds: what is on screen for them is not
+   * taken away.
+   */
+  function keepsOpen(
+    { run, presentation }: RunReadingPlan,
+    index: number,
+    plans: readonly RunReadingPlan[],
+  ) {
+    const disclosure = (part: string) =>
+      processDisclosure.get(`${taskId}:${run.id}:${part}`);
+    const chosen = disclosure("stretch");
+    if (chosen !== undefined) return chosen;
+    if (presentation.active) return false;
+    if (disclosure(`fold:${run.id}`) ?? disclosure("opened")) return true;
+    const saved = taskId ? reading.get(taskId) : undefined;
+    return (
+      index < plans.length - 1 &&
+      saved?.followingLatest === false &&
+      Boolean(saved.anchor?.entryId?.startsWith(`${run.id}:output:`))
+    );
+  }
+  function setStretchOpen({ plans, completed }: GoalStretch, open: boolean) {
+    for (const { run } of completed ? plans : plans.slice(0, -1))
+      processDisclosure.set(`${taskId}:${run.id}:stretch`, open);
+  }
+  // It stays open once it was, wherever the reader goes from there.
+  useLayoutEffect(() => {
+    for (const stretch of openStretches) setStretchOpen(stretch, true);
+  });
+  const onToggleStretch = useEventCallback((runId: string) => {
+    const stretch = stretches.get(runId);
+    if (!stretch) return;
+    setStretchOpen(stretch, !openStretches.has(stretch));
+    setStretchRevision((value) => value + 1);
+  });
+  /** The Run a stretch was last loaded down to, until the user goes further. */
+  const stretchLoad = useRef<{ taskId: string; runId: string } | null>(null);
+  const firstRunId = task?.runs[0]?.id;
+  // A stretch is read whole: a page cuts it anywhere. What the last page of it
+  // brought along is not: that could go on through all of the history.
+  useEffect(() => {
+    if (!taskId || !firstRunId || !stretchStart) return;
+    if (!synchronized || history?.loading) return;
+    const last = stretchLoad.current;
+    if (last?.taskId === taskId && BigInt(firstRunId) <= BigInt(last.runId))
+      return;
+    stretchLoad.current = { taskId, runId: stretchStart };
+    history?.onRequest?.(stretchStart);
+  }, [taskId, firstRunId, stretchStart, synchronized, history?.loading]);
   function renderOutside(entry: RunReadingEntry) {
     return entry.kind === "submission" ? (
       renderSubmission(entry.input)
@@ -2033,6 +2123,7 @@ export function TaskContent({
     )
       return;
     historyRequestPending.current = true;
+    stretchLoad.current = null;
     reading.set(task.id, {
       scrollTop: node.scrollTop,
       followingLatest: false,
@@ -2157,6 +2248,7 @@ export function TaskContent({
       anchor: readingAnchor(node),
     });
     setShowJumpLatest(scrollFloor(node) - node.scrollTop >= 1);
+    stretchLoad.current = null;
     setPendingJump({
       taskId: task.id,
       runId,
@@ -2235,11 +2327,6 @@ export function TaskContent({
     return () => observer.disconnect();
   }, [task?.id, reading]);
   useEffect(() => () => cancelReaderScroll(), []);
-  const elsewhere = placeAmongRuns(
-    task ? (writtenElsewhere ?? []) : [],
-    plan?.runs.map(({ run }) => run.id) ?? [],
-    Boolean(history?.available),
-  );
   const renderElsewhere = (afterRunId: string | null) =>
     elsewhere
       .get(afterRunId)
@@ -2378,11 +2465,28 @@ export function TaskContent({
           plan?.runs.map((runPlan) => {
             const { run } = runPlan;
             const isCurrent = run.id === currentRun?.id;
+            const stretch = stretches.get(run.id);
+            const lastOfStretch = stretch?.plans.at(-1) === runPlan;
             const exchange = (
               <RunExchange
                 key={`${task.id}:${run.id}`}
                 taskId={task.id}
                 plan={runPlan}
+                stretch={lastOfStretch ? stretch : undefined}
+                folds={stretch !== undefined && !lastOfStretch}
+                keptMedia={
+                  stretch?.kept?.runId === run.id
+                    ? stretch.kept.media
+                    : undefined
+                }
+                foldOpen={stretch && openStretches.has(stretch)}
+                foldCompleted={stretch?.completed}
+                foldElapsedMs={
+                  stretch?.plans[0] === runPlan
+                    ? (stretch.elapsedMs?.toString() ?? null)
+                    : undefined
+                }
+                onToggleFold={onToggleStretch}
                 isCurrent={isCurrent}
                 latestRunInfo={run.id === latestRunInfoId}
                 latestInput={run.id === latestInputId}
@@ -2427,7 +2531,12 @@ export function TaskContent({
                 workspaceIdentity={workspaceIdentity}
                 workspaceRoot={workspaceRoot}
                 onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-                outputContents={currentContents(task, run)}
+                outputContents={currentContents(
+                  task,
+                  ...(stretch && (lastOfStretch || stretch.kept)
+                    ? stretch.plans.map((member) => member.run)
+                    : [run]),
+                )}
                 onCompact={task.compactBlocker === null ? onCompact : undefined}
                 onRetryRun={onRetryRunProp ? onRetryRun : undefined}
                 onContinueRun={onContinueRunProp ? onContinueRun : undefined}
@@ -2548,6 +2657,17 @@ type RunExchangeProps = Pick<
   /** What the files the Run shows hold by now (`currentContents`). */
   outputContents: string;
   plan: RunReadingPlan;
+  /** The turns this one reads as the last of (`goal-stretch.ts`). */
+  stretch?: GoalStretch;
+  /** It reads as one of the turns before that: its work folds with theirs. */
+  folds: boolean;
+  /** Pictures and media in use, which do not move to the last turn yet. */
+  keptMedia?: RunReadingPlan["flow"];
+  foldOpen?: boolean;
+  foldCompleted?: boolean;
+  /** Only of the first of them, which has the line: what they took, or null. */
+  foldElapsedMs?: string | null;
+  onToggleFold: (runId: string) => void;
   isCurrent: boolean;
   latestRunInfo: boolean;
   latestInput: boolean;
@@ -2579,6 +2699,15 @@ type RunExchangeProps = Pick<
 };
 
 type DisplayEntry = RunReadingEntry | ProcessFold;
+
+/** One turn's work where the line over several is open. */
+function FoldedTurn({ children }: { children: ReactNode }) {
+  return (
+    <section className="run-process run-process-fold run-folded-turn">
+      <div className="run-process-body">{children}</div>
+    </section>
+  );
+}
 
 /** The Metask pages a failed Run's guidance may name, and their words. */
 type MetaskPage = "recharge" | "membership";
@@ -2628,6 +2757,13 @@ const RunExchange = memo(function RunExchange({
   renderRunSupplement,
   taskId,
   plan,
+  stretch,
+  folds,
+  keptMedia,
+  foldOpen,
+  foldCompleted,
+  foldElapsedMs,
+  onToggleFold,
   isCurrent,
   latestRunInfo,
   latestInput,
@@ -2654,7 +2790,8 @@ const RunExchange = memo(function RunExchange({
   followDeferredOutput,
   onRecordsShown,
 }: RunExchangeProps) {
-  const { run, presentation, flow: readingFlow, showRoot, lastWork } = plan;
+  const { run, presentation, showRoot, lastWork } = plan;
+  const readingFlow = stretch?.flow ?? plan.flow;
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
@@ -2873,8 +3010,9 @@ const RunExchange = memo(function RunExchange({
     .reverse()
     .find(isDelivery)?.identity;
   const outputsEntry = outputsEnabled &&
+    !folds &&
     run.terminal !== null &&
-    run.outputs.length > 0 &&
+    (stretch?.plans ?? [plan]).some((one) => one.run.outputs.length > 0) &&
     outputsCount > 0 &&
     onShowOutputs && (
       <button
@@ -2969,14 +3107,15 @@ const RunExchange = memo(function RunExchange({
     if (open && presentation.active) processDisclosure.set(touchedKey, true);
     setDisclosureRevision((value) => value + 1);
   }
-  const toolSource: RunToolSource = {
+  const toolSourceOf = (of: RunView): RunToolSource => ({
     loader: loadRunTools,
     cache: toolsCache,
     taskId,
-    runId: run.id,
+    runId: of.id,
     securityEpoch,
-    revision: run.process.revision,
-  };
+    revision: of.process.revision,
+  });
+  const toolSource = toolSourceOf(run);
   const lastGroup = lastWork?.kind === "group" ? lastWork : null;
   const live = liveTarget({
     presentation,
@@ -2996,27 +3135,33 @@ const RunExchange = memo(function RunExchange({
   const runOptions = Boolean(recoveryInMenu || reportError);
   // The status bar is the reply's last line: when the supplement shows
   // something, the bar leaves the reply's last message to read below it.
-  const footerAt =
-    (supplementSlot != null && supplementSlot !== false) ||
-    terminalNotice ||
-    runOptions ||
-    lostTurnNote
+  // Folded with others, it reads under the reply alone.
+  const footerAt = folds
+    ? readingFlow[responseIndex]?.identity
+    : (supplementSlot != null && supplementSlot !== false) ||
+        terminalNotice ||
+        runOptions ||
+        lostTurnNote
       ? undefined
       : responseInfoAt;
   // Hovering the message it left still shows the bar, as it did inside it.
-  const footerLeft = !footerAt && responseFooter ? responseInfoAt : undefined;
-  const terminalHeading = !presentation.active && (
+  const footerLeft =
+    !folds && !footerAt && responseFooter ? responseInfoAt : undefined;
+  const heading = (name: MessageId, elapsed: string | null) => (
     <span className="run-terminal-heading">
-      {t(`task.phase.${run.phase}` as MessageId)}
-      {finishedElapsed !== null && (
+      {t(name)}
+      {elapsed !== null && (
         <>
           {" "}
           <span aria-hidden="true">· </span>
-          {finishedElapsed}
+          {elapsed}
         </>
       )}
     </span>
   );
+  const terminalHeading =
+    !presentation.active &&
+    heading(`task.phase.${run.phase}` as MessageId, finishedElapsed);
   const compactionRow = compaction && (
     <p
       key="compaction"
@@ -3034,186 +3179,207 @@ const RunExchange = memo(function RunExchange({
   const supplement = [
     <Fragment key="slot">{supplementSlot}</Fragment>,
     presentation.active && compactionRow,
-    <Fragment key="run">
-      {live && !lastGroup && (
-        <RunStage target={live} connectorNames={connectorNames} cards={cards} />
-      )}
-      {live && isCurrent && <RunStageAnnouncement target={live} />}
-      <div className="run-terminal-feedback">
-        {presentation.showTerminalNotice && terminal && (
-          <Activity
-            className={
-              terminal.cause === "provider_failure"
-                ? "run-terminal-activity"
-                : undefined
-            }
-            state={outcomeState(terminal.outcome)}
-            label={summary}
-            detail={terminalDetail}
-            details={terminalDetails}
-            announce={announceTerminal}
-            action={
-              primarySettingsAction ||
-              recovery ||
-              restartExecution ||
-              compact ||
-              onEditEarlier ||
-              unsent ? (
-                <div className="run-terminal-actions">
-                  {onEditEarlier && (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      data-primary="true"
-                      disabled={responseDisabled || !synchronized || changeHeld}
-                      onClick={onEditEarlier}
-                    >
-                      {t("run.refused_input.edit_earlier")}
-                    </button>
-                  )}
-                  {compact && (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      disabled={responseDisabled || !synchronized}
-                      onClick={compact}
-                    >
-                      {t("run.compact_conversation")}
-                    </button>
-                  )}
-                  {unsent && onRetryInput && (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      disabled={resendDisabled || !synchronized}
-                      onClick={() => onRetryInput(taskId, unsent.operationId)}
-                    >
-                      {t("input.retry_original")}
-                    </button>
-                  )}
-                  {unsent && onDiscardInputRetry && (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      disabled={retryDisabled || !synchronized}
-                      onClick={() =>
-                        onDiscardInputRetry(taskId, unsent.operationId)
-                      }
-                    >
-                      {t("input.discard_retry")}
-                    </button>
-                  )}
-                  {metaskPageAction ? (
-                    <button
-                      className="ai-activity-retry ai-activity-external focus-ring"
-                      data-primary="true"
-                      disabled={
-                        responseDisabled || !synchronized || metaskPageBusy
-                      }
-                      title={t(metaskPageAction.hint)}
-                      onClick={metaskPageAction.open}
-                    >
-                      <Icon name="external-link" />
-                      {t(metaskPageAction.label)}
-                    </button>
-                  ) : connectorAction ? (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      data-primary="true"
-                      disabled={responseDisabled || !synchronized}
-                      onClick={onOpenConnectors}
-                    >
-                      {t("inbox.open_connectors")}
-                    </button>
-                  ) : settingsTarget && onOpenSettings ? (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      data-primary="true"
-                      disabled={responseDisabled || !synchronized}
-                      onClick={() => onOpenSettings(settingsTarget)}
-                    >
-                      {t(
-                        settingsTarget === "account"
-                          ? "run.model_error.open_account"
-                          : "run.model_error.open_models",
-                      )}
-                    </button>
-                  ) : recovery ? (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      data-primary="true"
-                      title={recovery.help}
-                      disabled={responseDisabled || changeHeld}
-                      onClick={recovery.start}
-                    >
-                      {recovery.label}
-                    </button>
-                  ) : null}
-                  {restartExecution && (
-                    <button
-                      className="ai-activity-retry focus-ring"
-                      title={t("run.restart_execution_help")}
-                      disabled={responseDisabled || !synchronized}
-                      onClick={() => onRestartExecution?.(taskId)}
-                    >
-                      {t("run.restart_execution")}
-                    </button>
-                  )}
-                  {metaskPageAction && metaskPageFailed && (
-                    <span className="run-terminal-action-result">
-                      {t(metaskPageAction.failed)}
-                    </span>
-                  )}
-                </div>
-              ) : undefined
-            }
+    !folds && (
+      <Fragment key="run">
+        {live && !lastGroup && (
+          <RunStage
+            target={live}
+            connectorNames={connectorNames}
+            cards={cards}
           />
         )}
-        {runOptions && (
-          <Menu.Root>
-            <Menu.Trigger
-              className="icon-button run-options"
-              aria-label={t("run.actions")}
-              title={t("run.actions")}
-            >
-              <Icon name="more" />
-            </Menu.Trigger>
-            <Menu.Portal>
-              <Menu.Positioner>
-                <Menu.Popup>
-                  {recoveryInMenu && (
-                    <Menu.Item
-                      disabled={changeHeld}
-                      onClick={recoveryInMenu.start}
-                    >
-                      {recoveryInMenu.label}
-                    </Menu.Item>
-                  )}
-                  {reportError && (
-                    <Menu.Item className="min-h-11" onClick={reportError}>
-                      {t("report.report_error")}
-                    </Menu.Item>
-                  )}
-                </Menu.Popup>
-              </Menu.Positioner>
-            </Menu.Portal>
-          </Menu.Root>
+        {live && isCurrent && <RunStageAnnouncement target={live} />}
+        <div className="run-terminal-feedback">
+          {presentation.showTerminalNotice && terminal && (
+            <Activity
+              className={
+                terminal.cause === "provider_failure"
+                  ? "run-terminal-activity"
+                  : undefined
+              }
+              state={outcomeState(terminal.outcome)}
+              label={summary}
+              detail={terminalDetail}
+              details={terminalDetails}
+              announce={announceTerminal}
+              action={
+                primarySettingsAction ||
+                recovery ||
+                restartExecution ||
+                compact ||
+                onEditEarlier ||
+                unsent ? (
+                  <div className="run-terminal-actions">
+                    {onEditEarlier && (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        data-primary="true"
+                        disabled={
+                          responseDisabled || !synchronized || changeHeld
+                        }
+                        onClick={onEditEarlier}
+                      >
+                        {t("run.refused_input.edit_earlier")}
+                      </button>
+                    )}
+                    {compact && (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        disabled={responseDisabled || !synchronized}
+                        onClick={compact}
+                      >
+                        {t("run.compact_conversation")}
+                      </button>
+                    )}
+                    {unsent && onRetryInput && (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        disabled={resendDisabled || !synchronized}
+                        onClick={() => onRetryInput(taskId, unsent.operationId)}
+                      >
+                        {t("input.retry_original")}
+                      </button>
+                    )}
+                    {unsent && onDiscardInputRetry && (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        disabled={retryDisabled || !synchronized}
+                        onClick={() =>
+                          onDiscardInputRetry(taskId, unsent.operationId)
+                        }
+                      >
+                        {t("input.discard_retry")}
+                      </button>
+                    )}
+                    {metaskPageAction ? (
+                      <button
+                        className="ai-activity-retry ai-activity-external focus-ring"
+                        data-primary="true"
+                        disabled={
+                          responseDisabled || !synchronized || metaskPageBusy
+                        }
+                        title={t(metaskPageAction.hint)}
+                        onClick={metaskPageAction.open}
+                      >
+                        <Icon name="external-link" />
+                        {t(metaskPageAction.label)}
+                      </button>
+                    ) : connectorAction ? (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        data-primary="true"
+                        disabled={responseDisabled || !synchronized}
+                        onClick={onOpenConnectors}
+                      >
+                        {t("inbox.open_connectors")}
+                      </button>
+                    ) : settingsTarget && onOpenSettings ? (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        data-primary="true"
+                        disabled={responseDisabled || !synchronized}
+                        onClick={() => onOpenSettings(settingsTarget)}
+                      >
+                        {t(
+                          settingsTarget === "account"
+                            ? "run.model_error.open_account"
+                            : "run.model_error.open_models",
+                        )}
+                      </button>
+                    ) : recovery ? (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        data-primary="true"
+                        title={recovery.help}
+                        disabled={responseDisabled || changeHeld}
+                        onClick={recovery.start}
+                      >
+                        {recovery.label}
+                      </button>
+                    ) : null}
+                    {restartExecution && (
+                      <button
+                        className="ai-activity-retry focus-ring"
+                        title={t("run.restart_execution_help")}
+                        disabled={responseDisabled || !synchronized}
+                        onClick={() => onRestartExecution?.(taskId)}
+                      >
+                        {t("run.restart_execution")}
+                      </button>
+                    )}
+                    {metaskPageAction && metaskPageFailed && (
+                      <span className="run-terminal-action-result">
+                        {t(metaskPageAction.failed)}
+                      </span>
+                    )}
+                  </div>
+                ) : undefined
+              }
+            />
+          )}
+          {runOptions && (
+            <Menu.Root>
+              <Menu.Trigger
+                className="icon-button run-options"
+                aria-label={t("run.actions")}
+                title={t("run.actions")}
+              >
+                <Icon name="more" />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Positioner>
+                  <Menu.Popup>
+                    {recoveryInMenu && (
+                      <Menu.Item
+                        disabled={changeHeld}
+                        onClick={recoveryInMenu.start}
+                      >
+                        {recoveryInMenu.label}
+                      </Menu.Item>
+                    )}
+                    {reportError && (
+                      <Menu.Item className="min-h-11" onClick={reportError}>
+                        {t("report.report_error")}
+                      </Menu.Item>
+                    )}
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.Root>
+          )}
+        </div>
+        {lostTurnNote && (
+          <p
+            className="projection-notice run-conversation-coverage-notice"
+            role="note"
+          >
+            {t(lostTurnNote)}
+          </p>
         )}
-      </div>
-      {lostTurnNote && (
-        <p
-          className="projection-notice run-conversation-coverage-notice"
-          role="note"
-        >
-          {t(lostTurnNote)}
-        </p>
-      )}
-      {isCurrent && stoppedWithTools && (
-        <p className="projection-notice" role="note">
-          {t("run.stopped_tools_may_have_run")}
-        </p>
-      )}
-      {!footerAt && responseFooter}
-    </Fragment>,
-    !presentation.active && compactionRow,
+        {isCurrent && stoppedWithTools && (
+          <p className="projection-notice" role="note">
+            {t("run.stopped_tools_may_have_run")}
+          </p>
+        )}
+        {!footerAt && responseFooter}
+      </Fragment>
+    ),
+    !folds && !presentation.active && compactionRow,
   ];
+  /** What the turn did, without a line of its own over it. */
+  const foldedWork = (fold: ProcessFold | undefined) => (
+    <>
+      {fold?.entries.map(renderEntry)}
+      {changeSummary}
+    </>
+  );
   function renderEntry(entry: DisplayEntry): ReactNode {
+    if (entry.kind === "fold" && foldCompleted)
+      return (
+        foldOpen && (
+          <FoldedTurn key={entry.identity}>{foldedWork(entry)}</FoldedTurn>
+        )
+      );
     if (entry.kind === "fold") {
       const open =
         processDisclosure.get(disclosureKey + ":" + entry.identity) ??
@@ -3342,6 +3508,7 @@ const RunExchange = memo(function RunExchange({
           role="assistant"
           key={entry.identity}
           data-reading-id={entry.identity}
+          data-reading-run={entry.outputs[0]?.runId}
           data-response-info={
             entry.identity === footerLeft ? "below" : undefined
           }
@@ -3375,6 +3542,7 @@ const RunExchange = memo(function RunExchange({
           role="assistant"
           key={entry.identity}
           data-reading-id={entry.identity}
+          data-reading-run={entry.run?.id}
           data-response-info={
             entry.identity === footerLeft ? "below" : undefined
           }
@@ -3387,12 +3555,12 @@ const RunExchange = memo(function RunExchange({
               key={securityEpoch}
               kind={entry.media}
               taskId={taskId}
-              runId={run.id}
+              runId={(entry.run ?? run).id}
               outputs={withCurrentContents(entry.outputs, outputContents)}
               left={entry.left}
-              segments={run.process.segments}
-              toolSource={toolSource}
-              active={presentation.active}
+              segments={(entry.run ?? run).process.segments}
+              toolSource={entry.run ? toolSourceOf(entry.run) : toolSource}
+              active={presentation.active && !entry.run}
               enabled={Boolean(synchronized && !responseDisabled)}
               describe={describeFile}
               load={loadFilePreview}
@@ -3464,6 +3632,49 @@ const RunExchange = memo(function RunExchange({
       </Fragment>
     ) : null;
   }
+  const first = foldElapsedMs !== undefined;
+  const foldLine = first && (
+    <section className="run-process run-process-fold" data-expanded={foldOpen}>
+      <button
+        type="button"
+        className="run-process-header focus-ring"
+        aria-expanded={foldOpen}
+        onClick={() => onToggleFold(run.id)}
+      >
+        <Icon name="chevron" />
+        {heading(
+          foldCompleted ? "task.phase.completed" : "goal.earlier",
+          foldElapsedMs &&
+            formatElapsedDuration(locale, BigInt(foldElapsedMs) / 1000n),
+        )}
+      </button>
+    </section>
+  );
+  const foldedTurn = folds && foldOpen && (
+    <FoldedTurn>
+      {readingFlow.map((entry) =>
+        entry.kind === "fold" ? (
+          <Fragment key={entry.identity}>{foldedWork(entry)}</Fragment>
+        ) : entry.kind === "supplement" || isDelivery(entry) ? null : (
+          renderEntry(entry)
+        ),
+      )}
+      {!processFold && changeSummary}
+      {compactionRow}
+    </FoldedTurn>
+  );
+  // Folded with others, what does not fold keeps its place among the entries,
+  // so a card and media in use go on: no step that was denied is hidden, as in
+  // a turn of its own.
+  const entries: DisplayEntry[] = folds
+    ? [
+        ...readingFlow.filter(
+          (entry) => entry.kind === "permission-denied" && !foldOpen,
+        ),
+        ...(keptMedia ?? []),
+        ...readingFlow.filter((entry) => entry.kind === "supplement"),
+      ]
+    : readingFlow;
   const detailsBefore =
     readingFlow.find(
       (entry) =>
@@ -3474,9 +3685,18 @@ const RunExchange = memo(function RunExchange({
         ),
     )?.identity ?? readingFlow[0]?.identity;
   return (
-    <section className="ai-exchange" data-run-id={run.id}>
-      {showRoot && renderRunInput(readingInputRun(run))}
+    <section
+      className="ai-exchange"
+      data-run-id={run.id}
+      data-reads-on={stretch || (folds && !first) ? true : undefined}
+    >
+      {showRoot &&
+        !stretch &&
+        (!folds || first) &&
+        renderRunInput(readingInputRun(run))}
       <div className="run-reading-flow" data-active={presentation.active}>
+        {foldLine}
+        {foldedTurn}
         {presentation.active &&
           run.elapsedMs != null &&
           snapshotReceivedAt != null && (
@@ -3487,9 +3707,10 @@ const RunExchange = memo(function RunExchange({
             />
           )}
         {!completed && terminalHeading}
-        {readingFlow.map((entry) => (
+        {entries.map((entry) => (
           <Fragment key={entry.identity}>
             {completed &&
+              !folds &&
               !processFold &&
               entry.identity === detailsBefore &&
               (visibleChanges
@@ -3498,7 +3719,7 @@ const RunExchange = memo(function RunExchange({
                     identity: changeFoldId,
                     entries: [],
                   })
-                : terminalHeading)}
+                : !stretch && terminalHeading)}
             {renderEntry(entry)}
           </Fragment>
         ))}

@@ -2144,12 +2144,23 @@ test("a goal shows where it stands and offers what goes with that: pause while i
   const line = () => document.querySelector(".composer-goal");
   const button = (action) =>
     [...(line()?.querySelectorAll("button") ?? [])].find(
-      (one) => one.getAttribute("aria-label") === t(`goal.${action}`),
+      (one) =>
+        // No turn is under way, so none is spoken of.
+        one.getAttribute("aria-label") ===
+        t(action === "resume" ? "goal.resume" : `goal.${action}_now`),
     ) ?? null;
   await until(() => line() !== null, "the goal");
   assert.ok(line().textContent.includes(goals[0].objective));
-  // The round has no message of its own: one line says what it is.
-  assert.equal(document.querySelectorAll(".conversation-goal-round").length, 1);
+  // The round reads on from the turn before it, and says nothing of itself.
+  assert.equal(document.querySelectorAll(".conversation-goal-round").length, 0);
+  assert.equal(document.querySelectorAll(".run-process-header").length, 1);
+  // The message has the goal as its tag, and only the goal as its words.
+  const message = document.querySelector('.ai-message[data-role="user"]');
+  assert.equal(
+    message.querySelector(".skill-message-tag").textContent,
+    t("goal.label"),
+  );
+  assert.equal(message.querySelector(".task-input-copy").textContent, "Sum up");
   const shown = {
     active: [
       t("goal.state.active") + " · " + t("goal.minutes", { minutes: 12 }),
@@ -2211,6 +2222,110 @@ test("a goal shows where it stands and offers what goes with that: pause while i
   delete app.task.goal;
   await app.publish();
   assertNotShown(line(), "the goal");
+});
+
+test("a goal is begun from the add menu, and its tag goes without the words", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      task.runs = [finishedRun()];
+    },
+  });
+  const user = userEvent.setup({ document });
+  const tag = () => document.querySelector(".composer-goal-tag");
+  const type = (value) =>
+    fireEvent.change(composerInput(), { target: { value } });
+  type("Sum up");
+  const choose = async () => {
+    await user.click(screen.getByRole("button", { name: t("composer.add") }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: t("goal.label") }),
+    );
+    await until(() => tag() !== null, "the tag");
+  };
+  await choose();
+  assert.equal(composerInput().value, "Sum up");
+  // An input method writes beside the tag as it does without one.
+  fireEvent.compositionStart(composerInput());
+  type("Sum up 合同");
+  fireEvent.compositionEnd(composerInput());
+  assert.equal(composerInput().value, "Sum up 合同");
+  composerInput().setSelectionRange(0, 0);
+  fireEvent.keyDown(composerInput(), { key: "Backspace" });
+  await until(() => tag() === null, "no tag");
+  assert.equal(composerInput().value, "Sum up 合同");
+  await choose();
+  fireEvent.click(screen.getByRole("button", { name: t("goal.remove_tag") }));
+  await until(() => tag() === null, "no tag");
+  await choose();
+  assert.equal(
+    document.getElementById(composerInput().getAttribute("aria-describedby"))
+      .textContent,
+    t("goal.label"),
+  );
+  // Words that begin as a command does are the goal's own.
+  type("Set up a meeting");
+  fireEvent.keyDown(composerInput(), { key: "Enter" });
+  await app.sent(command.sendInput);
+  assert.equal(
+    app.named(command.sendInput)[0][1].input.text,
+    "/goal Set up a meeting",
+  );
+});
+
+test("editing the goal pauses it and puts its words back, where nothing is being written", async (ctx) => {
+  const goals = hostFixture("task-goal");
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      task.runs = [finishedRun()];
+      task.goal = goals.find((goal) => goal.state === "active");
+    },
+  });
+  const edit = () => screen.queryByRole("button", { name: t("goal.edit") });
+  await until(() => edit() !== null, "edit");
+  const type = (value) =>
+    fireEvent.change(composerInput(), { target: { value } });
+  type("Something else");
+  await until(() => edit().disabled, "edit to wait");
+  type("");
+  await until(() => !edit().disabled, "edit");
+  // Not paused, nothing is put back: it would go on meanwhile.
+  fireEvent.click(edit());
+  await app.sent(command.controlGoal);
+  assert.equal(app.named(command.controlGoal)[0][1].action, "pause");
+  assert.ok(edit().disabled, "one thing at a time");
+  await app.answer(command.controlGoal, { taskId: "3", accepted: false });
+  await until(() => !edit().disabled, "edit again");
+  assert.equal(composerInput().value, "");
+  // What was written before the answer came is not written over.
+  fireEvent.click(edit());
+  await app.sent(command.controlGoal, 2);
+  type("Meanwhile");
+  await app.answer(command.controlGoal, { taskId: "3", accepted: true });
+  await app.publish();
+  assert.equal(composerInput().value, "Meanwhile");
+  type("");
+  await until(() => !edit().disabled, "edit");
+  fireEvent.click(edit());
+  await app.sent(command.controlGoal, 3);
+  await app.answer(command.controlGoal, { taskId: "3", accepted: true });
+  await until(
+    () => composerInput().value === app.task.goal.objective,
+    "the goal's words",
+  );
+  assert.ok(document.querySelector(".composer-goal-tag") !== null);
+  assert.ok(document.activeElement === composerInput(), "the input has focus");
+  // One that stands still is not paused again.
+  type("");
+  fireEvent.click(screen.getByRole("button", { name: t("goal.remove_tag") }));
+  app.task.goal = goals.find((goal) => goal.state === "limit");
+  await app.publish();
+  await until(() => !edit().disabled, "edit");
+  fireEvent.click(edit());
+  await until(
+    () => composerInput().value === app.task.goal.objective,
+    "the goal's words",
+  );
+  assert.equal(app.named(command.controlGoal).length, 3);
 });
 
 test("Stop is there while the end of a goal's turn is judged, and is answered at once", async (ctx) => {
@@ -2290,9 +2405,11 @@ test("/goal in the Composer sets a goal, does what its buttons do, or says why n
   // The menu puts the command in the draft; the goal is still to be written.
   type("/go");
   fireEvent.click(await screen.findByRole("option", { name: /Set a goal/ }));
-  assert.equal(composerInput().value, "/goal ");
+  const tag = () => document.querySelector(".composer-goal-tag");
+  assert.ok(tag() !== null, "the goal's tag");
+  assert.equal(composerInput().value, "");
+  assert.equal(composerInput().placeholder, t("goal.placeholder"));
   send();
-  await says("empty");
   for (const [text, note] of [
     ["/goal stop", "none"],
     ["/goal resume", "none"],
@@ -2302,7 +2419,8 @@ test("/goal in the Composer sets a goal, does what its buttons do, or says why n
     type(text);
     send();
     await says(note);
-    assert.equal(composerInput().value, text);
+    // Written whole beside the tag, the command is there once.
+    assert.equal(composerInput().value, text.slice("/goal ".length));
   }
   app.task.goal = active;
   await app.publish();

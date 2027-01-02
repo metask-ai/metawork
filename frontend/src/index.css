@@ -2812,6 +2812,11 @@ summary::-webkit-details-marker {
   margin-top: 32px;
 }
 
+/* Turns toward a goal read as one: no space where the next one begins. */
+.ai-exchange + .ai-exchange[data-reads-on] {
+  margin-top: 0;
+}
+
 .ai-conversation-viewport:focus-visible:not([data-pointer-focus="true"]) {
   outline: 2px solid var(--ui-content-muted);
   outline-offset: -2px;
@@ -3209,8 +3214,16 @@ summary::-webkit-details-marker {
 .run-process-fold[data-expanded="false"] > button > svg {
   transform: rotate(-90deg);
 }
-.run-process-fold [data-output-disposition="commentary"] {
+.run-process-fold [data-output-disposition="commentary"],
+.run-folded-turn [data-output-disposition].agent-response {
   color: var(--ui-content-muted);
+}
+.run-folded-turn {
+  margin-top: 0;
+}
+/* Right under the line that opened it, as one turn's work is. */
+.run-process-fold + .run-folded-turn {
+  margin-top: -12px;
 }
 .run-deliverables {
   display: grid;
@@ -9139,6 +9152,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-content-muted);
 }
 
+.composer-goal-actions button:disabled {
+  opacity: 0.38;
+}
+
 .composer-goal-actions svg {
   width: 15px;
   height: 15px;
@@ -9807,6 +9824,18 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 0;
   border-radius: 8px;
   font-weight: 400;
+}
+
+.composer-goal-tag {
+  padding-left: 10px;
+}
+
+.composer-goal-tag > svg {
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  flex: none;
+  color: var(--ui-content-muted);
 }
 
 .composer-skill-details {

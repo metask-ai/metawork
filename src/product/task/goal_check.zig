@@ -125,10 +125,10 @@ pub const Prepared = struct {
     }
 };
 
-/// The worker's part. Now and then a model takes what is only planned for done, and done is what the user
-/// relies on. So it is asked again, and the second answer stands, whatever it
-/// is. Any other answer is taken at once, and whether to ask again after none
-/// is the caller's.
+/// The worker's part. Now and then a model takes what is only planned for
+/// done, and done is what the user relies on. So it is asked again, and the
+/// second answer stands, whatever it is. Any other answer is taken at once,
+/// and whether to ask again after none is the caller's.
 pub fn check(prepared: *const Prepared, route: agent.auxiliary.Route, io: std.Io, cancellation: *agent.CompletionCancellation) Outcome {
     const outcome = ask(prepared, route, io, cancellation);
     if (outcome != .check or outcome.check.verdict != .DONE) return outcome;

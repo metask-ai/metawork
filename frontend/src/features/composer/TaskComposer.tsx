@@ -5,6 +5,7 @@ import type {
   TaskView,
   modelInputBlockers,
 } from "../../contracts/contracts.ts";
+import { goalTagText } from "../../contracts/goal-command.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { FeedbackNotice } from "../../components/ui/FeedbackNotice.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
@@ -18,7 +19,7 @@ import { useStore } from "../../stores/react/use-store.ts";
 import { ComposerFooter } from "./ComposerFooter.tsx";
 import { ContextUsage } from "./ContextUsage.tsx";
 import type { ConversationFile } from "./conversation-files.ts";
-import type { ComposerAttachment } from "./slash.ts";
+import { composerDraftUnsent, type ComposerAttachment } from "./slash.ts";
 import type { Composer } from "./hooks/composer.ts";
 import type { ComposerDrafts } from "./hooks/drafts.ts";
 import { useModelMenu } from "./hooks/model-menu.ts";
@@ -294,6 +295,29 @@ export function TaskComposer({
         continuation.action === "retry" ? null : t("run.continue_message"),
       );
     return true;
+  };
+  /** The goal's words are written anew; sent, they replace it. */
+  const editGoal = async () => {
+    if (!shownGoal) return;
+    // Meanwhile it goes no further, or nothing is changed.
+    if (
+      !shownGoal.pausing &&
+      ["active", "files", "ask", "declined"].includes(shownGoal.state) &&
+      !(await controlGoal("pause"))
+    )
+      return;
+    // Another Task is shown by now, or something was written.
+    if (
+      drafts.composerDraftScopeRef.current !== composerDraftScope ||
+      composerDraftUnsent(drafts.composerDraftRef.current)
+    )
+      return;
+    updateComposerDraft({
+      kind: "text",
+      text: goalTagText + shownGoal.objective,
+      quotes: [],
+    });
+    composer.current?.focus({ preventScroll: true });
   };
   const nextInsertableQueued = firstInsertableQueuedMessage(queued);
   const queueShortcutEnabled =
@@ -606,7 +630,13 @@ export function TaskComposer({
                 }
                 canContinue={continuation !== null}
                 disabled={bridgeUnavailable || composerLocked}
+                editable={
+                  !composerDraftUnsent(currentComposerDraft) &&
+                  !attachmentBusy &&
+                  !submission.currentSubmissionPending
+                }
                 onControl={onGoalControl}
+                onEdit={editGoal}
               />
             )}
             <MessageQueue

@@ -18,6 +18,7 @@ export function ComposerAddMenu({
   onReferenceFiles,
   onRefreshSkills,
   onChooseSkill,
+  onChooseGoal,
   onOpenConnectors,
 }: {
   triggerRef: RefObject<HTMLButtonElement | null>;
@@ -32,6 +33,8 @@ export function ComposerAddMenu({
   onChooseSkill: (
     candidate: Extract<SlashCandidate, { kind: "skill" }>,
   ) => void;
+  /** Absent beside a Skill, which a goal does not go with. */
+  onChooseGoal?: () => void;
 }) {
   const { t } = useI18n();
   const skills =
@@ -81,6 +84,10 @@ export function ComposerAddMenu({
                 {t("composer.reference_files")}
               </Menu.Item>
             )}
+            <Menu.Item disabled={!onChooseGoal} onClick={onChooseGoal}>
+              <Icon name="goal" />
+              {t("goal.label")}
+            </Menu.Item>
             <Menu.SubmenuRoot
               onOpenChange={(open) => {
                 if (open) onRefreshSkills();

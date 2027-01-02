@@ -65,7 +65,11 @@ import {
   type SlashCommandState,
 } from "./slash.ts";
 import {
+  goalTagText,
+  goalWords,
   parseGoalCommand,
+  sentTextDraft,
+  withGoalWords,
   type GoalCommand,
   type GoalNote,
 } from "../../contracts/goal-command.ts";
@@ -354,10 +358,11 @@ export function ComposerFooter({
     if (
       trigger?.typed &&
       trigger.scope === draftScope &&
-      text[trigger.offset] === "@"
+      inputText[trigger.offset] === "@"
     ) {
-      updateText(
-        text.slice(0, trigger.offset) + text.slice(trigger.offset + 1),
+      updateInput(
+        inputText.slice(0, trigger.offset) +
+          inputText.slice(trigger.offset + 1),
       );
       window.requestAnimationFrame(() =>
         textareaRef.current?.setSelectionRange(trigger.offset, trigger.offset),
@@ -401,7 +406,8 @@ export function ComposerFooter({
     [],
   );
   const composerShellRef = useRef<HTMLDivElement>(null);
-  const placeCaretAfterSkill = useRef(false);
+  /** Where the caret goes once a tag took the words before it. */
+  const placeCaret = useRef<number | null>(null);
   const attachmentButtonRef = useRef<HTMLButtonElement>(null);
   const onDropFilesRef = useRef(onDropFiles);
   onDropFilesRef.current = onDropFiles;
@@ -413,6 +419,9 @@ export function ComposerFooter({
   } | null>(null);
   const text = composerDraftText(draft);
   const selectedSkill = draftSkillSelection(draft);
+  // The draft keeps the command; the input shows it as a tag.
+  const goalText = selectedSkill ? null : goalWords(text);
+  const inputText = goalText ?? text;
   const selectedSkillDescription = selectedSkill
     ? skillCatalog.skills.find(
         (skill) => skill.skillId === selectedSkill.skillId,
@@ -446,7 +455,10 @@ export function ComposerFooter({
   } | null>(null);
   const sendEnabled =
     goalCommand && goalCommand.kind !== "set"
-      ? !composeDisabled && !attachmentActionsDisabled
+      ? !composeDisabled &&
+        !attachmentActionsDisabled &&
+        // The tag and the words under it say what is missing.
+        !(goalText !== null && goalCommand.kind === "empty")
       : canSubmit &&
         !attachmentBusy &&
         slashInput === null &&
@@ -487,9 +499,18 @@ export function ComposerFooter({
     )
       onDraftChange({ ...now.draft, text: "" });
   };
-  const removeSkill = () => {
-    onDraftChange(draftWithoutSkill(draft));
+  const removeTag = () => {
+    if (selectedSkill) onDraftChange(draftWithoutSkill(draft));
+    else {
+      placeCaret.current = 0;
+      updateText(inputText);
+    }
     textareaRef.current?.focus({ preventScroll: true });
+  };
+  const chooseGoal = () => {
+    placeCaret.current = textareaRef.current?.selectionStart ?? 0;
+    if (goalText === null) updateText(goalTagText + inputText);
+    setGoalChosen((value) => value + 1);
   };
   const candidates = useMemo(
     () =>
@@ -529,7 +550,10 @@ export function ComposerFooter({
         ? onInsertQueued
         : undefined,
     onNavigateHistory: navigateInputHistory,
-    onRemoveSkill: selectedSkill && !composeDisabled ? removeSkill : undefined,
+    onRemoveTag:
+      (selectedSkill || goalText !== null) && !composeDisabled
+        ? removeTag
+        : undefined,
   });
   const composing = keyboard.composing;
   const menuOpen = Boolean(slashInput && !menuDismissed && !composing);
@@ -606,10 +630,12 @@ export function ComposerFooter({
     (candidate: SlashCandidate) => {
       if (!candidate.enabled) return;
       if (candidate.kind === "skill") {
-        placeCaretAfterSkill.current = true;
+        placeCaret.current = 0;
         onDraftChange(draftWithSkillCandidate(draft, candidate));
       } else if (candidate.name === "goal") {
-        if (draft.kind !== "skill") onDraftChange({ ...draft, text: "/goal " });
+        placeCaret.current = 0;
+        if (draft.kind !== "skill")
+          onDraftChange({ ...draft, text: goalTagText });
       } else {
         onDraftChange(emptyComposerDraft());
         onSlashCommand(candidate.name);
@@ -620,14 +646,16 @@ export function ComposerFooter({
     [draft, onDraftChange, onSlashCommand],
   );
 
-  const skillSelected = selectedSkill !== null;
+  const tag = selectedSkill ? "skill" : goalText !== null ? "goal" : null;
+  const [goalChosen, setGoalChosen] = useState(0);
   useLayoutEffect(() => {
-    if (!skillSelected || !placeCaretAfterSkill.current) return;
-    placeCaretAfterSkill.current = false;
+    const caret = placeCaret.current;
+    placeCaret.current = null;
+    if (caret === null) return;
     const input = textareaRef.current;
     input?.focus({ preventScroll: true });
-    input?.setSelectionRange(0, 0);
-  }, [skillSelected, textareaRef]);
+    input?.setSelectionRange(caret, caret);
+  }, [tag, goalChosen, textareaRef]);
 
   useEffect(() => {
     const pending = pendingAttachmentFocusRef.current;
@@ -655,7 +683,7 @@ export function ComposerFooter({
     return () => window.cancelAnimationFrame(frame);
   }, [draft, draftScope, attachmentBusy]);
 
-  useAutosizeTextarea(textareaRef, text);
+  useAutosizeTextarea(textareaRef, inputText);
 
   function moveActive(direction: 1 | -1) {
     const enabled = candidates.filter((candidate) => candidate.enabled);
@@ -721,7 +749,7 @@ export function ComposerFooter({
           request.index = entries.length - 1;
           const next: ComposerDraft = {
             kind: "text",
-            text: entries[request.index]!,
+            text: sentTextDraft(entries[request.index]!),
             quotes: [],
           };
           request.draft = next;
@@ -743,7 +771,11 @@ export function ComposerFooter({
     const finished = index === browse.entries.length;
     const next: ComposerDraft = finished
       ? browse.initialDraft
-      : { kind: "text", text: browse.entries[index]!, quotes: [] };
+      : {
+          kind: "text",
+          text: sentTextDraft(browse.entries[index]!),
+          quotes: [],
+        };
     browse.index = index;
     browse.draft = next;
     if (!inputHistory.commitDraft(next) || finished)
@@ -770,6 +802,19 @@ export function ComposerFooter({
         ? { attachmentsReloadRequired: true as const }
         : {}),
     });
+  }
+
+  /** What is in the input now, which has the command as its tag. */
+  function updateInput(value: string) {
+    const words = selectedSkill ? null : goalWords(value);
+    // The command just written, or pasted before other words, goes.
+    if (words !== null && goalText === null && textareaRef.current)
+      placeCaret.current = Math.max(
+        0,
+        textareaRef.current.selectionStart - (value.length - words.length),
+      );
+    // Beside the tag it says nothing more.
+    updateText(words !== null ? value : withGoalWords(text, value));
   }
 
   const readyAttachments = draft.kind === "multimodal" ? draft.attachments : [];
@@ -1076,7 +1121,24 @@ export function ComposerFooter({
                   className="composer-skill-remove"
                   aria-label={t("slash.remove_skill")}
                   disabled={composeDisabled}
-                  onClick={removeSkill}
+                  onClick={removeTag}
+                >
+                  <Icon name="close" />
+                </Button>
+              </span>
+            )}
+            {goalText !== null && (
+              <span className="skill-message-tag composer-skill-tag composer-goal-tag">
+                <Icon name="goal" />
+                <span id="composer-goal-tag">{t("goal.label")}</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="composer-skill-remove"
+                  aria-label={t("goal.remove_tag")}
+                  disabled={composeDisabled}
+                  onClick={removeTag}
                 >
                   <Icon name="close" />
                 </Button>
@@ -1084,12 +1146,15 @@ export function ComposerFooter({
             )}
             <Textarea
               ref={textareaRef}
-              value={text}
+              value={inputText}
               disabled={composeDisabled}
               role="combobox"
               aria-autocomplete="list"
               aria-expanded={menuOpen}
               aria-controls={menuOpen ? "composer-slash-menu" : undefined}
+              aria-describedby={
+                goalText === null ? undefined : "composer-goal-tag"
+              }
               aria-activedescendant={
                 menuOpen && activeCandidate
                   ? slashOptionId(activeCandidate.key)
@@ -1116,14 +1181,18 @@ export function ComposerFooter({
                       )
                     : archived
                       ? t("run.placeholder_archived")
-                      : t("run.placeholder"))
+                      : t(
+                          goalText !== null
+                            ? "goal.placeholder"
+                            : "run.placeholder",
+                        ))
               }
               onCompositionEnd={(event) => {
-                updateText(event.currentTarget.value);
+                updateInput(event.currentTarget.value);
               }}
               onChange={(event) => {
                 setMenuDismissed(false);
-                updateText(event.target.value);
+                updateInput(event.target.value);
                 // Open the picker only once the `@` is in the text, so the
                 // character is never lost to the popup taking focus first.
                 const trigger = referenceTrigger.current;
@@ -1264,12 +1333,13 @@ export function ComposerFooter({
                     triggerRef={attachmentButtonRef}
                     disabled={composeDisabled || attachmentActionsDisabled}
                     attachmentsEnabled={attachmentsEnabled}
-                    skillText={selectedSkill ? null : text}
+                    skillText={selectedSkill ? null : inputText}
                     skillCatalog={skillCatalog}
                     onChooseAttachments={onChooseAttachments}
                     onReferenceFiles={referenceFiles && openReferencePicker}
                     onRefreshSkills={onRefreshSkillCatalog}
                     onChooseSkill={chooseCandidate}
+                    onChooseGoal={selectedSkill ? undefined : chooseGoal}
                     onOpenConnectors={onOpenConnectors}
                   />
                 ))}

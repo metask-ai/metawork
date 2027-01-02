@@ -47,7 +47,7 @@ export function useComposerKeyboard({
   onInsertQueued,
   onStop,
   onNavigateHistory,
-  onRemoveSkill,
+  onRemoveTag,
 }: {
   draftScope: string;
   sendEnabled: boolean;
@@ -65,7 +65,8 @@ export function useComposerKeyboard({
   onInsertQueued?: () => void;
   onStop: () => void;
   onNavigateHistory: (direction: 1 | -1) => boolean;
-  onRemoveSkill?: () => void;
+  /** Takes the Skill or the goal before the words away. */
+  onRemoveTag?: () => void;
 }) {
   // Composition belongs to the focused DOM editor, including New-task handoff.
   const compositionTarget = useRef<EventTarget | null>(null);
@@ -116,14 +117,14 @@ export function useComposerKeyboard({
   function handleInputKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.defaultPrevented || inputMethodKey(event)) return;
     if (
-      onRemoveSkill &&
+      onRemoveTag &&
       event.key === "Backspace" &&
       bareKey(event) &&
       event.currentTarget.selectionStart === 0 &&
       event.currentTarget.selectionEnd === 0
     ) {
       event.preventDefault();
-      onRemoveSkill();
+      onRemoveTag();
       return;
     }
     if (slash.open) {

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Message } from "../../components/ai/index.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { useI18n } from "../../i18n/context.ts";
 
 /** The user's own words, as typed; a selection of them can be quoted. */
 export function MessageText({ children }: { children: string }) {
@@ -12,6 +13,27 @@ export function MessageText({ children }: { children: string }) {
     >
       {children}
     </p>
+  );
+}
+
+/** A message's words; the one that sets `goal` has that, beside its tag. */
+export function SentText({
+  goal,
+  children,
+}: {
+  goal: string | null;
+  children: string;
+}) {
+  const { t } = useI18n();
+  if (goal === null) return <MessageText>{children}</MessageText>;
+  return (
+    <div className="task-skill-input">
+      <span className="skill-message-tag">
+        <Icon name="goal" />
+        {t("goal.label")}
+      </span>
+      <MessageText>{goal}</MessageText>
+    </div>
   );
 }
 

@@ -44,9 +44,12 @@ export type FileDescriber = (
  * what the Run itself left there never changes. It is one string, so a turn
  * leaves the replies whose files it did not touch as they are.
  */
-export function currentContents(task: TaskView, run: RunView): string {
+export function currentContents(
+  task: TaskView,
+  ...runs: readonly RunView[]
+): string {
   const contents: Record<string, string | null> = {};
-  for (const { id, contentVersion } of run.outputs) {
+  for (const { id, contentVersion } of runs.flatMap((run) => run.outputs)) {
     const latest = task.conversationOutputs?.find((output) => output.id === id);
     if (latest && latest.contentVersion !== contentVersion)
       contents[id] = latest.contentVersion;
@@ -54,10 +57,10 @@ export function currentContents(task: TaskView, run: RunView): string {
   return JSON.stringify(contents);
 }
 
-export function withCurrentContents(
-  outputs: readonly OutputView[],
+export function withCurrentContents<Output extends OutputView>(
+  outputs: readonly Output[],
   contents: string,
-): OutputView[] {
+): Output[] {
   const current = JSON.parse(contents) as Record<string, string | null>;
   return outputs.map((output) => {
     const contentVersion = current[output.id];

@@ -3828,6 +3828,7 @@ for (const kind of ["manual", "automatic"])
       [
         "Add files",
         "Reference conversation files",
+        "Goal",
         "Add Skill",
         "Add Connector",
       ],
@@ -5926,6 +5927,21 @@ test("App capability starter card cancels its morph animation when switching to 
       ?.getAttribute("data-hidden"),
     "false",
   );
+});
+
+test("a starter card's prompt is the goal's where the draft sets one", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  fireEvent.change(fixture.textarea, { target: { value: "/goal " } });
+  const tag = () => document.querySelector(".composer-goal-tag") !== null;
+  assert.ok(tag());
+  const clock = setupControlledStarterAnimation(ctx, fixture.textarea);
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /Local workspace/i }));
+  await act(async () => {
+    for (const at of [150, 350, 550, 600]) clock.advanceTo(at);
+  });
+  assert.match(fixture.textarea.value, /Review the latest changes/);
+  assert.ok(tag());
 });
 
 test("App capability starter card applies its preset prompt after the morph animation finishes", async (ctx) => {

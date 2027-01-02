@@ -23,7 +23,14 @@ import {
   slashCommandNames,
   skillDraftFromCandidate,
 } from "../frontend/src/features/composer/slash.ts";
-import { parseGoalCommand } from "../frontend/src/contracts/goal-command.ts";
+import {
+  goalTagText,
+  goalWords,
+  parseGoalCommand,
+  sentGoal,
+  sentTextDraft,
+  withGoalWords,
+} from "../frontend/src/contracts/goal-command.ts";
 
 const catalog = {
   availability: "ready",
@@ -657,6 +664,38 @@ test("quotes are added after the draft's own, all of them or none", () => {
     refused: "too_long",
   });
   assert.ok(draftWithQuotes(typed, [quote("x".repeat(200 * 1024))]).draft);
+});
+
+test("beside the goal's tag any words are the goal, and only the typed command is one", () => {
+  const sent = (draft) => parseGoalCommand(draft);
+  for (const goal of [
+    "Set up a meeting",
+    "clear",
+    "edit the report",
+    "status",
+    "a\nb",
+  ]) {
+    const draft = withGoalWords(goalTagText, goal);
+    assert.equal(goalWords(draft), goal);
+    assert.deepEqual(sent(draft), { kind: "set", text: `/goal ${goal}` });
+    // The message says the same goal, and comes back as the draft of it.
+    assert.equal(sentGoal(`/goal ${goal}`), goal);
+    assert.deepEqual(sent(sentTextDraft(`/goal ${goal}`)), sent(draft));
+    assert.equal(goalWords(sentTextDraft(`/goal ${goal}`)), goal);
+  }
+  // Typed, it still does what it says, also a word at a time.
+  const typed = (words) => withGoalWords("/goal ", words);
+  assert.equal(sent(typed("stop")).kind, "end");
+  assert.equal(goalWords(typed("Set ")), "Set ");
+  assert.equal(sent(typed("Set up")).text, "/goal Set up");
+  assert.equal(goalWords("/goal"), null);
+  assert.equal(goalWords("/goals x"), null);
+  for (const text of ["hello", "/goal", "see /goal x"]) {
+    assert.equal(sentGoal(text), null);
+    assert.equal(sentTextDraft(text), text);
+    assert.equal(withGoalWords(text, "x"), "x");
+  }
+  assert.equal(sentTextDraft("/goal Sum up"), "/goal Sum up");
 });
 
 test("/goal is read in one place: what sets a goal, what acts on it, and what MetaWork has nothing for", () => {

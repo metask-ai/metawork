@@ -496,6 +496,7 @@ function ImageGroupContent({
             )
           : item && figure(selected)}
       </div>
+      {expanded && <span hidden data-media-in-use="" />}
       {expanded && item && menu && (
         <MediaLightbox
           target={{ media: item.target, name: fileName(item.displayPath) }}
