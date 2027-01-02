@@ -5523,14 +5523,20 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
 /// What cuts a Run off from the videos it submitted.
 const CutOff = enum { stopped, process_lost, quit };
 
+/// How far the first of two videos came before the cut. Its result does not
+/// wait for the call beside it, so it is an output soon after its file is
+/// saved; until the main thread takes that result, only the file is there.
+const FirstVideo = enum { none, registered, untaken };
+
 /// The gateway took the Run's videos and charges them; the Run ends without
 /// the last of them. Each comes from its one submission and one download into
-/// the turn that asked for it: the last one afterwards, and of two the first,
-/// whose file was saved while the Run still waited for the other.
-fn expectLateVideo(cut_off: CutOff, over_link: bool, comptime videos: enum(u8) { one = 1, two = 2 }) !void {
-    const submitted = @intFromEnum(videos);
+/// the turn that asked for it: the last one afterwards, and of two the first
+/// before the cut or after it. `none` is a Run with one video.
+fn expectLateVideo(cut_off: CutOff, over_link: bool, first: FirstVideo) !void {
+    const submitted: usize = if (first == .none) 1 else 2;
+    const registered: usize = @intFromBool(first == .registered);
     var h: Harness = undefined;
-    try h.init(if (videos == .one) "video-product" else "video-product-pair", .{});
+    try h.init(if (first == .none) "video-product" else "video-product-pair", .{});
     defer h.deinit();
     var gateway: VideoGateway = .{ .harness = &h };
     var product: MediaProduct = undefined;
@@ -5541,8 +5547,10 @@ fn expectLateVideo(cut_off: CutOff, over_link: bool, comptime videos: enum(u8) {
     const run_id = try image_product.fixture_api.runPreparedTask(control, task_id, .{ .text = video_prompt });
     var answered: u64 = 0;
     var phase: enum { submitting, waiting, cut } = .submitting;
+    var registered_id: ?[16]u8 = null;
     const run = for (0..20_000) |_| {
-        try control.drainAgentEvents();
+        // A result nobody takes stays untaken, however long the file is there.
+        if (phase != .waiting or first != .untaken) try control.drainAgentEvents();
         if (over_link) if (product.execution.?.takeLoss()) |range| control.abandonSessionsInRouteRange(range.first, range.end, .unexpected);
         const task = control.testTask(task_id).?;
         const run = &task.durable.runs[0].?;
@@ -5559,9 +5567,11 @@ fn expectLateVideo(cut_off: CutOff, over_link: bool, comptime videos: enum(u8) {
                     phase = .waiting;
                 }
             },
-            .waiting => if (try finishedVideos(&h) == submitted - 1) {
-                // A result comes only with those of the calls beside it.
-                try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
+            // The gateway makes the last video only after the cut.
+            .waiting => if (try finishedVideos(&h) == submitted - 1 and run.outputs.items.len == registered) {
+                // An output is waited for no longer.
+                try std.testing.expectEqual(submitted - registered, run.media_jobs.items.len);
+                if (registered != 0) registered_id = run.outputs.items[0].id;
                 switch (cut_off) {
                     .stopped => try control.stopTask(task_id),
                     .process_lost => @import("app_execution_client").TestSupport.killCurrent(&product.execution.?),
@@ -5583,6 +5593,8 @@ fn expectLateVideo(cut_off: CutOff, over_link: bool, comptime videos: enum(u8) {
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(submitted, run.outputs.items.len);
+    // What came before the cut is the same record, not one made again.
+    if (registered_id) |id| try std.testing.expectEqual(id, run.outputs.items[0].id);
     for (run.outputs.items, 0..) |*output, index| {
         for (run.outputs.items[0..index]) |*other| try std.testing.expect(!std.mem.eql(u8, other.locator, output.locator));
         try std.testing.expectEqual(agent.OutputKind.video, output.kind.?);
@@ -5592,7 +5604,7 @@ fn expectLateVideo(cut_off: CutOff, over_link: bool, comptime videos: enum(u8) {
     }
     try std.testing.expectEqual(submitted, try savedFiles(&h, "generated-videos", ".mp4", null));
     for ([_][]const u8{ "video_create", "video_download" }) |request| try std.testing.expectEqual(submitted, count(trace, request));
-    if (videos == .one) try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
+    if (first == .none) try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
 }
 
 /// The videos saved so far. One that is still written has another name.
@@ -5607,31 +5619,39 @@ fn finishedVideos(h: *Harness) !usize {
 }
 
 test "GenerateVideo a stopped Run gets its video afterwards from one submission" {
-    try expectLateVideo(.stopped, false, .one);
+    try expectLateVideo(.stopped, false, .none);
 }
 
 test "GenerateVideo a Run stopped in the execution process gets its video afterwards" {
-    try expectLateVideo(.stopped, true, .one);
+    try expectLateVideo(.stopped, true, .none);
 }
 
 test "GenerateVideo a Run whose execution process died gets its video afterwards" {
-    try expectLateVideo(.process_lost, true, .one);
+    try expectLateVideo(.process_lost, true, .none);
 }
 
 test "GenerateVideo a Run stopped between two videos gets both, each once" {
-    try expectLateVideo(.stopped, false, .two);
+    try expectLateVideo(.stopped, false, .registered);
 }
 
 test "GenerateVideo a Run stopped in the execution process between two videos gets both, each once" {
-    try expectLateVideo(.stopped, true, .two);
+    try expectLateVideo(.stopped, true, .untaken);
 }
 
 test "GenerateVideo a Run whose execution process died between two videos gets both, each once" {
-    try expectLateVideo(.process_lost, true, .two);
+    try expectLateVideo(.process_lost, true, .registered);
+}
+
+test "GenerateVideo a Run whose execution process died before the first of two videos was taken gets both, each once" {
+    try expectLateVideo(.process_lost, true, .untaken);
 }
 
 test "GenerateVideo a Run that MetaWork quit between two videos gets both, each once" {
-    try expectLateVideo(.quit, true, .two);
+    try expectLateVideo(.quit, true, .registered);
+}
+
+test "GenerateVideo a Run that MetaWork quit before the first of two videos was taken gets both, each once" {
+    try expectLateVideo(.quit, true, .untaken);
 }
 
 const CheckedXlsxReport = struct {
