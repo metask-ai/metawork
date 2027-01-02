@@ -2219,8 +2219,8 @@ const ToolInvocation = struct {
     }
 };
 
-/// A Session whose Run is under way and may ask for the Office Python, and
-/// the wakes its Host gets.
+/// A Session whose Run is under way and may ask for the Office Python and
+/// search a knowledge space, and the wakes its Host gets.
 const PythonRun = struct {
     wakes: fixture.ControlWakes = .{},
     runtime: *lifecycle.Runtime = undefined,
@@ -2252,13 +2252,19 @@ const PythonRun = struct {
         return .{ .failed = .unavailable };
     }
 
+    /// Finds nothing, and ends only with its Run.
+    fn search(_: *anyopaque, _: std.mem.Allocator, _: lifecycle.search_knowledge.Arguments, cancellation: *lifecycle.CompletionCancellation) lifecycle.search_knowledge.Outcome {
+        cancellation.wait(std.testing.io);
+        return .{ .failed = .cancelled };
+    }
+
     fn init(self: *PythonRun, answered: bool) !void {
         fake_core.reset();
         fake_core.setNextPlan(.controlled);
         self.* = .{};
         self.runtime = try lifecycle.Runtime.initWithApi(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1, .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = fixture.ControlWakes.eventReady } });
         self.session = try openSession(self.runtime);
-        self.work = .{ .session = self.session, .id = try self.session.prepareRunWithReaders(.{ .text = "write a report" }, null, null, null, null, null, if (answered) .{ .context = self, .read_fn = read } else null) };
+        self.work = .{ .session = self.session, .id = try self.session.prepareRunWithSchedule(.{ .text = "write a report" }, null, null, null, null, null, null, if (answered) .{ .context = self, .read_fn = read } else null, null, null, .{ .context = self, .search_fn = search }) };
         self.thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&self.work});
         fake_core.waitRunEntered();
     }
@@ -2361,6 +2367,100 @@ test "a Stop, a Host failure and its Session's end wake LoadPythonRuntime and th
     var call: PythonRun.Call = undefined;
     try run.call(&call);
     try call.end(wire.HOST_OK, "{\"status\":\"unavailable\"}");
+}
+
+/// A callback in which a Run waits, made from a test thread as Core makes it.
+const WaitingCallback = struct {
+    const Kind = enum { office, approval, knowledge };
+
+    kind: Kind,
+    run: *PythonRun,
+    status: u32 = wire.HOST_OK,
+    returned: std.Io.Event = .unset,
+
+    fn execute(self: *WaitingCallback) void {
+        self.status = self.perform();
+        self.returned.set(std.testing.io);
+    }
+
+    fn perform(self: *const WaitingCallback) u32 {
+        const identity = imageIdentity(self.run.session, self.run.work.id);
+        var result: wire.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+        const tool, const arguments = switch (self.kind) {
+            .office => .{ fake_core.python_tool.?, "{}" },
+            .knowledge => .{ fake_core.knowledge_tool.?, "{\"kb\":\"01234567\",\"query\":\"when\"}" },
+            .approval => {
+                const raw: *fixture.FakeSession = @ptrCast(@alignCast(self.run.session.raw.?));
+                var storage: [2048]u8 = undefined;
+                const request = fixture.permissionRequestJson(&storage, raw.session_id[0..raw.session_id_len], self.run.work.id, raw.policy_generation) catch unreachable;
+                return raw.callbacks.on_ui_request.?(raw.callbacks.ctx, &identity, sdk.bytesView(request), &result);
+            },
+        };
+        defer tool.release_result.?(tool.ctx, &result);
+        return tool.execute.?(tool.ctx, &identity, sdk.bytesView(arguments), &result);
+    }
+
+    fn waitsLocked(self: *const WaitingCallback) bool {
+        const session = self.run.session;
+        return switch (self.kind) {
+            .office => session.python_wait != null,
+            .approval => session.ui_request_json != null,
+            .knowledge => session.knowledge_calls.first != null,
+        };
+    }
+
+    fn waitUntilWaiting(self: *const WaitingCallback) void {
+        while (true) : (std.Thread.yield() catch {}) {
+            self.run.session.lock();
+            defer self.run.session.unlock();
+            if (self.waitsLocked()) return;
+        }
+    }
+
+    /// Once its own wait is over, whether it went back to Core or sleeps in
+    /// the Session again.
+    fn returnsAtOnce(self: *const WaitingCallback) bool {
+        while (true) : (std.Thread.yield() catch {}) {
+            if (self.returned.isSet()) return true;
+            self.run.session.lock();
+            defer self.run.session.unlock();
+            const sleeping = self.run.session.condition.state.load(.acquire);
+            if (!self.waitsLocked() and sleeping.waiters == 1 and sleeping.signals == 0) return false;
+        }
+    }
+};
+
+test "a callback that a Stop or its Session's end wakes goes back to Core only once Core has the abort" {
+    const Ending = enum { stop, close };
+    const End = struct {
+        fn perform(session: *lifecycle.Session, run_id: u64, ending: Ending) void {
+            switch (ending) {
+                .stop => session.requestTermination(run_id, .{ .interrupted = .user_cancel }) catch unreachable,
+                .close => session.close(.session_close) catch unreachable,
+            }
+        }
+    };
+    // By kind, then by ending. Core would ask the model again after each.
+    var early: [3][2]bool = undefined;
+    for (std.enums.values(WaitingCallback.Kind), &early) |kind, *of_kind| for (std.enums.values(Ending), of_kind) |ending, *returned| {
+        var run: PythonRun = undefined;
+        try run.init(true);
+        defer run.deinit();
+        var abort: fixture.CallbackSignal = .{};
+        abort.arm();
+        fake_core.abort_gate = &abort;
+        var callback: WaitingCallback = .{ .kind = kind, .run = &run };
+        const waiting = try std.Thread.spawn(.{}, WaitingCallback.execute, .{&callback});
+        callback.waitUntilWaiting();
+        const ender = try std.Thread.spawn(.{}, End.perform, .{ run.session, run.work.id, ending });
+        abort.waitUntilEntered();
+        returned.* = callback.returnsAtOnce();
+        abort.markFinished();
+        ender.join();
+        waiting.join();
+        try std.testing.expectEqual(if (kind == .approval) wire.UI_CANCELLED else wire.HOST_FAILED, callback.status);
+    };
+    try std.testing.expectEqual([3][2]bool{ .{ false, false }, .{ false, false }, .{ false, false } }, early);
 }
 
 /// A vision route whose reads the test holds and counts.
