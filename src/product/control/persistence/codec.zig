@@ -736,6 +736,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .project_id = try batch.ou(v.project_id),
         .handoff_json = try batch.ojson(v.handoff),
         .creation_receipt = try batch.ojson(v.creation_receipt),
+        .started_by_json = try batch.ojson(v.started_by),
         .workspace_id = try batch.u(v.workspace_id),
         .workspace_epoch = try batch.u(v.workspace_epoch),
         .workspace_root = b(v.workspace_root),
@@ -802,6 +803,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.project_id = try row.ou("project_id");
     v.handoff = try row.ojson(@typeInfo(@TypeOf(v.handoff)).optional.child, "handoff_json");
     v.creation_receipt = try row.ojson([32]u8, "creation_receipt");
+    v.started_by = try row.ojson(@typeInfo(@TypeOf(v.started_by)).optional.child, "started_by_json");
     v.workspace_id = try row.u("workspace_id");
     v.workspace_epoch = try row.u("workspace_epoch");
     v.workspace_root = try row.b("workspace_root");
@@ -1117,7 +1119,7 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 38) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 39) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error and environment_fault are nullable typed JSON values read
     // and written with their Run; recovery_source_run_id, execution_loss,

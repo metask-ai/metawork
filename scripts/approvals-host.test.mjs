@@ -1067,3 +1067,92 @@ test("a ManageScheduledTasks card shows the plan the Host previewed, before and 
     null,
   );
 });
+
+test("a separate Task's card shows all it starts with, is the user's in automatic review, and takes no allow before that", async (ctx) => {
+  const instruction = `Find three venues.\n${"Name, address, price. ".repeat(200)}END`;
+  const request = {
+    ...permissionRequest(),
+    toolNamespace: "host",
+    tool: "SeparateTask",
+    toolBinding: "host:SeparateTask",
+    args: '{"action":"start"}',
+    // The Host offers no allow before the card says what for.
+    availableChoices: ["deny_once"],
+  };
+  const app = await renderApp(ctx, {
+    task: {
+      currentRunPhase: "waiting_ui",
+      pendingUi: request,
+      approvalMode: "auto_review",
+      permissionReviewDelegated: true,
+      permissionReviewState: "needs_user",
+      permissionReviewExplanation: {
+        cause: "unverifiable_target",
+        reason: null,
+      },
+    },
+  });
+  Object.assign(app.source.runs[0], {
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+  });
+  await app.publish();
+  const button = (name) => screen.queryByRole("button", { name });
+  await waitFor(() => assert.ok(button("Deny") !== null, "the request shows"));
+  assertNotShown(button("Allow once"), "an allow");
+
+  app.source.pendingUi = {
+    ...request,
+    availableChoices: ["deny_once", "allow_once"],
+    presentation: {
+      kind: "separate_task",
+      title: "Venues",
+      instruction,
+      folder: null,
+    },
+  };
+  await app.publish();
+  await screen.findByText("Start a separate task");
+  const card = document.querySelector(".scheduled-tool-card");
+  assert.match(card.textContent, /Title Venues/);
+  assert.match(card.textContent, /Folder A new one/);
+  assert.ok(card.textContent.includes(instruction), "the brief is whole");
+  assert.match(card.textContent, /Same model and approval mode as here/);
+  assert.equal(button("Allow once")?.disabled, false);
+  // Nothing was handed over to the user: no reviewer was to have it.
+  assertNotShown(
+    screen.queryByText(t("approval.handoff.unverifiable_target")),
+    "a handover",
+  );
+});
+
+test("a turn leads to the Task it started, and that one back; one that is gone leads nowhere", async (ctx) => {
+  const app = await renderApp(ctx);
+  const child = {
+    ...structuredClone(app.source),
+    id: "9",
+    title: "Venues",
+    recentOrder: "90",
+    startedBy: { taskId: "3", runId: app.source.runs[0].id },
+  };
+  app.snapshot.tasks.push(child);
+  await app.publish();
+  const row = () => document.querySelector(".started-task");
+  const from = () => document.querySelector(".started-from");
+  await waitFor(() => assert.ok(row(), "the turn's row is shown"));
+  assert.equal(row().textContent, "Venues");
+  assertNotShown(from(), "an origin of a Task the user started");
+
+  await act(async () => fireEvent.click(row()));
+  await app.publish();
+  await waitFor(() => assert.ok(from(), "the origin is shown"));
+  assert.equal(from().textContent, "From Approval task");
+  assertNotShown(row(), "a row of another Task's turn");
+  await act(async () => fireEvent.click(from()));
+  app.snapshot.tasks.splice(app.snapshot.tasks.indexOf(child), 1);
+  await app.publish();
+  await waitFor(() =>
+    assert.ok(document.getElementById("task-approval-mode-3")),
+  );
+  assertNotShown(row(), "a deleted Task's row");
+});

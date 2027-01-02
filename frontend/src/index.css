@@ -7430,6 +7430,78 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-content-muted);
 }
 
+/* A Task this turn started, and the one a separate Task came from. */
+.started-task,
+.started-from {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.started-task {
+  width: 100%;
+  gap: 10px;
+  min-height: 44px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  color: var(--ui-content-primary);
+  background: var(--ui-surface-panel);
+  font-size: var(--text-control);
+  text-align: start;
+}
+
+.started-from {
+  align-self: flex-start;
+  gap: 6px;
+  max-width: calc(100% - 36px);
+  /* Its own padding apart, it begins where the title does. */
+  margin-inline-start: 18px;
+  padding: 2px 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+
+.started-from:hover {
+  color: var(--ui-content-primary);
+}
+
+:is(.started-task, .started-from) > svg {
+  flex: 0 0 auto;
+  color: var(--ui-content-muted);
+}
+
+:is(.started-task, .started-from) > span[dir] {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.separate-task-card {
+  display: grid;
+  gap: 5px;
+  font-size: var(--text-control);
+  overflow-wrap: anywhere;
+}
+
+.separate-task-card span {
+  margin-inline-end: 4px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+
+/* All of it can be read before it is allowed. */
+.separate-task-brief {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
 .task-menu-note {
   max-width: 240px;
   padding: 4px 12px;

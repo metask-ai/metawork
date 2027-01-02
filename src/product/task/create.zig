@@ -62,8 +62,8 @@ pub const ApprovalRequest = union(enum) {
 };
 
 /// Which way a Task comes to be created: the new-Task flow, a handed-over
-/// MetaTeam task, or a scheduled occurrence.
-pub const CreateEntry = enum { new_task, handoff, schedule };
+/// MetaTeam task, a scheduled occurrence, or another Task's SeparateTask call.
+pub const CreateEntry = enum { new_task, handoff, schedule, separate };
 
 /// What a create did that Control executes: whether the MCP selection the
 /// candidate carried was refused and dropped (MCP recovers its expired
@@ -207,7 +207,7 @@ pub fn requestedMode(self: *const Runtime, request: ApprovalRequest) task_state.
 }
 
 /// A person's new Task leaves its mode as the default for the next one. A
-/// handed-over task's mode and a schedule's are their own.
+/// handed-over task's mode, a schedule's and a separate Task's are their own.
 fn remembersMode(input: *const CreateTaskInput) bool {
     return input.entry == .new_task and input.approval == .interactive;
 }

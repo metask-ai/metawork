@@ -35,6 +35,7 @@ pub const generate_video = @import("generate_video.zig");
 pub const generate_audio = @import("generate_audio.zig");
 pub const mcp_manage = @import("mcp_manage.zig");
 pub const scheduled_tasks = @import("scheduled_tasks.zig");
+pub const separate_task = @import("separate_task.zig");
 pub const manage_memory = @import("manage_memory.zig");
 pub const search_knowledge = @import("search_knowledge.zig");
 
@@ -269,6 +270,7 @@ test {
     _ = generate_audio;
     _ = mcp_manage;
     _ = scheduled_tasks;
+    _ = separate_task;
     _ = manage_memory;
     _ = read_office;
     _ = load_python_runtime;

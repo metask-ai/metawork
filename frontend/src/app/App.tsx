@@ -116,6 +116,7 @@ import {
   mcpAtRun,
 } from "../features/mcp/McpRunInstallations.tsx";
 import { OfficeRunRequest } from "../features/office/OfficeRequestCard.tsx";
+import { StartedTasks } from "../features/tasks/SeparateTasks.tsx";
 import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
 import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
 import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDirectory.tsx";
@@ -338,9 +339,19 @@ function AppContent() {
   // The Office card is the page's Task's, the only Task whose Runs show.
   const officeComponent = snapshot.officeComponent;
   const officeRequest = snapshot.taskPage?.officeRequest ?? null;
+  const startedTasks = useMemo(
+    () =>
+      snapshot.taskIndex.filter(
+        (task) => task.startedBy?.taskId === appState.activeTaskId,
+      ),
+    [snapshot.taskIndex, appState.activeTaskId],
+  );
   const renderRunSupplement = useMemo(
     () =>
-      installation.operations.length || installation.notice || officeRequest
+      installation.operations.length ||
+      installation.notice ||
+      officeRequest ||
+      startedTasks.length
         ? ({
             taskId,
             runId,
@@ -351,10 +362,15 @@ function AppContent() {
             disabled: boolean;
           }) => {
             const mcp = mcpAtRun(installation, taskId, runId);
+            const started = startedTasks.filter(
+              ({ startedBy }) =>
+                startedBy?.taskId === taskId && startedBy.runId === runId,
+            );
             // Nothing for this Run: its reply keeps the status bar inside.
             if (
               !mcp.operations.length &&
               !mcp.notice &&
+              !started.length &&
               officeRequest?.runId !== runId
             )
               return null;
@@ -374,11 +390,18 @@ function AppContent() {
                   runId={runId}
                   disabled={disabled}
                 />
+                <StartedTasks tasks={started} synchronized={!disabled} />
               </>
             );
           }
         : undefined,
-    [installation, secretMaxBytes, officeComponent, officeRequest],
+    [
+      installation,
+      secretMaxBytes,
+      officeComponent,
+      officeRequest,
+      startedTasks,
+    ],
   );
 
   const snapshotLoaded = appState.snapshotReceivedAt !== null;

@@ -251,6 +251,8 @@ pub const Request = struct {
     manage_mcp: ?agent.mcp_manage.Action = null,
     /// A ManageScheduledTasks call.
     scheduled_tasks: ?ScheduledTasksCall = null,
+    /// A SeparateTask call.
+    separate_task: ?SeparateTaskCall = null,
 };
 
 pub const ScheduledTasksCall = struct {
@@ -258,6 +260,14 @@ pub const ScheduledTasksCall = struct {
     action: ?agent.scheduled_tasks.Action,
     /// Raised in a scheduled run, which nobody may be watching.
     unattended: bool,
+};
+
+pub const SeparateTaskCall = struct {
+    /// What the call does, when its arguments decode.
+    action: ?agent.separate_task.Action,
+    /// The user sent the message its turn works on (`task_policy.sentByUser`),
+    /// which is when Control carries it out at all.
+    sent_by_user: bool,
 };
 
 pub const Facts = struct {
@@ -363,6 +373,16 @@ pub fn decide(request: Request, facts: Facts) Outcome {
         // asked every time, nothing remembered.
         if (call.action == .list) return .{ .allow = .routine };
         return .{ .ask = .{ .rememberable = false } };
+    }
+    if (request.separate_task) |call| {
+        // A read gives back only what the user can open themselves. Nobody is
+        // asked about a call that can do nothing: Control refuses one from a
+        // turn the user did not send, whatever is answered here, and the tool
+        // one whose arguments do not decode. Each says why.
+        if (call.action != .start or !call.sent_by_user) return .{ .allow = .routine };
+        // Only the user lets one start: no reviewer, in no mode, and nothing
+        // remembered. Full access asks about nothing.
+        return if (facts.mode == .full_access) .{ .allow = .routine } else .{ .ask = .{ .reviewable = false, .rememberable = false } };
     }
     if (request.manage_mcp) |action| switch (action) {
         .list => return .{ .allow = .routine },
@@ -697,6 +717,24 @@ test "ManageScheduledTasks lists without asking, asks every write and refuses un
         var unattended = list;
         unattended.scheduled_tasks = .{ .action = action, .unattended = true };
         try std.testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(unattended, .{ .mode = .approval_required }));
+    }
+}
+
+test "only a person lets a separate Task start, and a call that can do nothing asks nobody" {
+    var start = testRequest(agent.separate_task.name, "d1");
+    start.tool_namespace = .host;
+    start.separate_task = .{ .action = .start, .sent_by_user = true };
+    const grants = [_]Grant{testGrant(1, .allow, .exact_call, agent.separate_task.name, "d1")};
+    try testing.expectEqual(Outcome{ .ask = .{ .reviewable = false, .rememberable = false } }, decide(start, .{ .mode = .approval_required, .grants = &grants }));
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(start, .{ .mode = .full_access }));
+    for ([_]SeparateTaskCall{
+        .{ .action = .read, .sent_by_user = true },
+        .{ .action = null, .sent_by_user = true },
+        .{ .action = .start, .sent_by_user = false },
+    }) |call| {
+        var other = start;
+        other.separate_task = call;
+        try testing.expectEqual(Outcome{ .allow = .routine }, decide(other, .{ .mode = .approval_required }));
     }
 }
 

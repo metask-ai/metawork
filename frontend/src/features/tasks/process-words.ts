@@ -92,6 +92,9 @@ function words(
       // The tool waits for as long as the component takes: its card's name.
       if (kind === "other" && target === "LoadPythonRuntime")
         return said(verb, t("office.request.title"));
+      // Reading one starts none, so it is not called what its card is.
+      if (kind === "other" && target === "SeparateTask")
+        return said(verb, t("separate.step"));
       return said(verb, target);
   }
 }

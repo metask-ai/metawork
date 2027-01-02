@@ -277,6 +277,7 @@ pub const attachment_media_max_thumbnail_side = task_state.attachment_media_max_
 pub const RunInput = task_state.RunInput;
 pub const SkillReference = task_state.SkillReference;
 pub const HandoffLink = task_state.HandoffLink;
+const StartedBy = task_state.StartedBy;
 pub const Submission = task_state.Submission;
 pub const InputSubmission = task_state.InputSubmission;
 pub const InputWaitReason = task_state.InputWaitReason;
@@ -1803,10 +1804,13 @@ pub const Runtime = struct {
         return phase != .stopped and phase != .cancelled and phase != .stopping;
     }
 
-    /// What Control needs of a Run to answer its ManageScheduledTasks call.
+    /// What Control needs of a Run to answer its ManageScheduledTasks or
+    /// SeparateTask call.
     pub const ScheduledTasksRun = struct {
         /// Someone is there to answer: only those Runs may call.
         interactive: bool,
+        /// Only those Runs may call SeparateTask (`task_policy.sentByUser`).
+        sent_by_user: bool,
         /// The Run is stopping or its Task is going: nothing more is done.
         stopping: bool,
         /// The narrower of the Task's mode when the Run was admitted and
@@ -1829,6 +1833,7 @@ pub const Runtime = struct {
         const phase = task_state.runPhase(run);
         return .{
             .interactive = run.permission_interaction == .interactive,
+            .sent_by_user = task_policy.sentByUser(task.durable.runs, run),
             .stopping = task.deletion != .idle or task.runtime.cancel_requested or task.runtime.close_requested or
                 task_state.terminalPayload(run) != null or phase == .stopping or phase == .stopped or phase == .cancelled,
             .cap = if (@intFromEnum(now) < @intFromEnum(run.start_approval_mode)) now else run.start_approval_mode,
@@ -1836,6 +1841,48 @@ pub const Runtime = struct {
             .model_id = execution.model,
             .reasoning_effort = execution.reasoning_effort,
         };
+    }
+
+    /// A Task another one started, as far as that one may read it. Borrowed.
+    pub const StartedTask = struct {
+        id: u64,
+        title: []const u8,
+        folder: []const u8,
+        /// The newest turn's, or that of a message still to become one. Null
+        /// when there is neither.
+        state: ?task_state.RunPhase,
+    };
+
+    /// The Task `by` started under `id`, or the last one it started. Only
+    /// MetaWork's own record of who started it counts, and only while the turn
+    /// that did is still in `by`'s conversation.
+    pub fn startedTask(self: *const Runtime, by: u64, id: ?u64) ?StartedTask {
+        const starter = self.findConst(by) orelse return null;
+        var found: ?*const task_state.Task = null;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const origin = task.durable.started_by orelse continue;
+            if (origin.task_id != by or task.deletion != .idle or (id != null and id != task.durable.id)) continue;
+            const run = task_state.findRunConst(starter.durable.runs, origin.run_id) orelse continue;
+            if (!task_policy.inConversation(starter, run)) continue;
+            if (found == null or found.?.durable.id < task.durable.id) found = task;
+        }
+        const task = found orelse return null;
+        return .{ .id = task.durable.id, .title = task.durable.title, .folder = task.durable.workspace_root, .state = task_policy.latestPhase(task) };
+    }
+
+    /// The newest finished reply of a turn before `before`, or of any: one the
+    /// turn completed with. What a turn under way or cut short wrote is none.
+    pub fn finalReplyBefore(self: *const Runtime, task_id: u64, before: ?u64) ?struct { run_id: u64, text: []const u8 } {
+        const task = self.findConst(task_id) orelse return null;
+        var found: ?*const task_state.RunRecord = null;
+        for (task.durable.runs) |*entry| {
+            const run = if (entry.*) |*value| value else continue;
+            if (run.id >= before orelse std.math.maxInt(u64) or (found != null and run.id < found.?.id)) continue;
+            if (task_policy.inConversation(task, run) and task_policy.finalReply(run) != null) found = run;
+        }
+        const run = found orelse return null;
+        return .{ .run_id = run.id, .text = task_policy.finalReply(run).? };
     }
 
     /// What a Run's ManageMemory call may do: the project scope it was
@@ -1878,8 +1925,9 @@ pub const Runtime = struct {
         access.answerMemory(run_id, request_id, succeeded, bytes) catch {};
     }
 
-    /// Hands the Host's result for a Run's ManageScheduledTasks call to the
-    /// Session, whose call waits for it. Dropped once nobody waits.
+    /// Hands the Host's result for a Run's ManageScheduledTasks or
+    /// SeparateTask call to the Session, whose call waits for it. Dropped once
+    /// nobody waits.
     pub fn answerScheduledTasks(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) void {
         const task = self.find(task_id) orelse return;
         var access = task.runtime.acquireAccess() catch return;
@@ -1887,10 +1935,11 @@ pub const Runtime = struct {
         access.answerScheduledTasks(run_id, request_id, succeeded, bytes) catch {};
     }
 
-    /// A ManageScheduledTasks request waiting on a card or the reviewer
-    /// whose preview Control has not written yet. Its arguments are
+    /// A ManageScheduledTasks or SeparateTask request waiting on a card or the
+    /// reviewer whose preview Control has not written yet. Its arguments are
     /// borrowed until `attachScheduledTasksPreview`.
     pub const ScheduledTasksPreviewWanted = struct {
+        separate: bool,
         task_id: u64,
         run_id: u64,
         request_id: u64,
@@ -1905,7 +1954,7 @@ pub const Runtime = struct {
             const call = task.scheduled_tasks_call orelse continue;
             const arguments = call.arguments orelse continue;
             if (task.runtime.pending_ui_request_id != call.request_id or task.runtime.active_run_id != call.run_id) continue;
-            buffer[count] = .{ .task_id = task.durable.id, .run_id = call.run_id, .request_id = call.request_id, .arguments = arguments };
+            buffer[count] = .{ .separate = call.separate, .task_id = task.durable.id, .run_id = call.run_id, .request_id = call.request_id, .arguments = arguments };
             count += 1;
         }
         return buffer[0..count];
@@ -4003,6 +4052,12 @@ pub const Runtime = struct {
 
     pub fn setCreationReceipt(self: *Runtime, task_id: u64, receipt: [32]u8) void {
         self.find(task_id).?.durable.creation_receipt = receipt;
+    }
+
+    /// A new Task is one that another's turn started, under the title it gave.
+    pub fn markStartedBy(self: *Runtime, task_id: u64, by: StartedBy, title: []const u8, max_title_bytes: usize, text: TextProjection) MutationError!void {
+        try self.setTitle(task_id, title, max_title_bytes, text);
+        self.find(task_id).?.durable.started_by = by;
     }
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) MutationError!?u64 {
@@ -7817,6 +7872,7 @@ fn writePendingUiProjection(
                 else => null,
             },
             .unattended_deadline_unix_ms = unattendedDeadline(task, pending.run_id, pending.request_id),
+            .allow = !task_permission.startUnready(runtime.allocator, task, pending.run_id, pending.request_id, parsed.value()),
         },
     ) catch |err| return err;
 }
@@ -13605,6 +13661,7 @@ test "Host search traverses multiple result pages exactly once and skips archive
 test "archived summary projects the last visible terminal reply time" {
     var task = testModelIntentTask();
     task.durable.archived = true;
+    task.durable.started_by = .{ .task_id = 7, .run_id = 3 };
     var runs = [_]?task_state.RunRecord{
         reviewHistoryTestRun(1, "first"),
         reviewHistoryTestRun(2, "later"),
@@ -13638,6 +13695,58 @@ test "archived summary projects the last visible terminal reply time" {
     writer = std.Io.Writer.fixed(&storage);
     try task_view.writeSummary(&writer, &task, searchTestProjection(&task), null, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"lastReplyAtUnixMs\"") == null);
+}
+
+test "a Task reads only what its own shown turns started, and only finished replies" {
+    var runtime = try Runtime.init(std.testing.allocator, 4);
+    defer runtime.deinitStorage();
+    defer @memset(runtime.tasks, null);
+    var starts = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two") };
+    var replies = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "a"), reviewHistoryTestRun(2, "b"), reviewHistoryTestRun(3, "c") };
+    var tasks: [4]task_state.Task = undefined;
+    // 1 started 2 and 3; 4 was started by 3, and the user started 1.
+    for (&tasks, [_]?StartedBy{ null, .{ .task_id = 1, .run_id = 1 }, .{ .task_id = 1, .run_id = 2 }, .{ .task_id = 3, .run_id = 1 } }, 0..) |*task, by, index| {
+        task.* = testModelIntentTask();
+        task.durable.id = index + 1;
+        task.durable.started_by = by;
+        runtime.tasks[index] = task;
+    }
+    tasks[0].durable.runs = &starts;
+    tasks[2].durable.runs = &replies;
+    for (&replies, [_][]const u8{ "first", "half", "last" }, [_]task_state.RunOutcome{ .completed, .stopped, .completed }) |*entry, text, outcome| {
+        const run = &entry.*.?;
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = if (outcome == .completed) .completed else .stopped, .outcome = outcome, .cause = if (outcome == .completed) null else .user_cancel, .session_disposition_at_completion = .reusable };
+        run.terminal_publication.store(.published, .release);
+        run.terminal_observed = true;
+        run.event_stream_finalized = true;
+        run.assistant.list.items = @constCast(text);
+        run.assistant.committed_len = text.len;
+        run.assistant_output_start = 0;
+        run.assistant_output_kind = .final;
+    }
+    try std.testing.expectEqual(3, runtime.startedTask(1, null).?.id);
+    try std.testing.expectEqual(.completed, runtime.startedTask(1, 3).?.state.?);
+    try std.testing.expectEqual(2, runtime.startedTask(1, 2).?.id);
+    try std.testing.expectEqual(null, runtime.startedTask(1, 2).?.state);
+    for ([_]u64{ 1, 4, 9 }) |id| try std.testing.expectEqual(null, runtime.startedTask(1, id));
+    for ([_]u64{ 2, 4, 9 }) |by| try std.testing.expectEqual(null, runtime.startedTask(by, null));
+    const last = runtime.finalReplyBefore(3, null).?;
+    try std.testing.expectEqualStrings("last", last.text);
+    const first = runtime.finalReplyBefore(3, last.run_id).?;
+    try std.testing.expectEqualStrings("first", first.text);
+    try std.testing.expectEqual(null, runtime.finalReplyBefore(3, first.run_id));
+    // The user edited the message that started 3, and deletes 2.
+    starts[1].?.superseded_by_run_id = 3;
+    try std.testing.expectEqual(null, runtime.startedTask(1, 3));
+    // Or another product rewound the shared conversation past it.
+    tasks[0].durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer tasks[0].durable.shared.deinit(std.testing.allocator);
+    starts[1].?.superseded_by_run_id = null;
+    starts[1].?.shared_copy = .rewound;
+    try std.testing.expectEqual(null, runtime.startedTask(1, 3));
+    try std.testing.expectEqual(2, runtime.startedTask(1, null).?.id);
+    tasks[1].deletion = .deleting;
+    try std.testing.expectEqual(null, runtime.startedTask(1, null));
 }
 
 test "search revision exhaustion cannot wrap into a reusable cursor identity" {

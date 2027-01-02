@@ -7,6 +7,7 @@ import { BalanceRechargePrompt } from "./BalanceRechargePrompt.tsx";
 import { useSharedText } from "./hooks/shared-text.ts";
 import { useTurnStartAnswer } from "./hooks/turn-start.ts";
 import type { TaskRun } from "./hooks/task-run.ts";
+import { StartedFrom } from "./SeparateTasks.tsx";
 import { SharedMessages } from "./SharedMessages.tsx";
 import { ExecutionRefused } from "./ExecutionRefused.tsx";
 import { SharedTaskBanner } from "./SharedTaskBanner.tsx";
@@ -119,11 +120,13 @@ export function TaskConversation({
       ),
     });
   }
+  const summary = snapshot.taskIndex.find((entry) => entry.id === task?.id);
   return (
     <>
+      <StartedFrom task={summary} tasks={snapshot.taskIndex} />
       <SharedTaskBanner
         task={task}
-        summary={snapshot.taskIndex.find((entry) => entry.id === task?.id)}
+        summary={summary}
         folder={snapshot.sharedFolder}
       />
       {task && (

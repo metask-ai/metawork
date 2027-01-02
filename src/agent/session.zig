@@ -119,6 +119,7 @@ pub const McpManageAnswer = mcp_manage.Answer;
 pub const McpManageRunIdentity = mcp_manage.RunIdentity;
 pub const parseMcpManage = mcp_manage.parse;
 pub const scheduled_tasks = contract.scheduled_tasks;
+pub const separate_task = contract.separate_task;
 pub const ScheduledTasksInput = scheduled_tasks.Input;
 pub const manage_memory = contract.manage_memory;
 pub const ManageMemoryInput = manage_memory.Input;
@@ -3770,6 +3771,7 @@ pub const Session = struct {
             present_files.Failure => present_files.name,
             McpManageFailure => mcp_manage.name,
             ScheduledTasksFailure => scheduled_tasks.name,
+            SeparateTaskFailure => separate_task.name,
             MemoryFailure => manage_memory.name,
             else => @compileError("unclassified host tool failure"),
         };
@@ -3820,7 +3822,7 @@ pub const Session = struct {
                 .busy => .internal,
                 .unavailable => .unknown,
             },
-            ScheduledTasksFailure => switch (reason) {
+            ScheduledTasksFailure, SeparateTaskFailure => switch (reason) {
                 .invalid_arguments, .refused, .not_available, .cancelled => .user,
                 .busy => .internal,
                 .unavailable => .unknown,
@@ -4350,6 +4352,8 @@ pub const Session = struct {
     }
 
     pub const ScheduledTasksFailure = enum { invalid_arguments, refused, not_available, busy, cancelled, unavailable };
+    /// The same of a SeparateTask call, which waits for the Host the same way.
+    pub const SeparateTaskFailure = enum { invalid_arguments, refused, not_available, busy, cancelled, unavailable };
     pub const ScheduledTasksWait = struct {
         run_id: u64,
         request_id: u64,
@@ -4359,8 +4363,18 @@ pub const Session = struct {
     pub const ScheduledTasksAnswer = struct { bytes: []u8, succeeded: bool };
     const ScheduledTasksResultHeader = struct { allocation_len: usize };
     const scheduled_tasks_unavailable_result = "{\"status\":\"refused\",\"reason\":\"unavailable\",\"message\":\"MetaWork cannot manage scheduled tasks right now\"}";
+    const separate_task_unavailable_result = separate_task.Refusal.unavailable.result();
 
     pub fn executeScheduledTasks(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return executeAnsweredByHost(ScheduledTasksFailure, context, raw_run, arguments, out);
+    }
+
+    pub fn executeSeparateTask(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return executeAnsweredByHost(SeparateTaskFailure, context, raw_run, arguments, out);
+    }
+
+    /// `Failure` says which of the two tools the model called.
+    fn executeAnsweredByHost(comptime Failure: type, context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         if (out) |result_out| result_out.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
@@ -4368,7 +4382,7 @@ pub const Session = struct {
         const result_out = out orelse return self.failHostCallback();
         if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
         const run_id = raw_run.?.run_id;
-        const performed = self.performScheduledTasks(arguments);
+        const performed = self.performScheduledTasks(Failure, arguments);
         defer switch (performed) {
             .answered => |answer| {
                 std.crypto.secureZero(u8, answer.bytes);
@@ -4381,8 +4395,9 @@ pub const Session = struct {
             .local => local_scheduled_tasks_result_bytes,
         };
         const allocation = runtime.allocator.alloc(u8, @sizeOf(ScheduledTasksResultHeader) + capacity) catch {
-            result_out.* = .{ .ptr = @constCast(scheduled_tasks_unavailable_result.ptr), .len = scheduled_tasks_unavailable_result.len };
-            return self.toolFailed(run_id, ScheduledTasksFailure.unavailable);
+            const text = if (Failure == SeparateTaskFailure) separate_task_unavailable_result else scheduled_tasks_unavailable_result;
+            result_out.* = .{ .ptr = @constCast(text.ptr), .len = text.len };
+            return self.toolFailed(run_id, Failure.unavailable);
         };
         std.mem.bytesAsValue(ScheduledTasksResultHeader, allocation[0..@sizeOf(ScheduledTasksResultHeader)]).* = .{ .allocation_len = allocation.len };
         const body = allocation[@sizeOf(ScheduledTasksResultHeader)..];
@@ -4393,14 +4408,16 @@ pub const Session = struct {
             },
             .local => |local| local: {
                 var writer = std.Io.Writer.fixed(body);
-                scheduled_tasks.writeResult(&writer, local.outcome) catch unreachable;
+                local.outcome.write(&writer) catch unreachable;
                 break :local writer.buffered();
             },
         };
         result_out.* = .{ .ptr = @constCast(written.ptr), .len = written.len };
         return switch (performed) {
-            .answered => |answer| if (answer.succeeded) wire.HOST_OK else self.toolFailed(run_id, ScheduledTasksFailure.refused),
-            .local => |local| self.toolFailed(run_id, local.failure),
+            .answered => |answer| if (answer.succeeded) wire.HOST_OK else self.toolFailed(run_id, Failure.refused),
+            .local => |local| self.toolFailed(run_id, switch (local.failure) {
+                inline else => |reason| @field(Failure, @tagName(reason)),
+            }),
         };
     }
 
@@ -4408,7 +4425,7 @@ pub const Session = struct {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result_out = out orelse return;
         const ptr = result_out.ptr orelse return;
-        if (ptr != scheduled_tasks_unavailable_result.ptr) {
+        if (ptr != scheduled_tasks_unavailable_result.ptr and ptr != separate_task_unavailable_result.ptr) {
             const base = ptr - @sizeOf(ScheduledTasksResultHeader);
             const header = std.mem.bytesAsValue(ScheduledTasksResultHeader, base[0..@sizeOf(ScheduledTasksResultHeader)]).*;
             std.crypto.secureZero(u8, base[0..header.allocation_len]);
@@ -4424,11 +4441,47 @@ pub const Session = struct {
     /// writes itself without asking the Host.
     const ScheduledTasksPerformed = union(enum) {
         answered: ScheduledTasksAnswer,
-        local: struct { outcome: scheduled_tasks.Outcome, failure: ScheduledTasksFailure },
+        local: struct { outcome: LocalOutcome, failure: ScheduledTasksFailure },
+
+        const LocalOutcome = union(enum) {
+            scheduled: scheduled_tasks.Outcome,
+            separate: separate_task.Refusal,
+
+            fn write(self: LocalOutcome, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                switch (self) {
+                    .scheduled => |outcome| try scheduled_tasks.writeResult(writer, outcome),
+                    .separate => |reason| try writer.writeAll(reason.result()),
+                }
+            }
+        };
     };
 
-    fn refusedScheduledTasks(reason: scheduled_tasks.Refusal, failure: ScheduledTasksFailure) ScheduledTasksPerformed {
-        return .{ .local = .{ .outcome = .{ .refused = .{ .reason = reason } }, .failure = failure } };
+    fn refusedLocally(comptime Failure: type, comptime reason: ScheduledTasksFailure) ScheduledTasksPerformed {
+        return .{ .local = .{ .outcome = if (Failure == SeparateTaskFailure)
+            .{ .separate = @field(separate_task.Refusal, @tagName(reason)) }
+        else
+            .{ .scheduled = .{ .refused = .{ .reason = @field(scheduled_tasks.Refusal, @tagName(reason)) } } }, .failure = reason } };
+    }
+
+    /// Why this tool takes no such arguments; null when it takes them. The
+    /// Host decodes its own copy again, and reads from it which tool it was.
+    fn refusedArguments(comptime Failure: type, allocator: std.mem.Allocator, bytes: []const u8) ?ScheduledTasksPerformed {
+        if (Failure == SeparateTaskFailure) {
+            var reason: separate_task.Refusal = .unavailable;
+            var parsed = separate_task.parse(allocator, bytes, &reason) catch |err| return switch (err) {
+                error.OutOfMemory => refusedLocally(Failure, .unavailable),
+                error.Invalid => .{ .local = .{ .outcome = .{ .separate = reason }, .failure = .invalid_arguments } },
+            };
+            parsed.deinit();
+            return null;
+        }
+        var problem: scheduled_tasks.Problem = .malformed;
+        var parsed = scheduled_tasks.parse(allocator, bytes, &problem) catch |err| return switch (err) {
+            error.OutOfMemory => refusedLocally(Failure, .unavailable),
+            error.Invalid => .{ .local = .{ .outcome = .{ .scheduled = .{ .invalid = problem } }, .failure = .invalid_arguments } },
+        };
+        parsed.deinit();
+        return null;
     }
 
     fn scheduledTasksEndedLocked(self: *const Session) bool {
@@ -4436,18 +4489,12 @@ pub const Session = struct {
             self.agent_runtime.shutting_down.load(.acquire);
     }
 
-    fn performScheduledTasks(self: *Session, arguments: wire.BytesViewV1) ScheduledTasksPerformed {
-        const cancelled = refusedScheduledTasks(.cancelled, .cancelled);
-        const unavailable = refusedScheduledTasks(.unavailable, .unavailable);
-        const bytes = sdk.borrowedBytes(arguments) catch return .{ .local = .{ .outcome = .{ .invalid = .malformed }, .failure = .invalid_arguments } };
-        // Checked here so arguments that can do nothing never reach the
-        // Host; the Host decodes its own copy again.
-        var problem: scheduled_tasks.Problem = .malformed;
-        var parsed = scheduled_tasks.parse(self.agent_runtime.allocator, bytes, &problem) catch |err| return switch (err) {
-            error.OutOfMemory => unavailable,
-            error.Invalid => .{ .local = .{ .outcome = .{ .invalid = problem }, .failure = .invalid_arguments } },
-        };
-        parsed.deinit();
+    fn performScheduledTasks(self: *Session, comptime Failure: type, arguments: wire.BytesViewV1) ScheduledTasksPerformed {
+        const cancelled = refusedLocally(Failure, .cancelled);
+        const unavailable = refusedLocally(Failure, .unavailable);
+        // Checked here so arguments that can do nothing never reach the Host.
+        const bytes = sdk.borrowedBytes(arguments) catch "";
+        if (refusedArguments(Failure, self.agent_runtime.allocator, bytes)) |refused| return refused;
         self.lock();
         const input = self.run_scheduled_tasks;
         const run_id = self.active_run_id;
@@ -4458,7 +4505,7 @@ pub const Session = struct {
         }
         const capability = input orelse {
             self.unlock();
-            return refusedScheduledTasks(.not_available, .not_available);
+            return refusedLocally(Failure, .not_available);
         };
         while (self.scheduled_tasks_wait != null and !self.scheduledTasksEndedLocked()) self.wait();
         if (self.scheduledTasksEndedLocked() or self.active_run_id != run_id or self.active_run_generation != generation) {
@@ -4485,7 +4532,7 @@ pub const Session = struct {
         }
         switch (submitted) {
             .queued => {},
-            .busy => return refusedScheduledTasks(.busy, .busy),
+            .busy => return refusedLocally(Failure, .busy),
             .unavailable => return unavailable,
             .cancelled => return cancelled,
         }

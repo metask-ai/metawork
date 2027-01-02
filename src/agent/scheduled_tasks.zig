@@ -92,7 +92,11 @@ pub const Refusal = enum {
     pub fn writeSentence(self: Refusal, writer: *std.Io.Writer, limit: u32) std.Io.Writer.Error!void {
         if (self == .limit_reached)
             return writer.print("MetaWork already keeps {d} scheduled tasks, the most it allows; the user can remove one first", .{limit});
-        try writer.writeAll(switch (self) {
+        try writer.writeAll(self.fixedSentence());
+    }
+
+    pub fn fixedSentence(self: Refusal) []const u8 {
+        return switch (self) {
             .not_available => "scheduled tasks cannot be managed from a scheduled run",
             .not_found => "no scheduled task has that id; list to see the ids",
             .changed => "it was changed after you listed it; list again",
@@ -110,7 +114,7 @@ pub const Refusal = enum {
             .cancelled => "the run was stopped before MetaWork answered; check the Scheduled Tasks page",
             .unavailable => "MetaWork cannot manage scheduled tasks right now",
             .limit_reached => unreachable,
-        });
+        };
     }
 };
 
@@ -268,16 +272,24 @@ pub fn wireId(value: []const u8) ?u64 {
 }
 
 fn validTitle(value: []const u8, problem: *Problem) error{Invalid}![]const u8 {
+    return titleOf(value) orelse fail(problem, .title);
+}
+
+/// A title as it is kept, or null when it is none.
+pub fn titleOf(value: []const u8) ?[]const u8 {
     const title = std.mem.trim(u8, value, " \t\r\n");
-    if (title.len == 0 or title.len > max_title_bytes or !std.unicode.utf8ValidateSlice(title)) return fail(problem, .title);
-    for (title) |byte| if (byte < 0x20 or byte == 0x7f) return fail(problem, .title);
+    if (title.len == 0 or title.len > max_title_bytes or !std.unicode.utf8ValidateSlice(title)) return null;
+    for (title) |byte| if (byte < 0x20 or byte == 0x7f) return null;
     return title;
 }
 
 fn validInstruction(value: []const u8, problem: *Problem) error{Invalid}![]const u8 {
+    return instructionOf(value, max_instruction_bytes) orelse fail(problem, .instruction);
+}
+
+pub fn instructionOf(value: []const u8, limit: usize) ?[]const u8 {
     const instruction = std.mem.trim(u8, value, " \t\r\n");
-    if (instruction.len == 0 or instruction.len > max_instruction_bytes or !std.unicode.utf8ValidateSlice(instruction))
-        return fail(problem, .instruction);
+    if (instruction.len == 0 or instruction.len > limit or !std.unicode.utf8ValidateSlice(instruction)) return null;
     return instruction;
 }
 

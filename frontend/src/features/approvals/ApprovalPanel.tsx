@@ -10,7 +10,10 @@ import type {
 } from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { diagnoseRepeatedPermission } from "./permission-diagnostics.ts";
-import { ScheduledTaskApprovalDetails } from "../../components/ScheduledTaskCards.tsx";
+import {
+  ScheduledTaskApprovalDetails,
+  SeparateTaskApprovalDetails,
+} from "../../components/ScheduledTaskCards.tsx";
 import type { UiResponsePhase } from "./response-state.ts";
 import {
   resolveApprovalLayout,
@@ -106,10 +109,12 @@ export function ApprovalPanel({
     presentation?.kind === "command" ? presentation.description : null;
   const scheduled =
     presentation?.kind === "scheduled_tasks" ? presentation : null;
+  const separate = presentation?.kind === "separate_task" ? presentation : null;
   const target =
     presentation &&
     presentation.kind !== "command" &&
-    presentation.kind !== "scheduled_tasks"
+    presentation.kind !== "scheduled_tasks" &&
+    presentation.kind !== "separate_task"
       ? presentation.target
       : null;
   const explanation = task.permissionReviewExplanation;
@@ -122,8 +127,10 @@ export function ApprovalPanel({
       explanation?.cause === "rejection_limit")
       ? explanation.reason
       : null;
+  // Only a person is ever asked to start a Task: nothing was handed over.
   const handoffCause =
     !pending.previousPolicy &&
+    !separate &&
     task.approvalMode === "auto_review" &&
     task.permissionReviewState === "needs_user" &&
     explanation?.cause !== "reviewer_concern"
@@ -231,11 +238,15 @@ export function ApprovalPanel({
               ? t(
                   `approval.action.scheduled_tasks.${"refusal" in scheduled ? "refused" : scheduled.action}`,
                 )
-              : presentation && presentation.kind !== "scheduled_tasks"
-                ? t(`approval.action.${presentation.kind}`, {
-                    target: targetName ?? "",
-                  })
-                : t("approval.allow_tool", { tool: pending.tool })
+              : separate
+                ? t("separate.start")
+                : presentation &&
+                    presentation.kind !== "scheduled_tasks" &&
+                    presentation.kind !== "separate_task"
+                  ? t(`approval.action.${presentation.kind}`, {
+                      target: targetName ?? "",
+                    })
+                  : t("approval.allow_tool", { tool: pending.tool })
         }
         status={status}
       >
@@ -298,6 +309,7 @@ export function ApprovalPanel({
           </div>
         )}
         {scheduled && <ScheduledTaskApprovalDetails presentation={scheduled} />}
+        {separate && <SeparateTaskApprovalDetails presentation={separate} />}
         {note !== null && (
           <p className="approval-unavailable" role="note">
             {note}
@@ -383,7 +395,7 @@ export function ApprovalPanel({
             {pending.redacted && <p>{t("privacy.sensitive_hidden")}</p>}
             {!pending.previousPolicy && !concern && !handoffCause && (
               <p>
-                {task.approvalMode === "manual"
+                {task.approvalMode === "manual" || separate
                   ? t("approval.manual_mode")
                   : task.permissionReviewState === "needs_user"
                     ? t(

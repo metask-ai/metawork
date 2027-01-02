@@ -90,6 +90,15 @@ export type ScheduledTasksPermissionPresentation =
       refusal: string;
     };
 
+/** What a separate Task starts with, in full. */
+export type SeparateTaskPermissionPresentation = {
+  kind: "separate_task";
+  title: string;
+  instruction: string;
+  /** Null: a new folder is made for it. */
+  folder: string | null;
+};
+
 /** A plan as a tool result names it. */
 export type ScheduledTaskResultItem = {
   id: string;
@@ -294,6 +303,29 @@ export function decodeScheduledTasksPermissionPresentation(
     kind: "scheduled_tasks",
     action,
     task: decodePreview(item.task, `${path}.task`),
+  };
+}
+
+export function decodeSeparateTaskPermissionPresentation(
+  value: unknown,
+  path: string,
+  namespace: unknown,
+  tool: unknown,
+): SeparateTaskPermissionPresentation {
+  if (namespace !== "host" || tool !== "SeparateTask")
+    fail(path, "presentation must match the Host request identity");
+  const item = fields(
+    value,
+    path,
+    ["kind", "title", "instruction", "folder"],
+    [],
+  );
+  return {
+    kind: "separate_task",
+    title: stringValue(item.title, `${path}.title`),
+    instruction: stringValue(item.instruction, `${path}.instruction`),
+    folder:
+      item.folder === null ? null : stringValue(item.folder, `${path}.folder`),
   };
 }
 

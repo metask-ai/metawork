@@ -13,12 +13,16 @@ pub const Source = enum {
     user,
     /// The inbox message a handoff started from.
     inbox,
+    /// What the model wrote for a separate Task to work from, and the user
+    /// let it start with.
+    brief,
 
     fn label(self: Source) []const u8 {
         return switch (self) {
             .assistant => "from your reply",
             .user => "from the user's earlier message",
             .inbox => "from an inbox message",
+            .brief => "from the brief the user started this task with",
         };
     }
 };
@@ -30,6 +34,22 @@ pub const Record = struct { source: Source, text: []u8 };
 
 /// One message as the user sent it.
 pub const Message = struct { text: []const u8, quotes: []const Quote };
+
+const brief_messages = [_][]const u8{ "Do what this brief says.", "按这份说明做。" };
+
+/// What the app has a separate Task's first message say over the brief it
+/// quotes, in the language the model named the Task in: the title is in the
+/// user's.
+pub fn briefMessage(title: []const u8) []const u8 {
+    var characters = (std.unicode.Utf8View.init(title) catch return brief_messages[0]).iterator();
+    while (characters.nextCodepoint()) |character| if (character >= 0x3400 and character <= 0x9fff) return brief_messages[1];
+    return brief_messages[0];
+}
+
+pub fn isBriefMessage(text: []const u8) bool {
+    for (brief_messages) |message| if (std.mem.eql(u8, text, message)) return true;
+    return false;
+}
 
 /// Quotes in one message the user sends. Messages merged into one turn keep
 /// all of theirs.
@@ -193,7 +213,7 @@ fn reviewLineLen(source: Source) usize {
 
 /// How much of `text` fits in `room` bytes inside a JSON string, never
 /// splitting a character.
-fn jsonPrefix(text: []const u8, room: usize) usize {
+pub fn jsonPrefix(text: []const u8, room: usize) usize {
     var used: usize = 0;
     var index: usize = 0;
     while (index < text.len) {

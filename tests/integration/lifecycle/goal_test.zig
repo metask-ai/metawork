@@ -568,3 +568,36 @@ test "after a restart the goal is there, paused, and goes on when the user says 
     for (0..3) |_| try rig.turn();
     try std.testing.expect(rig.control.testTask(task_id).?.goal == null);
 }
+
+test "a goal's rounds and a separate Task's first turn are not the user's, and a restart keeps who started the Task" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.judge.answers = &.{ "CONTINUE", "DONE" };
+    const by = try rig.create(.full_access);
+    try rig.send(by, "set", "/goal Go on after that");
+    for ([_]bool{ true, false }, 0..) |sent, rounds| {
+        try rig.begins(by, rounds);
+        const run = rig.control.testTask(by).?.runtime.active_run_id;
+        try std.testing.expectEqual(sent, rig.control.task_runtime.scheduledTasksRun(by, run).?.sent_by_user);
+    }
+    try std.testing.expectEqual(.done, try rig.stopped(by));
+    const id = try rig.control.createSeparateTask(try control_api.TestSupport.fixtureModelSelection(&rig.control), .manual, .{
+        .by_task = by,
+        .by_run = 1,
+        .reasoning_effort = .unset,
+        .title = "Venues",
+        .first = .{ .quoted = &.{.{ .text = "Do what this brief says.", .quotes = &.{.{ .source = .brief, .text = "Say hello." }} }} },
+    });
+    _ = try rig.answered(id, "separate-start");
+    const reply = try allocator.dupe(u8, rig.control.task_runtime.finalReplyBefore(id, null).?.text);
+    defer allocator.free(reply);
+    try rig.restart();
+    const started = rig.control.task_runtime.startedTask(by, null).?;
+    try std.testing.expectEqual(id, started.id);
+    try std.testing.expectEqual(.completed, started.state.?);
+    try std.testing.expectEqualStrings(reply, rig.control.task_runtime.finalReplyBefore(id, null).?.text);
+    const task = rig.control.testTask(id).?;
+    try std.testing.expectEqualStrings("Venues", task.durable.title);
+    try std.testing.expectEqual(.brief, task.durable.runs[0].?.input.quoted()[0].source);
+}

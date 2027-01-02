@@ -47,6 +47,7 @@ pub fn parameterBytes(items: []const sql.Mutation) usize {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "started_by_json", .version = 46 },
     .{ .column = "media_jobs_json", .version = 43 },
     .{ .column = "context_compacted", .version = 38 },
     .{ .column = "title_by_user", .version = 44 },

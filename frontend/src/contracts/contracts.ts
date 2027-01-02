@@ -1,5 +1,6 @@
 import type {
   ScheduledTasksPermissionPresentation,
+  SeparateTaskPermissionPresentation,
   ScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
 import type { KnowledgeToolPresentation } from "./knowledge-tool.ts";
@@ -1573,6 +1574,7 @@ export type PendingUi = {
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
     | ScheduledTasksPermissionPresentation
+    | SeparateTaskPermissionPresentation
     | null;
   previousPolicy?: true;
   availableChoices: PermissionChoice[];
@@ -2464,6 +2466,8 @@ export type TaskSummary = Pick<
   | "unreadCompletionRunId"
 > & {
   sharing?: TaskSharingRow;
+  /** The Task and the turn in it that started this one; left out of others. */
+  startedBy?: { taskId: string; runId: string };
   lastReplyAtUnixMs?: string;
   /** Left out of a Task that shares nothing. */
   sharedCopy?: SharedCopyView;

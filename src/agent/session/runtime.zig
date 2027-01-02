@@ -32,6 +32,7 @@ const vision_tool = contract.view_image;
 const delivery_tool = @import("agent_present_files");
 const mcp_manage = contract.mcp_manage;
 const scheduled_tasks_tool = contract.scheduled_tasks;
+const separate_task_tool = contract.separate_task;
 const memory_tool = contract.manage_memory;
 const knowledge_tool = contract.search_knowledge;
 const permission_facts = contract.permission_facts;
@@ -753,6 +754,11 @@ pub const Runtime = struct {
         scheduled_tasks_descriptor.input_schema_json = sdk.bytesView(scheduled_tasks_tool.schema);
         scheduled_tasks_descriptor.execute = Session.executeScheduledTasks;
         scheduled_tasks_descriptor.release_result = Session.releaseScheduledTasksResult;
+        var separate_task_descriptor = scheduled_tasks_descriptor;
+        separate_task_descriptor.name = sdk.bytesView(separate_task_tool.name);
+        separate_task_descriptor.description = sdk.bytesView(separate_task_tool.description);
+        separate_task_descriptor.input_schema_json = sdk.bytesView(separate_task_tool.schema);
+        separate_task_descriptor.execute = Session.executeSeparateTask;
         var memory_descriptor = mcp_descriptor;
         memory_descriptor.name = sdk.bytesView(memory_tool.name);
         memory_descriptor.description = sdk.bytesView(memory_tool.description);
@@ -764,7 +770,7 @@ pub const Runtime = struct {
         knowledge_descriptor.description = sdk.bytesView(knowledge_tool.description);
         knowledge_descriptor.input_schema_json = sdk.bytesView(knowledge_tool.schema);
         knowledge_descriptor.execute = Session.executeKnowledge;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor, memory_descriptor, audio_descriptor, knowledge_descriptor };
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor, memory_descriptor, audio_descriptor, knowledge_descriptor, separate_task_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -830,7 +836,7 @@ pub const Runtime = struct {
     }
 
     /// The Host tools every Session selects, after the built-ins.
-    pub const host_tool_names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name, memory_tool.name, audio_tool.name, knowledge_tool.name };
+    pub const host_tool_names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name, memory_tool.name, audio_tool.name, knowledge_tool.name, separate_task_tool.name };
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
         const names = host_tool_names;

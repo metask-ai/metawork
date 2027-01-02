@@ -2566,6 +2566,10 @@ test "Task model intent owns independent bounded identity and revision" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Checks.create, .{});
 }
 
+/// Who started a separate Task. Only Control writes it, and it alone decides
+/// which Task may read this one; what a message quotes says nothing of it.
+pub const StartedBy = struct { task_id: u64, run_id: u64 };
+
 /// A task's external source. The first identifier is the most recently
 /// confirmed one; all other identifiers were observed for that same task.
 pub const HandoffLink = struct {
@@ -2643,6 +2647,9 @@ pub const DurableTaskRecord = struct {
     handoff: ?HandoffLink = null,
     /// Independent of subsequent unlink/relink. Scoped to the creating account.
     creation_receipt: ?[32]u8 = null,
+    /// Another Task's turn that started this one; null where the user or a
+    /// schedule did.
+    started_by: ?StartedBy = null,
     workspace_id: u64,
     workspace_epoch: u64 = 1,
     workspace_root: []u8,
@@ -2811,8 +2818,8 @@ pub const Task = struct {
     goal: ?Goal = null,
     /// Runtime-only, for the log: where the active Run's time goes.
     run_phases: run_phases.Meter = .{},
-    /// The ManageScheduledTasks request waiting on a card or the reviewer,
-    /// and what Control worked out for it. Runtime-only.
+    /// The ManageScheduledTasks or SeparateTask request waiting on a card or
+    /// the reviewer, and what Control worked out for it. Runtime-only.
     scheduled_tasks_call: ?ScheduledTasksCall = null,
     /// What the Task may do with the conversation it shares, and what is
     /// under way. Runtime-only: a restart looks again. Changed only by
@@ -2888,6 +2895,8 @@ pub const Task = struct {
     /// presentation and the reviewer's Host facts from Schedule's own
     /// records (Product owns the plans; Task only shows them).
     pub const ScheduledTasksCall = struct {
+        /// A SeparateTask request, whatever its arguments look like.
+        separate: bool = false,
         run_id: u64,
         request_id: u64,
         arguments: ?[]u8 = null,
