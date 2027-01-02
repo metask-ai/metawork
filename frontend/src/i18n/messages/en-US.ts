@@ -147,6 +147,8 @@ export const enUS = {
     "Receiving the model response was interrupted.",
   "run.model_error.category.output_limit":
     "This response reached the model's output limit.",
+  "run.model_error.category.unexpected_html":
+    "Received a web page instead of a model response. This network may require you to sign in first.",
   "run.model_error.category.unknown":
     "The model service could not complete this request.",
   "run.recharge_prompt.title": "Insufficient U credit balance",

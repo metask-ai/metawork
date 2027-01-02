@@ -1170,6 +1170,7 @@ export const modelErrorCategories = [
   "connection",
   "stream_interrupted",
   "output_limit",
+  "unexpected_html",
   "unknown",
 ] as const;
 export const runGuidances = [
