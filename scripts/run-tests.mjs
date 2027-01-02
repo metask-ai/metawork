@@ -44,6 +44,9 @@ export async function runNodeTests(root = repositoryRoot) {
   });
 }
 
+const ripgrepPath = (bundle) =>
+  path.join(bundle.root, bundle.manifest.runtime_assets[0].path);
+
 export async function runNativeTests(root, bundle) {
   await runChild(
     "zig",
@@ -54,10 +57,6 @@ export async function runNativeTests(root, bundle) {
       "-Dartifact=release",
     ],
     { cwd: root, label: "Distribution update checks", timeoutMs: null },
-  );
-  const ripgrep = path.join(
-    bundle.root,
-    bundle.manifest.runtime_assets[0].path,
   );
   await runChild(
     "zig",
@@ -74,7 +73,28 @@ export async function runNativeTests(root, bundle) {
     {
       cwd: root,
       label: "Native test graph",
-      env: { ...process.env, RG_BIN: ripgrep },
+      env: { ...process.env, RG_BIN: ripgrepPath(bundle) },
+      timeoutMs: null,
+    },
+  );
+}
+
+export async function runNativeRendererTests(root, bundle) {
+  await runChild(
+    "zig",
+    [
+      "build",
+      "test-shared-session",
+      "--summary",
+      "all",
+      "--test-timeout",
+      "5m",
+      `-Dtarget=${bundle.target}`,
+    ],
+    {
+      cwd: root,
+      label: "Native Renderer tests",
+      env: { ...process.env, RG_BIN: ripgrepPath(bundle) },
       timeoutMs: null,
     },
   );
@@ -113,5 +133,11 @@ if (isMain) {
   else if (args.length === 1 && args[0] === "--native") {
     const bundle = await resolveAgentCorePackage(repositoryRoot);
     await runNativeTests(repositoryRoot, bundle);
-  } else throw new Error("usage: run-tests.mjs [--node | --native]");
+  } else if (args.length === 1 && args[0] === "--native-renderer") {
+    const bundle = await resolveAgentCorePackage(repositoryRoot);
+    await runNativeRendererTests(repositoryRoot, bundle);
+  } else
+    throw new Error(
+      "usage: run-tests.mjs [--node | --native | --native-renderer]",
+    );
 }

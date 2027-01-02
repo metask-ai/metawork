@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -14,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   classifyChangedPaths,
   readMergePaths,
+  selectsFullNativeGraph,
   selectsNativeTests,
   selectsUpdateAcceptance,
   selectsWindowsMigration,
@@ -87,6 +89,115 @@ test("every path except unread documentation selects the Native tests", () => {
     assert.equal(selectsNativeTests(input), false, input);
 });
 
+test("the Renderer and the Node tests select only the Native tests that load the Renderer", () => {
+  for (const input of [
+    "frontend/src/app/App.tsx",
+    "frontend/src/contracts/decode-contracts.ts",
+    "frontend/vite.config.ts",
+    "scripts/task-panel.test.mjs",
+    "scripts/test-support/frontend-boundaries.mjs",
+    "scripts/renderer-testing-library.mjs",
+  ]) {
+    assert.ok(selectsNativeTests(input), input);
+    assert.equal(selectsFullNativeGraph(input), false, input);
+  }
+  for (const input of [
+    "src/agent/session.zig",
+    "src/bridge/dispatcher.zig",
+    "src/app/frontend.zig",
+    "tests/integration/lifecycle/shared_session_test.zig",
+    "tests/fixtures/renderer_app.mjs",
+    "build.zig",
+    "build.zig.zon",
+    "build_support/agentcore_bundle.zig",
+    "app.zon",
+    "package.json",
+    "package-lock.json",
+    "scripts/run-tests.mjs",
+    "scripts/classify-ci-inputs.mjs",
+    "scripts/ci/native-cache-size.ps1",
+    ".github/workflows/ci.yml",
+    "AGENTS.md",
+    "docs/architecture.md",
+    "frontend/src/contracts/__fixtures__/conversation-lost.fixture",
+    "scripts/test-support/windows-powershell.mjs",
+  ])
+    assert.ok(selectsFullNativeGraph(input), input);
+  assert.equal(selectsFullNativeGraph("docs/release.md"), false);
+});
+
+test("no Native input reads the Renderer or the Node tests outside test-shared-session", () => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const files = ["build.zig", "build.zig.zon", "app.zon"];
+  for (const directory of ["build_support", "src", "tests"])
+    for (const entry of readdirSync(path.join(root, directory), {
+      recursive: true,
+      withFileTypes: true,
+    }))
+      if (
+        entry.isFile() &&
+        /\.(?:zig|zon|[cm]?js|ts|json|ps1)$/u.test(entry.name)
+      )
+        files.push(
+          path
+            .relative(root, path.join(entry.parentPath, entry.name))
+            .replaceAll("\\", "/"),
+        );
+  const source = (file) =>
+    readFileSync(path.join(root, file), "utf8").replaceAll(
+      /^\s*\/\/.*$/gmu,
+      "",
+    );
+  const readers = {};
+  for (const file of files) {
+    const found = source(file).matchAll(
+      /["'`](?:\.\.\/)*((?:frontend|scripts\/test-support)(?:\/[^"'`]*)?|scripts\/(?:renderer-testing-library|[^"'`/]+\.test)\.mjs)["'`]/gu,
+    );
+    const paths = new Set(Array.from(found, (match) => match[1]));
+    for (const input of paths)
+      if (input.startsWith("frontend/src/contracts/__fixtures__/")) {
+        assert.ok(selectsFullNativeGraph(input), input);
+        paths.delete(input);
+      }
+    if (paths.size > 0) readers[file] = [...paths].sort();
+  }
+  const client = [
+    "frontend/src/contracts/contracts.ts",
+    "frontend/src/services/client.ts",
+  ];
+  const powershell = ["scripts/test-support/windows-powershell.mjs"];
+  assert.deepEqual(readers, {
+    "app.zon": ["frontend/dist"],
+    "build.zig": [
+      "frontend/dist",
+      "frontend/src/contracts/decode-contracts.ts",
+      "frontend/src/features/composer/hooks/submission.ts",
+    ],
+    "src/app/frontend.zig": ["frontend", "frontend/dist"],
+    "tests/fixtures/instructions_provider.mjs": powershell,
+    "tests/fixtures/office_component_restart.mjs": powershell,
+    "tests/fixtures/office_pipeline.mjs": powershell,
+    "tests/fixtures/renderer_app.mjs": [
+      "frontend",
+      "scripts/renderer-testing-library.mjs",
+    ],
+    "tests/fixtures/renderer_commands.mjs": client,
+    "tests/fixtures/renderer_pages.mjs": client,
+  });
+  const naming = (pattern) =>
+    files.filter((file) => pattern.test(source(file)));
+  assert.deepEqual(naming(/renderer_(?:app|commands|pages)\.mjs/u), [
+    "build.zig",
+  ]);
+  assert.deepEqual(naming(/@import\("shared_renderer_options"\)/u), [
+    "tests/integration/lifecycle/shared_session_test.zig",
+  ]);
+  assert.match(
+    source("build.zig"),
+    /shared_session_step\.dependOn\(&shared_session_tests\.step\)/u,
+  );
+});
+
 test("pull requests run the Native tests from the plan, with no label trigger", () => {
   const workflow = readFileSync(
     new URL("../.github/workflows/ci.yml", import.meta.url),
@@ -94,6 +205,18 @@ test("pull requests run the Native tests from the plan, with no label trigger", 
   );
   assert.match(workflow, /native: \$\{\{ steps\.select\.outputs\.native \}\}/u);
   assert.match(workflow, /needs\.pr-check-plan\.outputs\.native == 'true'/u);
+  assert.match(
+    workflow,
+    /native-graph: \$\{\{ steps\.select\.outputs\.native-graph \}\}/u,
+  );
+  assert.match(
+    workflow,
+    /if: needs\.pr-check-plan\.outputs\.native-graph == 'renderer'\s+run: node scripts\/run-tests\.mjs --native-renderer\s/u,
+  );
+  assert.match(
+    workflow,
+    /if: needs\.pr-check-plan\.outputs\.native-graph != 'renderer'\s+run: npm run test:native\s/u,
+  );
   assert.match(
     workflow,
     /types: \[opened, synchronize, reopened, ready_for_review\]/u,
@@ -218,7 +341,7 @@ test("the CI entry compares the PR merge candidate with its target parent", (t) 
   });
   assert.equal(
     readFileSync(output, "utf8"),
-    "native=true\npackaging=true\nmigration=true\nupdates=true\n",
+    "native=true\npackaging=true\nmigration=true\nnative-graph=full\nupdates=true\n",
   );
   assert.ok(readFileSync(summary, "utf8").includes(installer));
 

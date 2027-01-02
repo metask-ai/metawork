@@ -53,7 +53,7 @@ npm test
 
 - PR 打开、重新打开、更新或转为 Ready，以及 `main` 有新提交时运行。不用标签触发。同一个 PR 的新提交会取消旧的运行；`main` 上的不会被后来的提交取消。
 - 每次都跑格式、类型检查和 Windows 的 Node 测试。`main` 上另外每次都在两个平台跑完整的 Native 测试和无签名打包。
-- PR 按改了什么来选：只要有一个文件不是「无关文档」，就在两个平台跑完整的 Native 测试；改了依赖、产品身份、发布入口或打包输入，跑无签名打包；改了 Windows 安装路径，跑安装迁移；改了更新路径，跑更新验收。清单见 [`classify-ci-inputs.mjs`](../scripts/classify-ci-inputs.mjs)。Draft PR 推迟到转为 Ready。
+- PR 按改了什么来选：只要有一个文件不是「无关文档」，就在两个平台跑 Native 测试：只改 `frontend/`（跨语言合同 fixture 除外）和 Node 测试时，只跑会加载界面的 `test-shared-session`，其余跑完整的；改了依赖、产品身份、发布入口或打包输入，跑无签名打包；改了 Windows 安装路径，跑安装迁移；改了更新路径，跑更新验收。清单见 [`classify-ci-inputs.mjs`](../scripts/classify-ci-inputs.mjs)。Draft PR 推迟到转为 Ready。
 - Windows arm64 和 macOS x64 只在发版的标签上打包。生产签名、公证和 DMG 在发布机上验证。
 - macOS 的 Node 测试排在 Native 之后，所以只改无关文档的 PR 不跑。
 
