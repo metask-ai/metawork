@@ -2,7 +2,7 @@
 //! shown once a turn has ended, what it is asked, and how its answer is read.
 //! What follows from the answer is not decided here.
 //!
-//! It is one auxiliary call on the model of the turn. The model sees what was
+//! It is an auxiliary call on the model of the turn. The model sees what was
 //! said and what the app recorded, and opens no file. Everything it is shown
 //! is material: it cannot close its own section or speak as somebody else.
 
@@ -137,9 +137,18 @@ pub const Prepared = struct {
     }
 };
 
-/// The worker's part: one call on the route built from `prepared.execution`.
-/// It asks once; whether to ask again is the caller's.
+/// The worker's part, on the route built from `prepared.execution`. Now and
+/// then a model takes what is only planned for done, and done is what the user
+/// relies on. So it is asked again, and the second answer stands, whatever it
+/// is. Any other answer is taken at once, and whether to ask again after none
+/// is the caller's.
 pub fn check(prepared: *const Prepared, route: agent.auxiliary.Route, io: std.Io, cancellation: *agent.CompletionCancellation) Outcome {
+    const outcome = ask(prepared, route, io, cancellation);
+    if (outcome != .check or outcome.check.verdict != .DONE) return outcome;
+    return ask(prepared, route, io, cancellation);
+}
+
+fn ask(prepared: *const Prepared, route: agent.auxiliary.Route, io: std.Io, cancellation: *agent.CompletionCancellation) Outcome {
     var masked = route;
     masked.redaction = .{ .context = @constCast(prepared), .apply_fn = maskSentCredential };
     var outcome = agent.auxiliary.call(masked, .{
@@ -544,19 +553,25 @@ test "an answer is its last two lines, and anything else is no answer" {
 const FakeTransport = struct {
     status: u16 = 200,
     response: []const u8 = "",
+    /// What it answers from the second call on, when that is something else.
+    then: ?[]const u8 = null,
     failure: ?agent.CompletionTransportError = null,
+    /// Cancelled while the answer to this call is on its way.
+    cancelled_call: usize = 0,
     calls: usize = 0,
     body: [8192]u8 = undefined,
     body_len: usize = 0,
 
-    fn perform(context: ?*anyopaque, http: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+    fn perform(context: ?*anyopaque, http: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *FakeTransport = @ptrCast(@alignCast(context.?));
         self.calls += 1;
+        if (self.calls == self.cancelled_call) @constCast(cancellation).request();
         @memcpy(self.body[0..http.body.len], http.body);
         self.body_len = http.body.len;
         if (self.failure) |failure| return failure;
-        @memcpy(buffer[0..self.response.len], self.response);
-        return .{ .status = self.status, .body = buffer[0..self.response.len] };
+        const response = if (self.calls > 1) self.then orelse self.response else self.response;
+        @memcpy(buffer[0..response.len], response);
+        return .{ .status = self.status, .body = buffer[0..response.len] };
     }
 
     fn run(self: *FakeTransport, prepared: *const Prepared) !Outcome {
@@ -586,7 +601,7 @@ fn streamed(comptime text: []const u8, comptime stop: []const u8) []const u8 {
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ stop ++ "\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n";
 }
 
-test "a check asks once, with its own budget and no reasoning, and masks the key it sent" {
+test "a check asks with its own budget and no reasoning, and masks the key it sent" {
     var prepared = try testPrepared();
     defer prepared.deinit();
     var fake: FakeTransport = .{ .response = streamed("Reason: key fixture-access\\nVerdict: ASK", "end_turn") };
@@ -602,6 +617,30 @@ test "a check asks once, with its own budget and no reasoning, and masks the key
     try testing.expectEqualStrings(prepared.message, sent.get("messages").?.array.items[0].object.get("content").?.string);
     try testing.expectEqual(@as(i64, max_output_tokens), sent.get("max_tokens").?.integer);
     try testing.expectEqualStrings("disabled", sent.get("thinking").?.object.get("type").?.string);
+}
+
+test "done is asked again and the second answer stands, and nothing else is asked twice" {
+    var prepared = try testPrepared();
+    defer prepared.deinit();
+    const done = comptime streamed("Reason: all there\\nVerdict: DONE", "end_turn");
+    const unfinished = comptime streamed("Reason: 4 are missing\\nVerdict: CONTINUE", "end_turn");
+    for ([_]struct { fake: FakeTransport, verdict: ?Verdict, reason: []const u8 = "", failure: Failure = .unanswered, calls: usize }{
+        .{ .fake = .{ .response = done, .then = comptime streamed("Reason: still there\\nVerdict: DONE", "end_turn") }, .verdict = .DONE, .reason = "still there", .calls = 2 },
+        .{ .fake = .{ .response = done, .then = unfinished }, .verdict = .CONTINUE, .reason = "4 are missing", .calls = 2 },
+        .{ .fake = .{ .response = done, .then = comptime streamed("It is done.", "end_turn") }, .verdict = null, .calls = 2 },
+        .{ .fake = .{ .response = done, .cancelled_call = 2 }, .verdict = null, .failure = .cancelled, .calls = 2 },
+        .{ .fake = .{ .response = unfinished, .then = done }, .verdict = .CONTINUE, .reason = "4 are missing", .calls = 1 },
+        .{ .fake = .{ .response = comptime streamed("Reason: which one\\nVerdict: ASK", "end_turn"), .then = done }, .verdict = .ASK, .reason = "which one", .calls = 1 },
+        .{ .fake = .{ .response = comptime streamed("Reason: called off\\nVerdict: BLOCKED", "end_turn"), .then = done }, .verdict = .BLOCKED, .reason = "called off", .calls = 1 },
+    }) |case| {
+        var fake = case.fake;
+        const outcome = try fake.run(&prepared);
+        try testing.expectEqual(case.calls, fake.calls);
+        if (case.verdict) |verdict| {
+            try testing.expectEqual(verdict, outcome.check.verdict);
+            try testing.expectEqualStrings(case.reason, outcome.check.reason());
+        } else try testing.expectEqual(case.failure, outcome.failed);
+    }
 }
 
 test "what may pass by itself can be asked again, and what the provider turned down cannot" {
