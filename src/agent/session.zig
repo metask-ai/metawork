@@ -5988,9 +5988,16 @@ pub const Session = struct {
         }
     }
 
+    /// Every callback of a Run goes back to Core through here, and only once
+    /// Core has each abort under way: a stop or a close wakes the callback
+    /// before it sends its abort, and Core, not knowing of it yet, would ask
+    /// the model again with the failed tool or the cancelled request. Core's
+    /// abort takes no lock that is held during a callback, and whoever owes
+    /// one sends it without waiting for callbacks, so this wait always ends.
     fn releaseCoreCallback(self: *Session) void {
         self.lock();
         defer self.unlock();
+        while (self.abort_calls_in_progress != 0) self.wait();
         std.debug.assert(self.active_refs > 0);
         std.debug.assert(self.active_callback_refs > 0);
         self.active_refs -= 1;

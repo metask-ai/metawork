@@ -2814,15 +2814,7 @@ fn callWaitingTool(tool: wire.HostToolV1, arguments: []const u8, session: *FakeS
         .session_id = sdk.bytesView(session.session_id[0..session.session_id_len]),
         .job_id = sdk.bytesView(""),
     }, sdk.bytesView(arguments), &result);
-    if (status == wire.HOST_FAILED) {
-        // Only the end of its Run fails this call, and the wait is woken
-        // before the abort reaches Core.
-        session.lock();
-        defer session.unlock();
-        while (!session.allow_finish and !session.abort_requested) session.wait();
-        return true;
-    }
-    if (status != wire.HOST_OK) return false;
+    if (status != wire.HOST_OK) return status == wire.HOST_FAILED;
     const text = sdk.borrowedBytes(.{ .ptr = result.ptr, .len = result.len }) catch return false;
     var buffer: [8 * 1024]u8 = undefined;
     const event = std.fmt.bufPrint(&buffer, "{{\"text_chunk\":{f}}}", .{std.json.fmt(text, .{})}) catch return false;
@@ -4313,7 +4305,7 @@ fn emitPermissionProvenance(
     return callback(session.callbacks.ctx, &run, sdk.bytesView(writer.buffered())) == wire.EVENT_CONTINUE;
 }
 
-fn permissionRequestJson(
+pub fn permissionRequestJson(
     storage: []u8,
     session_id: []const u8,
     run_id: u64,
