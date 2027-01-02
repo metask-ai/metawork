@@ -34,6 +34,41 @@ export function goalNoteMessageId(
     : "goal.note.unsupported";
 }
 
+/**
+ * What a draft begins with whose words are the goal, whatever they are. One
+ * typed as `/goal ` may still be a command: `/goal stop` ends the goal.
+ */
+export const goalTagText = "/goal set ";
+
+/**
+ * A draft's words beside the goal's tag, which stands for the command. Null
+ * where the draft does not begin with it, or nothing follows it yet.
+ */
+export function goalWords(draft: string): string | null {
+  return draft.match(/^\s*\/goal\s(?:\s*set\s)?([\s\S]*)$/i)?.[1] ?? null;
+}
+
+/** The draft with other words: beside the same tag, where it has one. */
+export function withGoalWords(draft: string, words: string): string {
+  if (goalWords(draft) === null) return words;
+  const literal = /^\s*\/goal\s+set\s/i.test(draft) || /^set\s/i.test(words);
+  return (literal ? goalTagText : "/goal ") + words;
+}
+
+/** The goal a sent message set, as the Host reads it; null for any other. */
+export function sentGoal(text: string): string | null {
+  return text.match(/^\/goal (\s*\S[\s\S]*)$/)?.[1] ?? null;
+}
+
+/** A sent message's text as the draft that sends the same again. */
+export function sentTextDraft(text: string): string {
+  const goal = sentGoal(text);
+  const again = goal === null ? null : parseGoalCommand(text);
+  return again && (again.kind !== "set" || again.text !== text)
+    ? goalTagText + goal
+    : text;
+}
+
 const elsewhere =
   /^(?:view|status|help|pause|block|blocked|edit(?:\s[\s\S]*)?|budget(?:\s+(?:[\d.,_]+[km]?|none|off|clear))?|run\s+\d+)$/i;
 

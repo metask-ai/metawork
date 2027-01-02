@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import type { TaskGoalView, TaskView } from "../../contracts/contracts.ts";
-import { useI18n } from "../../i18n/context.ts";
+import { useI18n, type MessageId } from "../../i18n/context.ts";
 
 export type GoalAction = "pause" | "resume" | "end";
 
@@ -45,35 +45,47 @@ export function GoalLine({
   since,
   canContinue,
   disabled,
+  editable,
   onControl,
+  onEdit,
 }: {
   goal: TaskGoalView;
   /** When the time was read, while a turn goes on and it still grows. */
   since: number | null;
   canContinue: boolean;
   disabled: boolean;
+  /** Nothing is being written that the goal's words would take the place of. */
+  editable: boolean;
   onControl: (action: GoalAction) => Promise<boolean>;
+  onEdit: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [pending, setPending] = useState(false);
   const minutes = useMinutes(goal.elapsedMs, since);
   const working = goal.state === "active" || goal.state === "files";
+  const oneAtATime = async (act: () => Promise<unknown>) => {
+    setPending(true);
+    try {
+      await act();
+    } finally {
+      setPending(false);
+    }
+  };
+  // Without a turn under way there is none to speak of.
+  const labels: Record<GoalAction, MessageId> = {
+    pause: since === null ? "goal.pause_now" : "goal.pause",
+    resume: "goal.resume",
+    end: since === null ? "goal.end_now" : "goal.end",
+  };
   const act = (action: GoalAction, icon: "pause" | "play" | "close") => (
     <Button
       type="button"
       variant="ghost"
       size="icon"
-      aria-label={t(`goal.${action}`)}
-      title={t(`goal.${action}`)}
+      aria-label={t(labels[action])}
+      title={t(labels[action])}
       disabled={disabled || pending}
-      onClick={async () => {
-        setPending(true);
-        try {
-          await onControl(action);
-        } finally {
-          setPending(false);
-        }
-      }}
+      onClick={() => oneAtATime(() => onControl(action))}
     >
       <Icon name={icon} />
     </Button>
@@ -112,6 +124,17 @@ export function GoalLine({
             ? act("resume", "play")
             : (working || goal.state === "ask" || goal.state === "declined") &&
               act("pause", "pause")}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("goal.edit")}
+            title={t("goal.edit")}
+            disabled={disabled || pending || !editable}
+            onClick={() => oneAtATime(onEdit)}
+          >
+            <Icon name="edit" />
+          </Button>
           {act("end", "close")}
         </div>
       )}

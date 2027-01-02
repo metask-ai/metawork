@@ -1,4 +1,5 @@
 import type { RunManifest, RunView } from "../../contracts/contracts.ts";
+import { sentGoal } from "../../contracts/goal-command.ts";
 import { runMessage } from "../../stores/run-input.ts";
 
 /**
@@ -19,7 +20,7 @@ export function railEntries(manifest: readonly RunManifest[]): RailEntry[] {
     .map((run, index) => ({
       runId: run.id,
       turn: index + 1,
-      excerpt: run.excerpt,
+      excerpt: run.excerpt && (sentGoal(run.excerpt) ?? run.excerpt),
       submittedAtUnixMs: run.submittedAtUnixMs,
     }));
 }

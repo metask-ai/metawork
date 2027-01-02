@@ -664,6 +664,7 @@ function VideoGallery({
         className="reply-video-group"
         tile={coverFor}
       />
+      {viewer && <span hidden data-media-in-use="" />}
       {viewer && (
         <Dialog.Root
           open={viewer === "open"}

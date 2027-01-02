@@ -1,4 +1,5 @@
 import type { InputSizeLimit, TaskSummary } from "../../contracts/contracts.ts";
+import { goalWords } from "../../contracts/goal-command.ts";
 import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import { MessageQuotes } from "../../components/QuoteCard.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -6,7 +7,7 @@ import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { MessageInfoBar } from "./MessageInfoBar.tsx";
 import { StartingLine } from "./RunProcess.tsx";
 import {
-  MessageText,
+  SentText,
   SkillMessageBody,
   UserInputMessage,
 } from "./UserInputMessage.tsx";
@@ -135,7 +136,9 @@ export function LocalSubmissionMessage({
           }}
         />
       ) : (
-        <MessageText>{entry.draft.text}</MessageText>
+        <SentText goal={goalWords(entry.draft.text)}>
+          {entry.draft.text}
+        </SentText>
       )}
       {entry.draft.kind === "multimodal" &&
         entry.draft.attachments.map((attachment) => (

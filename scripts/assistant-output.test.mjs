@@ -8,6 +8,10 @@ import {
   deriveTaskReadingPlan,
   localReadingAnchor,
 } from "../frontend/src/features/tasks/assistant-output.ts";
+import {
+  goalStretches,
+  goalStretchStart,
+} from "../frontend/src/features/tasks/goal-stretch.ts";
 
 function input(id, afterOutputCount) {
   return {
@@ -1007,4 +1011,218 @@ test("a user interjection stays visible before the single completed fold", () =>
   );
   assert.deepEqual(flowLabels(flow[1].entries), [[0], "group", [1], "group"]);
   assert.equal(flow[2].parts[0].content, "Ready");
+});
+
+// Turns the Task went through by itself toward its goal (goal-stretch.ts).
+
+const goalRound = (id, overrides = {}) =>
+  projectedRun(id, {
+    input: { kind: "goal" },
+    elapsedMs: "1000",
+    ...overrides,
+  });
+const goalTurn = (id, overrides = {}) =>
+  projectedRun(id, { elapsedMs: "5000", ...overrides });
+const failed = { phase: "failed", terminal: { outcome: "failed" } };
+const working = { phase: "running", terminal: null, elapsedMs: null };
+function stretchesOf(
+  task,
+  { parted = () => false, partial = false, inUse = null } = {},
+) {
+  const cache = new WeakMap();
+  const plans = new WeakMap();
+  const read = (next = task) =>
+    goalStretches(
+      deriveTaskReadingPlan({ inputSubmissions: [], ...next }, [], plans).runs,
+      { parted, partial, inUse, cache },
+    );
+  return { read, stretches: read() };
+}
+const members = (stretches) =>
+  [...new Set(stretches.values())].map((stretch) =>
+    stretch.plans.map(({ run }) => run.id).join("+"),
+  );
+
+test("rounds read on from the turn before them until the user says something or one does not end well", () => {
+  const queued = {
+    input: { kind: "text", text: "wait", redacted: false },
+    state: "cancelled",
+    queue: null,
+    submission: {
+      operationId: "q",
+      anchorRunId: "2",
+      afterOutputCount: 1,
+      presentationOrder: "9",
+    },
+  };
+  const inserted = {
+    additionalInputs: [{ ...positionedInput("1", 0, "2"), state: "adopted" }],
+  };
+  for (const [name, task, expected, options] of [
+    ["one turn", { runs: [goalTurn("1")] }, []],
+    [
+      "rounds",
+      { runs: [goalTurn("1"), goalRound("2"), goalRound("3")] },
+      ["1+2+3"],
+    ],
+    [
+      "one still works",
+      { runs: [goalTurn("1"), goalRound("2", working)] },
+      ["1+2"],
+    ],
+    [
+      "another message",
+      { runs: [goalTurn("1"), goalRound("2"), goalTurn("3"), goalRound("4")] },
+      ["1+2", "3+4"],
+    ],
+    [
+      "said in a round",
+      {
+        runs: [
+          goalTurn("1"),
+          goalRound("2"),
+          goalRound("3", inserted),
+          goalRound("4"),
+          goalRound("5"),
+        ],
+      },
+      ["1+2", "4+5"],
+    ],
+    [
+      "a stopped message under a round",
+      {
+        runs: [goalTurn("1"), goalRound("2"), goalRound("3"), goalRound("4")],
+        inputSubmissions: [queued],
+      },
+      ["1+2", "3+4"],
+    ],
+    [
+      "a failed round, and the retry of it",
+      {
+        runs: [
+          goalTurn("1"),
+          goalRound("2", failed),
+          goalRound("3", { input: { kind: "retry" } }),
+          goalRound("4"),
+        ],
+      },
+      ["1+2", "3+4"],
+    ],
+    [
+      "written elsewhere",
+      { runs: [goalTurn("1"), goalRound("2"), goalRound("3")] },
+      ["2+3"],
+      { parted: (id) => id === "1" },
+    ],
+  ])
+    assert.deepEqual(
+      members(stretchesOf(task, options).stretches),
+      expected,
+      name,
+    );
+});
+
+test("a stretch tells the time of the turns it folds, and none where some are not loaded", () => {
+  const runs = [goalTurn("1"), goalRound("2")];
+  const time = (next, options) =>
+    stretchesOf({ runs: next }, options).stretches.get("1").elapsedMs;
+  assert.equal(time(runs), 6000n);
+  assert.equal(time([...runs, goalRound("3", working)]), 6000n);
+  assert.equal(time([...runs, goalRound("3", failed)]), 6000n);
+  assert.equal(time([goalTurn("1", { elapsedMs: null }), runs[1]]), null);
+  assert.equal(time(runs, { partial: true }), null);
+  // Nothing new, and nothing is drawn again.
+  const { stretches, read } = stretchesOf({ runs });
+  assert.ok(read().get("2") === stretches.get("2"), "the same stretch");
+});
+
+test("what the turns handed over reads after the last reply, a file once, as it was left last", () => {
+  const file = (id, displayPath, order = "3") => ({
+    id,
+    displayPath,
+    kind: "file",
+    anchor: { afterOutputCount: 1, presentationOrder: order },
+    sizeBytes: "9",
+    redacted: false,
+  });
+  const first = goalTurn("1", {
+    media: [file("t1", "table.xlsx"), image("shot", 1, "4")],
+  });
+  const second = goalRound("2", {
+    media: [file("t2", "table.xlsx"), file("n", "notes.md", "4")],
+  });
+  const flowOf = (...last) =>
+    stretchesOf({ runs: [first, second, ...last] }).stretches.get("1").flow;
+  const owners = (flow) =>
+    flow
+      .find((entry) => entry.kind === "outputs")
+      .outputs.map((one) => one.runId);
+  const done = flowOf();
+  assert.deepEqual(flowLabels(done), [
+    [0],
+    "images:shot",
+    "file:t2+n",
+    "supplement",
+  ]);
+  assert.equal(done[1].run.id, "1");
+  assert.deepEqual(owners(done), ["2", "2"]);
+  // While the next round works they stay below what it does.
+  const next = flowOf(
+    goalRound("3", { ...working, output: output({ provisional: "On it" }) }),
+  );
+  assert.deepEqual(flowLabels(next), [
+    [0],
+    "supplement",
+    "images:shot",
+    "file:t2+n",
+  ]);
+  // They keep their identity, and so the reader's place among them.
+  const outputs = (flow) => flow.find((entry) => entry.kind === "outputs");
+  assert.equal(outputs(next).identity, outputs(done).identity);
+});
+
+test("a picture that is open stays under its turn, and moves with the others once it is not", () => {
+  const runs = [
+    goalTurn("1", { media: [image("a", 1, "3")] }),
+    goalRound("2", { media: [image("b", 1, "3")] }),
+    goalRound("3", { media: [image("c", 1, "3")] }),
+  ];
+  const read = (inUse) => {
+    const { flow, kept } = stretchesOf({ runs }, { inUse }).stretches.get("1");
+    return [
+      flowLabels(flow).filter((label) => String(label).includes(":")),
+      kept,
+    ];
+  };
+  assert.deepEqual(read(null), [["images:a", "images:b", "images:c"], null]);
+  // What read there with it stays as well: nothing around it changes.
+  const [moved, kept] = read("2");
+  assert.deepEqual(moved, ["images:c"]);
+  assert.equal(kept.runId, "2");
+  assert.deepEqual(
+    kept.media.map((entry) => entry.identity),
+    ["1:media:image", "2:media:image"],
+  );
+  assert.deepEqual(read("3"), read(null));
+});
+
+test("a stretch a page cuts is loaded down to where it began", () => {
+  const entry = (id, excerpt = "", phase = "completed") => ({
+    id,
+    excerpt,
+    phase,
+  });
+  const round = goalRound("5");
+  const start = (manifest, first = round) =>
+    goalStretchStart([...manifest, entry("5"), entry("6")], first);
+  assert.equal(start([entry("2", "a"), entry("3", "goal"), entry("4")]), "3");
+  // A retry has no words either, and the turn it retried ended the one before.
+  assert.equal(
+    start([entry("2", "a"), entry("3", "", "failed"), entry("4")]),
+    "4",
+  );
+  assert.equal(start([entry("4", "b", "failed")]), null);
+  assert.equal(start([]), null);
+  assert.equal(start([entry("4", "b")], goalTurn("5")), null);
+  assert.equal(goalStretchStart([entry("4", "b")], undefined), null);
 });

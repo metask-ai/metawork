@@ -1,5 +1,6 @@
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { goalWords, sentGoal } from "../../contracts/goal-command.ts";
 import { useI18n } from "../../i18n/context.ts";
 import {
   firstInsertableQueuedMessage,
@@ -10,7 +11,11 @@ import {
   sendingSummary,
   type QueuedMessage,
 } from "./message-queue.ts";
-import { composerInsertsQueued, type ComposerDraft } from "./slash.ts";
+import {
+  composerInsertsQueued,
+  draftSkillSelection,
+  type ComposerDraft,
+} from "./slash.ts";
 
 export type QueueAction = "insert" | "interrupt" | "edit" | "remove";
 
@@ -111,6 +116,7 @@ export function MessageQueue({
         // A retry holds no message to insert or edit; it only waits here
         // until its Run starts, and can be removed meanwhile.
         const retry = message.input.kind === "retry";
+        const goal = summary.skill === null ? sentGoal(summary.text) : null;
         return (
           <li
             key={message.submission.operationId}
@@ -120,13 +126,19 @@ export function MessageQueue({
             <div className="composer-queue-copy">
               {(retry || summary.text) && (
                 <p className="composer-queue-text">
-                  {retry ? t("run.retry") : summary.text}
+                  {retry ? t("run.retry") : (goal ?? summary.text)}
                 </p>
               )}
-              {(summary.skill !== null ||
+              {(goal !== null ||
+                summary.skill !== null ||
                 summary.quotes > 0 ||
                 summary.attachments > 0) && (
                 <p className="composer-queue-tags">
+                  {goal !== null && (
+                    <span className="composer-queue-tag">
+                      {t("goal.label")}
+                    </span>
+                  )}
                   {summary.skill !== null && (
                     <span className="composer-queue-tag">{summary.skill}</span>
                   )}
@@ -201,6 +213,8 @@ export function MessageQueue({
       })}
       {sending.map(({ operationId, draft: sent }) => {
         const summary = sendingSummary(sent);
+        const goal =
+          draftSkillSelection(sent) === null ? goalWords(summary.text) : null;
         return (
           <li
             key={operationId}
@@ -209,10 +223,17 @@ export function MessageQueue({
           >
             <div className="composer-queue-copy">
               {summary.text && (
-                <p className="composer-queue-text">{summary.text}</p>
+                <p className="composer-queue-text">{goal ?? summary.text}</p>
               )}
-              {(summary.quotes > 0 || summary.attachments > 0) && (
+              {(goal !== null ||
+                summary.quotes > 0 ||
+                summary.attachments > 0) && (
                 <p className="composer-queue-tags">
+                  {goal !== null && (
+                    <span className="composer-queue-tag">
+                      {t("goal.label")}
+                    </span>
+                  )}
                   {summary.quotes > 0 && (
                     <span className="composer-queue-tag">
                       {t("queue.quotes", { count: summary.quotes })}

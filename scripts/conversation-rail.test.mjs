@@ -744,3 +744,222 @@ test("a security epoch keeps where a Task was read and the Run it is anchored in
   assert.ok(memory.toolDisclosure.get("1:6").has("tool-1"));
   assert.equal(current(), 1);
 });
+
+const goalRound = (id) => ({
+  ...runView(id),
+  submission: null,
+  input: { kind: "goal" },
+});
+const ended = (run, response = `reply ${run.id}`, extra = {}) => ({
+  ...run,
+  phase: "completed",
+  activity: null,
+  elapsedMs: "60000",
+  terminal: {
+    outcome: "completed",
+    cause: null,
+    diagnosticDisposition: "absent",
+    recordingIncomplete: false,
+    feedback: { guidance: "none", reason: null },
+    environmentFault: null,
+    modelError: null,
+    executionLoss: null,
+  },
+  output: {
+    commentary: [],
+    response,
+    responseKind: "final",
+    provisional: "",
+    redacted: false,
+    provisionalRedacted: false,
+  },
+  ...extra,
+});
+const replies = () =>
+  [...document.querySelectorAll(".agent-response")].map(
+    (reply) => reply.textContent,
+  );
+const line = () => document.querySelector(".run-process-header");
+
+test("rounds toward a goal read as one: a line folds the ones before the last, and stays where the reader is", () => {
+  const memory = createTaskReadingMemory();
+  const manifest = ["5", "6", "7", "8"].map((id, at) => ({
+    ...manifestEntry(id, at ? "" : "/goal Sum up"),
+    phase: "completed",
+  }));
+  const { history } = historyRecorder();
+  const show = (runs) =>
+    withI18n(
+      createElement(
+        TaskContent,
+        contentProps(
+          { ...taskView("1", ["5"]), runs, currentRunId: runs.at(-1).id },
+          manifest.slice(0, runs.length),
+          { ...history, available: false },
+          { memory },
+        ),
+      ),
+    );
+  const first = ended(runView("5"));
+  const view = render(show([first]));
+  assert.deepEqual(replies(), ["reply 5"]);
+  assert.ok(line() === null, "a turn by itself has no line");
+
+  // The next round folds it, and each turn is still found by its Run.
+  view.rerender(show([first, ended(goalRound("6"))]));
+  assert.deepEqual(replies(), ["reply 6"]);
+  assert.equal(line().textContent, "Completed · 2:00");
+  assert.equal(line().getAttribute("aria-expanded"), "false");
+  assert.deepEqual(
+    [...document.querySelectorAll("[data-run-id]")].map(
+      (run) => run.dataset.runId,
+    ),
+    ["5", "6"],
+  );
+  fireEvent.click(line());
+  assert.deepEqual(replies(), ["reply 5", "reply 6"]);
+  // What the user did with the line holds for the rounds that come.
+  view.rerender(show([first, ended(goalRound("6")), ended(goalRound("7"))]));
+  assert.deepEqual(replies(), ["reply 5", "reply 6", "reply 7"]);
+  fireEvent.click(line());
+  assert.deepEqual(replies(), ["reply 7"]);
+  // Closed while a round works, that is of the ones it folds. What the user
+  // opens in the one that works is not folded away as it ends.
+  const last = (eighth) =>
+    show([first, ended(goalRound("6")), ended(goalRound("7")), eighth]);
+  view.rerender(last(goalRound("8")));
+  fireEvent.click(line());
+  fireEvent.click(line());
+  view.rerender(last(ended(goalRound("8"))));
+  assert.deepEqual(replies(), ["reply 8"]);
+  view.rerender(last(goalRound("8")));
+  memory.processDisclosure.set("1:8:opened", true);
+  view.rerender(last(ended(goalRound("8"))));
+  assert.deepEqual(replies(), ["reply 5", "reply 6", "reply 7", "reply 8"]);
+  // Each reply that is open can be copied by itself.
+  assert.equal(
+    document.querySelectorAll(".run-assistant-output .message-info-copy")
+      .length,
+    4,
+  );
+  cleanup();
+
+  // A reply that is being read is not folded away, nor after coming back.
+  memory.processDisclosure.clear();
+  memory.reading.set("1", {
+    scrollTop: 40,
+    followingLatest: false,
+    anchor: { runId: "5", entryId: "5:output:0", offset: 0 },
+  });
+  const back = render(show([first, ended(goalRound("6"))]));
+  assert.deepEqual(replies(), ["reply 5", "reply 6"]);
+  memory.reading.delete("1");
+  back.rerender(show([first, ended(goalRound("6")), ended(goalRound("7"))]));
+  assert.deepEqual(replies(), ["reply 5", "reply 6", "reply 7"]);
+});
+
+test("what a folded round left for the user stays on screen", () => {
+  const task = {
+    ...taskView("1", []),
+    runs: [ended(runView("5")), ended(goalRound("6"))],
+    uiHistory: [
+      {
+        runId: "5",
+        requestId: "1",
+        order: "1",
+        afterOutputCount: 0,
+        kind: "permission",
+        state: "denied",
+        answeredBy: "policy",
+        permission: { toolName: "Bash" },
+      },
+    ],
+  };
+  const { history } = historyRecorder();
+  render(
+    withI18n(
+      createElement(
+        TaskContent,
+        contentProps(
+          task,
+          [manifestEntry("5"), manifestEntry("6", "")],
+          history,
+          {
+            renderRunSupplement: ({ runId }) =>
+              runId === "5" ? createElement("p", { id: "card" }, "card") : null,
+          },
+        ),
+      ),
+    ),
+  );
+  assert.equal(line().getAttribute("aria-expanded"), "false");
+  const first = document.querySelector('[data-run-id="5"]');
+  assert.equal(first.querySelectorAll("#card").length, 1);
+  assert.equal(
+    first.querySelectorAll('[data-reading-id="5:permission-denied:1"]').length,
+    1,
+  );
+  assert.deepEqual(replies(), ["reply 6"]);
+});
+
+test("a goal's rounds are loaded down to where they began, and no time is told before", () => {
+  const manifest = ["4", "5", "6", "7"].map((id, at) => ({
+    ...manifestEntry(id, at < 2 ? `message ${id}` : ""),
+    phase: "completed",
+  }));
+  const { calls, history } = historyRecorder();
+  const show = (runs) =>
+    withI18n(
+      createElement(
+        TaskContent,
+        contentProps({ ...taskView("1", []), runs }, manifest, history),
+      ),
+    );
+  const rounds = [ended(goalRound("6")), ended(goalRound("7"))];
+  const view = render(show(rounds));
+  assert.deepEqual(calls, [["request", "5"]]);
+  assert.equal(line().textContent, "Completed");
+  view.rerender(show([ended(runView("5")), ...rounds]));
+  assert.equal(line().textContent, "Completed · 3:00");
+  assert.equal(calls.length, 1);
+});
+
+test("what a page brings along of an earlier goal is loaded only once the reader goes up, or a jump ends there", () => {
+  // Two goals of three turns each, then a message.
+  const ids = ["1", "2", "3", "4", "5", "6", "7"];
+  const manifest = ids.map((id) => ({
+    ...manifestEntry(
+      id,
+      ["2", "3", "5", "6"].includes(id) ? "" : `message ${id}`,
+    ),
+    phase: "completed",
+  }));
+  const run = (id) =>
+    ended(["2", "3", "5", "6"].includes(id) ? goalRound(id) : runView(id));
+  const { calls, history } = historyRecorder();
+  const show = (from, extra = {}) =>
+    withI18n(
+      createElement(
+        TaskContent,
+        contentProps(
+          { ...taskView("1", []), runs: ids.slice(ids.indexOf(from)).map(run) },
+          manifest,
+          { ...history, ...extra },
+        ),
+      ),
+    );
+  const view = render(show("6"));
+  assert.deepEqual(calls, [["request", "4"]]);
+  view.rerender(show("3"));
+  assert.equal(calls.length, 1);
+  // A jump further up that is called off leaves what it reached whole.
+  fireEvent.click(screen.getAllByRole("option")[0]);
+  assert.deepEqual(calls.at(-1), ["request", "1"]);
+  view.rerender(show("2", { loading: true }));
+  fireEvent.wheel(document.querySelector(".ai-conversation-viewport"), {
+    deltaY: 10,
+  });
+  assert.deepEqual(calls.at(-1), ["release", "1", "3"]);
+  view.rerender(show("2"));
+  assert.deepEqual(calls.at(-1), ["request", "1"]);
+});

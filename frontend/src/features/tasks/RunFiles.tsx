@@ -8,6 +8,7 @@ import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
+import type { TurnOutput } from "./assistant-output.ts";
 import { FileCard, fileName } from "./FileCard.tsx";
 import { ReplyAudioGroup, type ReplyAudioItem } from "./ReplyAudio.tsx";
 import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
@@ -52,7 +53,8 @@ export function RunFiles({
 }: {
   taskId: string;
   runId: string;
-  outputs: readonly OutputView[];
+  /** Of `runId`, unless one names an earlier turn. */
+  outputs: readonly TurnOutput[];
   enabled: boolean;
   describe?: FileDescriber;
   load?: FilePreviewLoader;
@@ -69,15 +71,19 @@ export function RunFiles({
   const focused = useRef<string | null>(null);
   const identity = JSON.stringify([
     taskId,
-    runId,
     outputs
       .filter(described)
-      .map((output) => [output.id, output.displayPath, output.contentVersion]),
+      .map((output) => [
+        output.id,
+        output.runId ?? runId,
+        output.displayPath,
+        output.contentVersion,
+      ]),
   ]);
-  const targetOf = (output: OutputView): FileTarget => ({
+  const targetOf = (output: TurnOutput): FileTarget => ({
     kind: "output",
     taskId,
-    runId,
+    runId: output.runId ?? runId,
     outputId: output.id,
   });
 
@@ -89,11 +95,7 @@ export function RunFiles({
     }
     const ask = describe;
     let controller: AbortController | null = null;
-    const [task, run, rows] = JSON.parse(identity) as [
-      string,
-      string,
-      [string][],
-    ];
+    const [task, rows] = JSON.parse(identity) as [string, [string, string][]];
     if (rows.length === 0) return;
     async function describeAll() {
       const current = (controller = new AbortController());
@@ -102,8 +104,8 @@ export function RunFiles({
         { asked: string; result: FileDescriptionResult }
       >();
       for (const row of rows) {
-        const [outputId] = row;
-        const asked = JSON.stringify([task, run, ...row]);
+        const [outputId, run] = row;
+        const asked = JSON.stringify([task, ...row]);
         const earlier = held.current?.get(outputId);
         if (earlier?.asked === asked && earlier.result.state === "ready") {
           next.set(outputId, earlier);
