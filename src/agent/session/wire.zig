@@ -138,6 +138,10 @@ pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
             // Once a Session had a goal, every Run in it reports the goal's
             // usage as it ends. Product counts rounds, not usage.
             .goal_updated,
+            // How long a request has waited. `run_state` and `retry_notice`
+            // say that it is being retried.
+            .wait_notice,
+            .retry_attempt,
             => .dropped,
             else => null,
         },
@@ -218,6 +222,8 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .session_title_updated,
             .notification,
             .goal_updated,
+            .wait_notice,
+            .retry_attempt,
             => true,
             .environment_fault => |fault| validUtf8(&.{ fault.tool, fault.code, fault.detail }),
             .input_adopted => true,
@@ -503,6 +509,8 @@ test "opened extended observations decode and say how the Session treats them" {
         "{\"notification\":{\"message\":\"Older messages were dropped from the model's context without a summary.\"}}",
         "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Fix it\",\"display_label\":\"Fix it\",\"title_source\":\"auto\"}}",
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
+        "{\"wait_notice\":{\"seq\":1,\"active\":true,\"kind\":\"unreachable\",\"elapsed_ms\":2500,\"remaining_delay_ms\":1000,\"attempt\":2,\"max\":64,\"reason\":\"connection_failed\",\"leave_recovery_note\":false,\"outage_elapsed_ms\":2500}}",
+        "{\"retry_attempt\":{\"attempt\":2,\"max\":3,\"outage_elapsed_ms\":1150,\"reason\":\"stream_interrupted\"}}",
     }) |encoded| {
         var parsed = try decodeCoreEvent(std.testing.allocator, encoded);
         defer parsed.deinit();

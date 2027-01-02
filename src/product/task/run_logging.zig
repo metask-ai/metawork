@@ -19,7 +19,7 @@ fn interruption(run: *const state.RunRecord, cause: ?state.RunCause) Interruptio
 fn providerOrigin(category: agent.ModelError.Category) log.Origin {
     return switch (category) {
         .authentication, .permission, .payment_required, .rate_limited, .overloaded, .server_error, .stream_interrupted => .external_service,
-        .timeout, .connection => .environment,
+        .timeout, .connection, .unexpected_html => .environment,
         .context_window, .output_limit => .user,
         .invalid_request, .not_found => .internal,
         .unknown => .unknown,

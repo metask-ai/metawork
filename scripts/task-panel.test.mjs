@@ -7441,6 +7441,7 @@ test("both locales show provider error messages directly and follow Host collaps
     "connection",
     "stream_interrupted",
     "output_limit",
+    "unexpected_html",
     "unknown",
   ];
   const collapsedCases = [

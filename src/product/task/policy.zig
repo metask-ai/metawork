@@ -574,6 +574,10 @@ fn providerGuidance(detail: *const task_state.RunModelError) RunGuidance {
         // Connection failures have no server explanation; a Custom Provider
         // may also have a wrong request URL.
         .connection => if (detail.source == .custom_provider) .check_network_and_endpoint else .check_network,
+        // The network is there, and its own words already say that it may ask
+        // for a sign-in. Only a Custom Provider's request URL may also be one
+        // of a web page.
+        .unexpected_html => if (detail.source == .custom_provider) .check_network_and_endpoint else .none,
         // Nothing to fix on MetaWork's side: whether the turn may be
         // continued is the recovery decision's. Unknown means this failure
         // could not be classified at all, so it names no page either.
@@ -586,6 +590,11 @@ fn hasNonBlankText(value: ?[]const u8) bool {
     return std.mem.trim(u8, text, " \t\r\n").len != 0;
 }
 
+/// The codes Core gives its own timeouts. No service sent them.
+fn namedByCore(code: []const u8) bool {
+    return std.mem.eql(u8, code, "response_head_timeout") or std.mem.eql(u8, code, "response_body_timeout");
+}
+
 /// Core-authored transport failures keep low-level diagnostics behind the
 /// collapsed details disclosure; server-authored explanations stay inline.
 fn collapseProviderErrorDetails(detail: *const task_state.RunModelError) bool {
@@ -593,8 +602,10 @@ fn collapseProviderErrorDetails(detail: *const task_state.RunModelError) bool {
     return switch (view.category) {
         .connection, .stream_interrupted, .timeout => blk: {
             const has_server_http_error = if (view.http_status) |status| status >= 400 else false;
-            break :blk !(has_server_http_error or hasNonBlankText(view.code) or hasNonBlankText(view.type));
+            break :blk !(has_server_http_error or (hasNonBlankText(view.code) and !namedByCore(view.code.?)) or hasNonBlankText(view.type));
         },
+        // Core says this in its own words; of the page it keeps nothing.
+        .unexpected_html => true,
         .authentication,
         .permission,
         .payment_required,
@@ -1024,6 +1035,7 @@ test "model recovery advice respects the primary cause without granting replay a
         .{ .category = .timeout, .guidance = .none },
         .{ .category = .connection, .guidance = .check_network },
         .{ .category = .stream_interrupted, .guidance = .none },
+        .{ .category = .unexpected_html, .guidance = .none },
         .{ .category = .unknown, .guidance = .none },
     }) |case| {
         detail.detail.category = case.category;
@@ -1043,6 +1055,7 @@ test "provider feedback table covers source, category, first-party reason, and s
         code_present,
         code_masked,
         code_whitespace,
+        code_of_core,
         type_present,
         type_masked,
         type_whitespace,
@@ -1058,7 +1071,7 @@ test "provider feedback table covers source, category, first-party reason, and s
             for (all_explanations) |explanation| {
                 const http_status: ?u16 = switch (explanation) {
                     .none => null,
-                    .http_200, .code_present, .code_masked, .code_whitespace, .type_present, .type_masked, .type_whitespace => 200,
+                    .http_200, .code_present, .code_masked, .code_whitespace, .code_of_core, .type_present, .type_masked, .type_whitespace => 200,
                     .http_400 => 400,
                     .http_408 => 408,
                     .http_504 => 504,
@@ -1067,6 +1080,7 @@ test "provider feedback table covers source, category, first-party reason, and s
                     .code_present => "timeout_error",
                     .code_masked => "***",
                     .code_whitespace => "   \t ",
+                    .code_of_core => "response_body_timeout",
                     else => null,
                 };
                 const error_type: ?[]const u8 = switch (explanation) {
@@ -1102,14 +1116,16 @@ test "provider feedback table covers source, category, first-party reason, and s
                     .output_limit => .revise_instruction,
                     .rate_limited, .overloaded => .wait,
                     .connection => if (source == .custom_provider) .check_network_and_endpoint else .check_network,
+                    .unexpected_html => if (source == .custom_provider) .check_network_and_endpoint else .none,
                     .permission, .not_found, .invalid_request, .server_error, .timeout, .stream_interrupted, .unknown => .none,
                 };
                 const has_server_explanation = switch (explanation) {
                     .http_400, .http_408, .http_504, .code_present, .code_masked, .type_present, .type_masked => true,
-                    .none, .http_200, .code_whitespace, .type_whitespace => false,
+                    .none, .http_200, .code_whitespace, .code_of_core, .type_whitespace => false,
                 };
                 const expected_collapse = switch (category) {
                     .connection, .stream_interrupted, .timeout => !has_server_explanation,
+                    .unexpected_html => true,
                     else => false,
                 };
                 try std.testing.expectEqual(expected_guidance, feedback.guidance);
@@ -2118,15 +2134,15 @@ fn turnRecovery(task: *const task_state.Task, run: *const task_state.RunRecord) 
 /// Whether a failed request to the model service is what ended this turn, and
 /// one the same request may get past. Core says so of a limit, an overload or
 /// a server error (`retry`), since those may also mean a used-up quota; a
-/// lost connection says nothing against the request itself. A reason only the
-/// user's account can clear comes first.
+/// lost connection, or a web page in the answer's place, says nothing against
+/// the request itself. A reason only the user's account can clear comes first.
 fn retryable(run: *const task_state.RunRecord) bool {
     const terminal = task_state.productTerminalPayload(run) orelse return false;
     if (terminal.outcome != .failed or terminal.cause != .provider_failure) return false;
     const failure = terminal.model_error orelse return false;
     if (providerReason(failure)) |reason| if (reason.standsUntilAccountChanges()) return false;
     return switch (failure.detail.category) {
-        .timeout, .connection, .stream_interrupted => true,
+        .timeout, .connection, .stream_interrupted, .unexpected_html => true,
         .rate_limited, .overloaded, .server_error => failure.detail.retry == .retryable,
         .authentication, .payment_required, .permission, .not_found, .invalid_request, .context_window, .output_limit, .unknown => false,
     };
@@ -3953,7 +3969,7 @@ test "a request the model service failed is sent again, where the same request m
     for (std.enums.values(agent.ModelError.Category)) |category| for (std.enums.values(agent.ModelError.Retry)) |retry| {
         failure = try modelFailure(.custom_provider, category, retry, null);
         const expected: RecoveryDecision = switch (category) {
-            .timeout, .connection, .stream_interrupted => .retry,
+            .timeout, .connection, .stream_interrupted, .unexpected_html => .retry,
             .rate_limited, .overloaded, .server_error => if (retry == .retryable) .retry else plain,
             else => plain,
         };

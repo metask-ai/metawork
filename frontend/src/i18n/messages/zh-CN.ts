@@ -123,6 +123,8 @@ export const zhCN: Record<MessageId, string> = {
   "run.model_error.category.connection": "未能连接到模型服务。",
   "run.model_error.category.stream_interrupted": "接收模型回复时传输中断。",
   "run.model_error.category.output_limit": "这次回复达到了模型的输出限制。",
+  "run.model_error.category.unexpected_html":
+    "收到的是一个网页，不是模型的回复。当前网络可能需要先登录。",
   "run.model_error.category.unknown": "模型服务未能完成这次请求。",
   "run.recharge_prompt.title": "U 币余额不足",
   "run.recharge_prompt.description":
