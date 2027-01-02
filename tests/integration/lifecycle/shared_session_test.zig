@@ -1627,7 +1627,10 @@ const Stuck = struct {
     needs_folder: bool = false,
     /// Once AgentCore has taken the conversation back the file is in use
     /// (`Rig.holdCopy`).
-    hold_after_rewind: ?struct { rig: *Rig, id: *const [24]u8 } = null,
+    hold_after_rewind: ?Held = null,
+    /// The same once AgentCore has made the conversation: its directory is
+    /// there then, and nothing was saved in it.
+    hold_after_making: ?Held = null,
     /// How often one message of a shared copy was asked for.
     last_reads: std.atomic.Value(u32) = .init(0),
     /// Last messages wait for a quiet moment, as in the app (`Rig.waitsToRead`).
@@ -1647,6 +1650,7 @@ const Stuck = struct {
     /// How often a holder was asked to let go; taking that back is not counted.
     requests: std.atomic.Value(u32) = .init(0),
 
+    const Held = struct { rig: *Rig, id: *const [24]u8 };
     const RuntimePort = @typeInfo(@TypeOf(f.lifecycle.Runtime.runtimePort)).@"fn".return_type.?;
     const SessionPort = @FieldType(@typeInfo(Return(RuntimePort, "create_session_route")).error_union.payload, "session");
 
@@ -1867,6 +1871,9 @@ const Stuck = struct {
         var reads: u64 = 0;
         defer calls.end(call, reads);
         var route = try stuck.port.vtable.create_session_route(context, given);
+        // Where it could not be held, `Rig.letCopyGo` finds nothing and says so.
+        if (stuck.hold_after_making) |*held| held.rig.holdCopy(held.id) catch {};
+        stuck.hold_after_making = null;
         if (given.saved_session == .open) {
             reads = 1;
             calls.readWhole("to open it", .now(io, .awake));
@@ -8625,6 +8632,9 @@ test "a first turn that could not be saved in the shared directory is not forgot
     const task_id = try rig.create();
     const id = rig.binding(task_id).?.session_id;
     try rig.provider.hold();
+    // AgentCore saves a turn before it asks the model, and then as it goes on.
+    // None of this one is there when the directory becomes read-only.
+    stuck.hold_after_making = .{ .rig = &rig, .id = &id };
     const sent = try rig.host.control.sendInput("send-first", task_id, .{ .text = "Turn 01" });
     try std.testing.expectEqual(.accepted, sent.outcome);
     // The session is made, and its lock is there, before the model is asked.
@@ -8637,9 +8647,11 @@ test "a first turn that could not be saved in the shared directory is not forgot
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const directory = try rig.sessionDirectory(arena.allocator(), &id);
+    try rig.letCopyGo(&id);
     {
         try rig.setWritable(directory, false);
         defer rig.setWritable(directory, true) catch {};
+        try rig.expectSaved(&.{});
         try rig.provider.release();
         for (0..3_000) |_| {
             try rig.pass();
