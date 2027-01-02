@@ -632,7 +632,7 @@ test "only a continue Core refused before admission leaves its Session usable af
     }
 }
 
-test "a goal is given to Core before its Run is asked for, and one Core does not take asks for none" {
+test "a goal is given to Core for its Run and taken back after it, and one Core does not take asks for none" {
     for ([_]struct { status: u32, usable: bool }{
         .{ .status = wire.STATUS_OK, .usable = true },
         .{ .status = wire.STATUS_RESOURCE_LIMIT, .usable = true },
@@ -655,6 +655,7 @@ test "a goal is given to Core before its Run is asked for, and one Core does not
         const taken = case.status == wire.STATUS_OK;
         try std.testing.expectEqual(@intFromBool(taken), fake_core.goal_runs);
         try std.testing.expectEqualStrings(if (taken) "Sum up every file" else "", fake_core.goal);
+        try std.testing.expectEqual(if (taken) @as(?usize, 1) else null, fake_core.goal_cleared_after);
         try std.testing.expectEqual(if (taken) null else @as(?lifecycle.TerminalFailure, .abi_status), terminal.failure);
         // Nothing of it is in the Conversation, so nothing is there to take up.
         try std.testing.expectEqual(!taken and case.usable, terminal.refused_before_admission);

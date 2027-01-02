@@ -17,10 +17,11 @@ export type GoalNote =
   | "unsupported"
   /** There is no goal to end or go on with. */
   | "none"
-  /** Why the goal cannot go on: it does, the Task is at work, or its last
-   * turn is to be taken up from its own card first. */
+  /** Why the goal cannot go on: it does, the Task is at work, it waits for
+   * an answer, or its last turn is to be taken up from its own card first. */
   | "active"
   | "busy"
+  | "waiting"
   | "unfinished"
   | "failed";
 

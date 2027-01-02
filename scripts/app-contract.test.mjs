@@ -3038,9 +3038,12 @@ test("a goal is what the Host tells of it, and its rounds are Runs without a mes
   }
   for (const wrong of [
     null,
-    { ...goals[0], stopped: "done" },
+    { ...goals[0], state: "no_action" },
     { ...goals[0], runId: "1" },
-    { ...goals[0], rounds: -1 },
+    { ...goals[0], elapsedMs: "-1" },
+    // What is asked of the user is said, and nothing else has a reason.
+    { ...goals[0], reason: "x" },
+    { ...goals[0], state: "ask" },
   ]) {
     task.goal = wrong;
     assert.throws(() => decodeAppSnapshot(value));

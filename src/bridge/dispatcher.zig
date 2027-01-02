@@ -7246,6 +7246,7 @@ pub const Dispatcher = struct {
         const task_id = try handlers.parseWireId(parsed.value.taskId.value);
         if (task_id == 0) return error.InvalidBridgePayload;
         const accepted = (try self.requireProductControl()).controlTaskGoal(task_id, switch (parsed.value.action) {
+            .pause => .pause,
             .@"resume" => .@"resume",
             .end => .end,
         });

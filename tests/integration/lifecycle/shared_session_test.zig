@@ -6318,14 +6318,20 @@ test "a round toward a goal stays MetaWork's own after a restart, and the goal p
     const id = rig.binding(task_id).?.session_id;
     try rig.say(task_id, "Turn 01");
     try rig.say(task_id, "/goal Go on");
-    const stopped = struct {
-        fn by(task: *const state.Task, reason: state.Goal.Stop) bool {
+    const atRest = struct {
+        fn in(task: *const state.Task, where: state.Goal.State) bool {
             const goal = task.goal orelse return false;
-            return goal.stopped == reason and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and !Rig.reads(task);
+            return goal.state == where and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and !Rig.reads(task);
         }
-    }.by;
-    const began = std.Io.Timestamp.now(io, .awake);
-    while (!stopped(rig.task(task_id), .no_action)) try rig.passSince(began, task_id, "the round to end");
+    }.in;
+    // There is no model here to ask whether the goal is reached, so each round
+    // is the user's to begin.
+    var began = std.Io.Timestamp.now(io, .awake);
+    while (!atRest(rig.task(task_id), .unconfirmed)) try rig.passSince(began, task_id, "the first turn to end");
+    const set_by = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(rig.host.control.controlTaskGoal(task_id, .@"resume"));
+    began = .now(io, .awake);
+    while (Rig.latestRun(rig.task(task_id)) == set_by or !atRest(rig.task(task_id), .unconfirmed)) try rig.passSince(began, task_id, "the round to end");
     const round = Rig.latestRun(rig.task(task_id));
     try std.testing.expect(rig.runOf(task_id, round).input == .goal);
     try expectPages(&rig, task_id, &.{ "latest Turn 01 completed", "latest /goal Go on completed", "latest goal completed" });
@@ -6333,13 +6339,14 @@ test "a round toward a goal stays MetaWork's own after a restart, and the goal p
     // Its message is AgentCore's, so only its place says whose it is.
     try rig.expectAllOwn(task_id);
     try rig.restart();
+    try std.testing.expectEqual(.restarted, rig.task(task_id).goal.?.state);
     try rig.say(task_id, "Turn 02");
     try rig.expectAllOwn(task_id);
     try std.testing.expect(rig.runOf(task_id, round).input == .goal);
     try std.testing.expectEqual(.saved, rig.runOf(task_id, round).shared_copy);
     try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
-    // The goal went with the application.
-    try std.testing.expect(rig.task(task_id).goal == null);
+    // Only "continue" has it go on after a restart.
+    try std.testing.expectEqual(.restarted, rig.task(task_id).goal.?.state);
 
     // One written elsewhere sets none here.
     try rig.goOnElsewhere(&id, "/goal Turn 03");
@@ -6349,13 +6356,17 @@ test "a round toward a goal stays MetaWork's own after a restart, and the goal p
         }
     }.latest);
     const current = rig.task(task_id);
-    try std.testing.expect(current.goal == null);
-    // Had a goal still gone on here, it would now wait for the user.
-    const latest = Rig.latestRun(current);
-    current.goal = .{ .run_id = latest, .objective = try rig.host.control.allocator.dupe(u8, "Go on"), .judged_run_id = latest };
+    const goal = &current.goal.?;
+    try std.testing.expectEqual(set_by, goal.run_id);
+    try std.testing.expectEqualStrings("Go on", goal.objective);
+    // Did it still go on here, with its question under way, it would now wait
+    // for the user.
+    goal.state = .active;
+    goal.seen_run_id = Rig.latestRun(current);
+    goal.check = .{ .phase = .asking };
     try rig.say(task_id, "Turn 04");
     try std.testing.expect(current.durable.foreign_segments.items.len > 0);
-    try std.testing.expectEqual(.paused, current.goal.?.stopped.?);
+    try std.testing.expectEqual(.paused, current.goal.?.state);
     try std.testing.expect(rig.runOf(task_id, Rig.latestRun(current)).input == .text);
 }
 

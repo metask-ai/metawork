@@ -105,7 +105,7 @@ import {
   insertNotices,
   withdrawInputReasons,
   stopInputReasons,
-  goalStops,
+  goalStates,
   deleteInputReasons,
   executionRestartOutcomes,
   type DeleteInputResult,
@@ -5612,16 +5612,23 @@ function decodeTaskSharingRow(value: unknown, path: string): TaskSharingRow {
 function decodeTaskGoal(value: unknown, path: string): TaskGoalView {
   const item = object(value, path, [
     "objective",
-    "rounds",
-    "maxRounds",
-    "stopped",
+    "state",
+    "pausing",
+    "reason",
+    "elapsedMs",
     "resumable",
   ]);
+  const state = enumValue(item.state, `${path}.state`, goalStates);
+  const reason =
+    item.reason === null ? null : stringValue(item.reason, `${path}.reason`);
+  if ((reason !== null) !== (state === "ask" || state === "blocked"))
+    fail(`${path}.reason`, "a goal says why where it asks or cannot go on");
   return {
     objective: stringValue(item.objective, `${path}.objective`),
-    rounds: countValue(item.rounds, `${path}.rounds`),
-    maxRounds: countValue(item.maxRounds, `${path}.maxRounds`),
-    stopped: nullableEnum(item.stopped, `${path}.stopped`, goalStops),
+    state,
+    pausing: booleanValue(item.pausing, `${path}.pausing`),
+    reason,
+    elapsedMs: wireId(item.elapsedMs, `${path}.elapsedMs`),
     resumable: booleanValue(item.resumable, `${path}.resumable`),
   };
 }

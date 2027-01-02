@@ -1422,6 +1422,8 @@ pub const RunInputWire = struct {
     quotes: ?[]const QuoteWire = null,
     /// Only of a goal's round: the Run of the message that set the goal.
     goal_run_id: ?u64 = null,
+    /// Only of a message that set a goal, and only while that is open.
+    goal_open: ?bool = null,
 };
 
 pub const AttachmentWire = struct {
@@ -2069,6 +2071,7 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
             .argument_values = null,
             .attachments = null,
             .redacted = text.redacted,
+            .goal_open = if (text.goal_open) true else null,
         },
         .multimodal => |multimodal| input: {
             const items = try allocator.alloc(AttachmentWire, multimodal.attachments.len);
@@ -2102,6 +2105,7 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
                 .argument_values = null,
                 .attachments = items,
                 .redacted = multimodal.redacted,
+                .goal_open = if (multimodal.goal_open) true else null,
             };
         },
         .skill => |skill| input: {
@@ -3241,6 +3245,7 @@ fn restoreRunInput(
         ),
         .quotes = quotes,
         .redacted = wire.redacted,
+        .goal_open = wire.goal_open orelse false,
     } };
     if (std.mem.eql(u8, wire.kind, "multimodal")) {
         const wire_items = wire.attachments orelse return error.TaskStoreCorrupt;
@@ -3296,6 +3301,7 @@ fn restoreRunInput(
             .skill = skill,
             .quotes = quotes,
             .redacted = wire.redacted,
+            .goal_open = wire.goal_open orelse false,
         } };
     }
     if (!std.mem.eql(u8, wire.kind, "skill")) return error.TaskStoreCorrupt;
@@ -5337,6 +5343,9 @@ fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {
     const goal = std.mem.eql(u8, input.kind, "goal");
     if (goal != (input.goal_run_id != null)) return error.Invalid;
+    // Writing records it as true and leaves the field out otherwise.
+    if (input.goal_open) |open|
+        if (!open or input.skill_id != null or !oneOf(input.kind, &.{ "text", "multimodal" })) return error.Invalid;
     if (goal or std.mem.eql(u8, input.kind, "retry")) {
         if (input.text != null or input.skill_id != null or input.catalog_revision != null or
             input.invocation_name != null or input.display_name != null or
@@ -8373,6 +8382,34 @@ test "a goal's round is kept as a Run that names the message, and never as a wai
     runs[2].input = round;
     var submissions = [_]InputSubmissionWire{.{ .submission = .{ .operation_id = "goal-2-7", .received_at_unix_ms = null, .anchor_run_id = null, .after_output_count = 0 }, .input = round, .state = "waiting" }};
     task.input_submissions = &submissions;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+}
+
+test "a message that set a goal keeps the mark that it is open, and only such a message has one" {
+    var runs = [_]RunWire{reviewTestRun()};
+    runs[0].input = .{ .kind = "text", .text = "/goal x", .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false, .goal_open = true };
+    var task = reviewTestTask();
+    task.next_run_generation = runs[0].generation;
+    task.runs = &runs;
+    try validateTask(std.testing.allocator, task, testLimits());
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var restored = try restoreRun(projection, 1, runs[0]);
+    defer deinitRestoredRun(projection, &restored);
+    try std.testing.expect(restored.input.text.goal_open);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(runs[0].input, (try projectRun(arena.allocator(), &restored)).input);
+    // Once it is over, and in every row from before, there is none.
+    restored.input.text.goal_open = false;
+    try std.testing.expectEqual(null, (try projectRun(arena.allocator(), &restored)).input.goal_open);
+    const older = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, "{\"kind\":\"text\",\"text\":\"/goal x\",\"skill_id\":null,\"catalog_revision\":null,\"invocation_name\":null,\"display_name\":null,\"argument_values\":null,\"redacted\":false}", .{});
+    defer older.deinit();
+    try std.testing.expectEqual(null, older.value.goal_open);
+    runs[0].input.goal_open = false;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[0].input.goal_open = true;
+    runs[0].input.skill_id = "s";
     try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
 }
 

@@ -1987,22 +1987,37 @@ export const taskActionBlockers = [
 ] as const;
 export type TaskActionBlocker = (typeof taskActionBlockers)[number];
 
-export const goalStops = [
-  "no_action",
-  "limit",
+export const goalStates = [
+  /** A turn goes on, or whether it reached the goal is being asked. */
+  "active",
+  /** A video or an audio file is still being made. */
+  "files",
+  /** The user is asked for what `reason` says. */
+  "ask",
+  /** The user declined a step. */
+  "declined",
   "unfinished",
-  "pending",
+  "limit",
+  /** Nobody could tell whether it is reached. */
+  "unconfirmed",
+  /** It cannot be reached, or was called off, for `reason`. */
+  "blocked",
   "paused",
+  /** Paused because MetaWork ended meanwhile. */
+  "restarted",
+  "done",
 ] as const;
 
-/** What the Task works toward by itself, until the app closes. */
+/** What the Task works toward by itself. */
 export type TaskGoalView = {
   objective: string;
-  /** Rounds that began by themselves since the user last said to go on. */
-  rounds: number;
-  maxRounds: number;
-  /** Why it goes on no further; null while it does. */
-  stopped: (typeof goalStops)[number] | null;
+  state: (typeof goalStates)[number];
+  /** It goes no further once this turn is over. */
+  pausing: boolean;
+  reason: string | null;
+  /** What its turns took so far, the one under way included. */
+  elapsedMs: string;
+  /** Whether it goes on by itself once the user says so. */
   resumable: boolean;
 };
 

@@ -1149,8 +1149,9 @@ comptime {
     if (std.meta.fields(wire.CheckpointTerminalWire).len != 2) @compileError("Review history fixture coverage after CheckpointTerminalWire changes");
     if (std.meta.fields(wire.BindingWire).len != 4) @compileError("Review history fixture coverage after BindingWire changes");
     if (std.meta.fields(wire.OperationWire).len != 2) @compileError("Review history fixture coverage after OperationWire changes");
-    // goal_run_id is only in the input JSON of a goal's round, like quotes.
-    if (std.meta.fields(wire.RunInputWire).len != 11) @compileError("Review history fixture coverage after RunInputWire changes");
+    // goal_run_id is only in the input JSON of a goal's round, and goal_open
+    // in that of a message that set one, like quotes.
+    if (std.meta.fields(wire.RunInputWire).len != 12) @compileError("Review history fixture coverage after RunInputWire changes");
     // A message's quotes are kept in the JSON of its input or its row.
     if (std.meta.fields(wire.QuoteWire).len != 2) @compileError("Review history fixture coverage after QuoteWire changes");
     if (std.meta.fields(wire.AttachmentWire).len != 8) @compileError("Review history fixture coverage after AttachmentWire changes");

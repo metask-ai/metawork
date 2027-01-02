@@ -665,6 +665,7 @@ pub const RunInputRecord = union(enum) {
         value: []u8,
         quotes: []quote.Record = &.{},
         redacted: bool = false,
+        goal_open: bool = false,
     },
     skill: struct {
         skill_id: []u8,
@@ -682,7 +683,18 @@ pub const RunInputRecord = union(enum) {
         skill: ?SelectedSkillRecord = null,
         quotes: []quote.Record = &.{},
         redacted: bool = false,
+        goal_open: bool = false,
     },
+
+    /// Whether the goal this message set is still to be reached: after a
+    /// restart it is there again, paused. Null where no goal can be.
+    pub fn goalOpen(self: *RunInputRecord) ?*bool {
+        return switch (self.*) {
+            .text => |*text| &text.goal_open,
+            .multimodal => |*media| &media.goal_open,
+            .skill, .retry, .goal => null,
+        };
+    }
 
     /// What the message quotes. Nobody reads it as the user's own words:
     /// not a title, a search, a site the user wrote or an instruction.
@@ -932,28 +944,116 @@ pub const Goal = struct {
     pub const max_objective_codepoints = 4000;
     const prefix = "/goal ";
 
-    pub const Stop = enum {
-        /// A round used no tool: it may be done, or wait for an answer.
-        no_action,
-        limit,
-        /// A turn did not end well or was not saved, the user declined a
-        /// step, or something of theirs or the next round could not go out.
+    pub const State = enum {
+        /// A turn goes on, or whether its end reached the goal is being asked.
+        active,
+        /// A video or an audio file is still being made.
+        files,
+        /// Something only the user can give is missing (`answer` says what).
+        ask,
+        /// The user declined a step and has said nothing since.
+        declined,
+        /// A turn did not end well or was not saved, or a message or the next
+        /// round could not go out.
         unfinished,
-        /// A video or a background command is not over.
-        pending,
+        limit,
+        /// Nobody could tell whether the goal is reached.
+        unconfirmed,
+        /// It cannot be reached, or the user called it off (`answer`).
+        blocked,
         /// The user stopped, or the conversation went on elsewhere.
         paused,
+        /// MetaWork ended meanwhile.
+        restarted,
+        done,
+
+        /// It goes on by itself.
+        pub fn works(self: State) bool {
+            return self == .active or self == .files;
+        }
+
+        /// It waits for the user, and the list and a notification say so.
+        pub fn needsUser(self: State) bool {
+            return switch (self) {
+                .ask, .declined, .limit, .unconfirmed, .blocked => true,
+                .active, .files, .unfinished, .paused, .restarted, .done => false,
+            };
+        }
+
+        /// What the user says next has it go on. After the others only
+        /// "continue" does.
+        pub fn hearsUser(self: State) bool {
+            return switch (self) {
+                .ask, .declined, .unfinished, .limit, .unconfirmed => true,
+                .active, .files, .blocked, .paused, .restarted, .done => false,
+            };
+        }
+    };
+
+    /// Whether the goal is reached, in the model's words (`goal_check.zig`).
+    pub const Answer = struct {
+        /// As the model writes it.
+        pub const Verdict = enum { DONE, CONTINUE, ASK, BLOCKED };
+        pub const max_reason = 120;
+
+        verdict: Verdict,
+        reason_bytes: [max_reason * 4]u8,
+        reason_len: usize,
+
+        /// One line in the goal's language, without its full stop.
+        pub fn reason(self: *const Answer) []const u8 {
+            return self.reason_bytes[0..self.reason_len];
+        }
+    };
+
+    /// A step the user declined. Later ones are greater.
+    pub const Denial = struct {
+        run_id: u64 = 0,
+        request_id: u64 = 0,
+
+        pub fn after(self: Denial, other: Denial) bool {
+            return if (self.run_id == other.run_id) self.request_id > other.request_id else self.run_id > other.run_id;
+        }
+    };
+
+    /// What a waiting message of the user's means to the goal.
+    pub const Said = struct {
+        /// The goal had stopped for the user's word when this was said.
+        goes_on: bool = false,
+        /// The newest step declined before it.
+        heard: Denial = .{},
+    };
+
+    /// The question whether the goal is reached, asked of the turn
+    /// `seen_run_id` names.
+    pub const Check = struct {
+        phase: enum { none, wanted, asking } = .none,
+        /// Names one question, so a late answer never lands on another.
+        serial: u64 = 0,
+        unanswered: u8 = 0,
+        /// The model the user had chosen when it was asked.
+        model_revision: u64 = 0,
     };
 
     /// The Run of the message that set it.
     run_id: u64,
-    /// As the user wrote it. Shown and reviewed only from that Run's record.
+    /// As the user wrote it, until a credential in it is learned or let go.
+    /// Shown and reviewed only from that Run's record.
     objective: []u8,
-    /// Rounds that began since the user last said to go on.
+    state: State = .active,
+    /// The user asked it to go no further once this turn is over.
+    pausing: bool = false,
+    /// Rounds that began since the user last said something.
     rounds: u8 = 0,
-    stopped: ?Stop = null,
     /// The newest Run whose end was looked at.
-    judged_run_id: u64,
+    seen_run_id: u64,
+    check: Check = .{},
+    answer: ?Answer = null,
+    /// The Run the last answer was about.
+    answered_run_id: u64 = 0,
+    heard: Denial = .{},
+    /// The Run the user had stopped for a message of theirs.
+    interrupted_run_id: u64 = 0,
 
     /// The objective a message's text names. The Renderer sends every way to
     /// write the command in this one form.
@@ -1014,6 +1114,8 @@ pub const InputSubmission = struct {
     /// (#701): the Run it takes up, and how. Its Run records the source.
     /// Runtime-only.
     recovery: ?SubmittedRecovery = null,
+    /// Runtime-only.
+    goal: Goal.Said = .{},
 };
 
 /// Which continuation an ended turn takes (#701). `plain` sends an ordinary
@@ -1650,6 +1752,9 @@ pub const OutputRecord = struct {
     /// What it was called before a later Run first renamed it. A reply's text
     /// keeps the names its Run ended with.
     renamed: ?Renamed = null,
+    /// It came once the Run had ended, so the reply does not know it.
+    /// Runtime-only.
+    after_reply: bool = false,
 
     pub const Digest = struct { size_bytes: u64, sha256: [32]u8 };
     /// `run_id` is the Run that renamed it. `from` is owned projection bytes;
@@ -2701,7 +2806,8 @@ pub const Task = struct {
     /// Where the user last said no to the Office download, and how many of
     /// the messages they had added to that Run the model had read.
     office_declined: ?struct { run_id: u64, input_adopted_count: u32 } = null,
-    /// Runtime-only: after a restart the user sets it again.
+    /// Runtime-only but for the mark on the message that set it
+    /// (`RunInputRecord.goalOpen`).
     goal: ?Goal = null,
     /// Runtime-only, for the log: where the active Run's time goes.
     run_phases: run_phases.Meter = .{},

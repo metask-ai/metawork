@@ -3039,6 +3039,7 @@ test "a goal's round keeps the message it works for, and rows from before there 
     runs[1].input.kind = "goal";
     runs[1].input.text = null;
     runs[1].input.goal_run_id = runs[0].id;
+    runs[0].input.goal_open = true;
     state.tasks[0].next_run_generation += 1;
     state.tasks[0].runs = runs;
     state.tasks[0].checkpoint.?.session.last_run_id = runs[1].id;

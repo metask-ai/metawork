@@ -538,7 +538,7 @@ test "a Stop and a deletion end the wait at once, and a goal does not go on mean
     const stopped = try asks(&rig, .manual, "/goal Write the report as a Word document.");
     for (0..3) |_| try rig.turn();
     try std.testing.expectEqual(@as(usize, 1), rig.runs(stopped.task));
-    try std.testing.expectEqual(null, rig.task(stopped.task).goal.?.stopped);
+    try std.testing.expectEqual(.active, rig.task(stopped.task).goal.?.state);
     try rig.control.cancel(stopped.task, stopped.run);
     // The card goes with the Stop, not with the Run's end.
     try std.testing.expect(std.mem.indexOf(u8, try rig.view(stopped.task), "\"officeRequest\":null") != null);

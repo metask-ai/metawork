@@ -24,7 +24,7 @@ import type { ComposerDrafts } from "./hooks/drafts.ts";
 import { useModelMenu } from "./hooks/model-menu.ts";
 import type { MembershipPage, ModelMenuActions } from "./ModelSelector.tsx";
 import { automaticWorkspaceOptionId } from "./WorkspaceContextSelector.tsx";
-import { GoalLine } from "./GoalLine.tsx";
+import { goalContinuation, GoalLine, type GoalAction } from "./GoalLine.tsx";
 import { MessageQueue } from "./MessageQueue.tsx";
 import {
   firstInsertableQueuedMessage,
@@ -85,6 +85,8 @@ export function TaskComposer({
   conversationFiles,
   earlierFiles,
   sharedInputPlaceholder,
+  snapshotReceivedAt,
+  onRecoverRun,
   onRetrySessionClose,
   onRetryModelsCatalog,
   onOpenAttachment,
@@ -122,6 +124,11 @@ export function TaskComposer({
   earlierFiles: { load?: () => void; loading: boolean };
   /** What the input says while another application has the conversation. */
   sharedInputPlaceholder?: (task: TaskView | null) => string | undefined;
+  /** When the App got the snapshot, on the clock of `performance.now`. */
+  snapshotReceivedAt: number | null;
+  /** Takes up an ended turn again, as its own card does (features/tasks):
+   * `text` is the message of a continuation, and null for a retry. */
+  onRecoverRun(taskId: string, runId: string, text: string | null): void;
   onRetrySessionClose(taskId: string, bindingEpoch: string): void;
   onRetryModelsCatalog(): void;
   onOpenAttachment(
@@ -271,6 +278,23 @@ export function TaskComposer({
   const queued =
     activeTask && !newTaskDraftActive ? queuedMessages(activeTask) : [];
   const shownGoal = (!newTaskDraftActive && activeTask?.goal) || null;
+  const continuation =
+    shownGoal && activeTask && !taskOperationInFlight
+      ? goalContinuation(activeTask)
+      : shownGoal?.resumable
+        ? "round"
+        : null;
+  const onGoalControl = async (action: GoalAction) => {
+    if (action !== "resume" || !continuation || continuation === "round")
+      return controlGoal(action);
+    if (activeTask)
+      onRecoverRun(
+        activeTask.id,
+        continuation.runId,
+        continuation.action === "retry" ? null : t("run.continue_message"),
+      );
+    return true;
+  };
   const nextInsertableQueued = firstInsertableQueuedMessage(queued);
   const queueShortcutEnabled =
     !composerLocked && !(appMutationDisabled || workspaceChoosing);
@@ -559,20 +583,30 @@ export function TaskComposer({
         connectionNotice={connectionNotice}
         actionDisabled={appMutationDisabled || workspaceChoosing}
         stopAction={
-          taskOperationInFlight || submission.currentSubmissionPending
+          taskOperationInFlight ||
+          submission.currentSubmissionPending ||
+          shownGoal?.state === "active"
             ? "run"
             : null
         }
         stopDisabled={submission.stopDisabled}
         goal={shownGoal}
-        onGoalControl={controlGoal}
+        goalContinues={continuation !== null}
+        onGoalControl={onGoalControl}
         queue={
           <>
             {shownGoal && (
               <GoalLine
+                key={activeTask?.id}
                 goal={shownGoal}
+                since={
+                  activeTask?.activeOperation?.kind === "run"
+                    ? snapshotReceivedAt
+                    : null
+                }
+                canContinue={continuation !== null}
                 disabled={bridgeUnavailable || composerLocked}
-                onControl={controlGoal}
+                onControl={onGoalControl}
               />
             )}
             <MessageQueue

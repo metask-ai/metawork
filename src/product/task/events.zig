@@ -294,6 +294,7 @@ fn recordOutput(
         .anchor = anchor,
         .digest = digest,
         .redacted = redacted,
+        .after_reply = run.event_stream_finalized and task_state.productTerminalFacts(run) != null,
     });
     owned = false;
     if (!redacted) forgetSettledAt(task, path.value);

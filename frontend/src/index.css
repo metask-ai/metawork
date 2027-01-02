@@ -9060,8 +9060,9 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .composer-goal {
   display: flex;
   width: min(100%, var(--content-measure));
+  min-height: 42px;
   margin: 0 auto 6px;
-  padding: 6px 6px 6px 12px;
+  padding: 5px 6px 5px 12px;
   align-items: center;
   gap: 8px;
   border: 1px solid var(--ui-border);
@@ -9070,20 +9071,33 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .composer-goal > svg {
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
   flex: none;
   color: var(--ui-content-muted);
 }
 
-/* The status goes beside the goal while there is room, and below it then. */
+.composer-goal:is([data-state="active"], [data-state="files"]) > svg {
+  color: color-mix(
+    in srgb,
+    var(--ui-action-primary) 70%,
+    var(--ui-content-muted)
+  );
+}
+
+/* Why it stopped is read whole: the goal is cut short for it, and where that
+   is not enough it goes below. */
 .composer-goal-copy {
   display: flex;
   min-width: 0;
   flex: 1;
   flex-wrap: wrap;
   align-items: baseline;
-  column-gap: 12px;
+  column-gap: 10px;
+}
+
+.composer-goal-copy:last-child {
+  padding-right: 8px;
 }
 
 .composer-goal-text,
@@ -9095,26 +9109,39 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .composer-goal-text {
   overflow: hidden;
   min-width: 0;
-  max-width: 100%;
+  max-width: max-content;
+  flex: 1 1 45%;
   font-size: var(--text-body);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.composer-goal-text strong {
-  margin-inline-end: 6px;
-  font-weight: 600;
-}
-
 .composer-goal-status {
+  max-width: 100%;
   color: var(--ui-content-muted);
   font-size: var(--text-label);
+}
+
+.composer-goal:is([data-state="ask"], [data-state="declined"])
+  .composer-goal-status {
+  color: var(--ui-content-primary);
 }
 
 .composer-goal-actions {
   display: flex;
   flex: none;
-  gap: 4px;
+  gap: 2px;
+}
+
+.composer-goal-actions button {
+  width: 30px;
+  height: 30px;
+  color: var(--ui-content-muted);
+}
+
+.composer-goal-actions svg {
+  width: 15px;
+  height: 15px;
 }
 
 /* A round toward the goal: no message, only where it begins. */

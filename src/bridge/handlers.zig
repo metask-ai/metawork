@@ -718,8 +718,8 @@ pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
     return parsePayloadWithLimit(TaskStop, payload, 1024);
 }
 
-/// The user goes on with a goal that stopped, or ends it.
-pub const TaskGoalControl = struct { taskId: WireText, action: enum { @"resume", end } };
+/// The user has the goal pause after this turn, go on, or end.
+pub const TaskGoalControl = struct { taskId: WireText, action: enum { pause, @"resume", end } };
 
 pub fn parseTaskGoalControl(payload: []const u8) !std.json.Parsed(TaskGoalControl) {
     return parsePayloadWithLimit(TaskGoalControl, payload, 1024);

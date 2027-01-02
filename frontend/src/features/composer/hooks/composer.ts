@@ -53,6 +53,7 @@ import {
 import { newComposerOperationId, unscopedNewTaskDraftId } from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
 import { queuedMessageEdit, type QueuedMessage } from "../message-queue.ts";
+import type { GoalAction } from "../GoalLine.tsx";
 import type { QueueAction } from "../MessageQueue.tsx";
 import { draftWithReturned, returnedMessages } from "../returned-messages.ts";
 import {
@@ -1126,8 +1127,8 @@ export function useComposer(input: ComposerInput) {
       });
     input.openNewTaskDraft();
   }
-  /** Goes on with the shown Task's goal, or ends it. */
-  async function controlGoal(action: "resume" | "end"): Promise<boolean> {
+  /** Pauses the shown Task's goal, goes on with it, or ends it. */
+  async function controlGoal(action: GoalAction): Promise<boolean> {
     if (!activeTask || newTaskDraftActive || bridgeUnavailable) return false;
     try {
       return await client.tasks.controlGoal(activeTask.id, action);

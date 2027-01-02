@@ -155,10 +155,14 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     }
     if (self.schedule.takeChanged()) changed = true;
     // Before the announcement: a Task that goes on toward its goal is not done.
-    if (!self.shutting_down and self.task_runtime.advanceGoals(self.run_clock.nowUnixMs())) {
+    if (@import("goal_job.zig").sync(self)) {
         changed = true;
         // Not every caller goes on to the queue, where a round waits now.
         _ = self.change_notifier.notify();
+    }
+    if (self.task_runtime.takeGoalRecordChange()) {
+        durable_changed = true;
+        self.history_writer.noteDurableChange();
     }
     // Every owner's facts have settled by here, so each observation is of
     // a published state: a Run that is terminal stays terminal, and the

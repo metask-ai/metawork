@@ -3033,6 +3033,7 @@ pub const Session = struct {
         var closing = self.state == .closing;
         const continues_history = self.run_input.? == .continue_history;
         const goal_refused = goal_status != wire.STATUS_OK;
+        const goal_given = self.run_input.? == .goal and !goal_refused;
         var completed_input = self.run_input.?;
         self.run_input = null;
         completed_input.deinit(self.agent_runtime.allocator);
@@ -3171,6 +3172,14 @@ pub const Session = struct {
             self.lock();
             closing = closing or self.state == .closing;
         }
+        // Not before every call made beside the Run has returned: Core takes one
+        // change at a time.
+        if (goal_given and !self.dependency_contract_failure) {
+            self.unlock();
+            self.clearGoal();
+            self.lock();
+            closing = closing or self.state == .closing;
+        }
         if (self.dependency_contract_failure) {
             failure = .dependency_contract;
             self.state = .poisoned;
@@ -3258,6 +3267,16 @@ pub const Session = struct {
         request.struct_size = @sizeOf(wire.GoalSetV1);
         request.objective = sdk.bytesView(objective);
         return self.agent_runtime.api.goal().set()(self.raw, &request, diagnostic);
+    }
+
+    /// The goal was that of one Run. Left there, Core would keep it in the
+    /// checkpoint that follows, though it may be reached. Where Core does not
+    /// take it back it stays until the next round sets its own: no reason to
+    /// give up the turn.
+    fn clearGoal(self: *Session) void {
+        var diagnostic = emptyOwnedBytes();
+        _ = self.agent_runtime.api.goal().clear()(self.raw, &diagnostic);
+        releaseOwned(self.agent_runtime.api, &diagnostic);
     }
 
     fn stoppedByUserLocked(self: *const Session) bool {
